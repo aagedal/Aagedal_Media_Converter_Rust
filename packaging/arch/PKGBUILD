@@ -23,11 +23,15 @@ _tag="5.0.0-alpha.1"
 source=("$pkgname-$_tag.tar.gz::$url/archive/refs/tags/v$_tag.tar.gz")
 sha256sums=('SKIP')
 
+prepare() {
+  cd "$srcdir/Aagedal-Media-Converter-$_tag"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
 build() {
   cd "$srcdir/Aagedal-Media-Converter-$_tag"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --release --workspace
+  cargo build --frozen --release --workspace
 }
 
 package() {

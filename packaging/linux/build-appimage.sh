@@ -129,6 +129,14 @@ export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 if [ -d "${HERE}/usr/share/aagedal-media-converter/tessdata" ] && [ -z "${TESSDATA_PREFIX:-}" ]; then
     export TESSDATA_PREFIX="${HERE}/usr/share/aagedal-media-converter/tessdata"
 fi
+ARGV0_BASE="$(basename "${ARGV0:-$0}")"
+if [ "${AMC_APPIMAGE_MCP:-0}" = "1" ] || [[ "${ARGV0_BASE}" == *-mcp ]]; then
+    exec "${HERE}/usr/bin/aagedal-media-converter-mcp" "$@"
+fi
+if [ "${1:-}" = "--mcp" ]; then
+    shift
+    exec "${HERE}/usr/bin/aagedal-media-converter-mcp" "$@"
+fi
 exec "${HERE}/usr/bin/aagedal-media-converter" "$@"
 EOF
 chmod +x "${APPDIR}/AppRun"
@@ -141,9 +149,10 @@ fi
 
 APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || command -v appimagetool-${ARCH}.AppImage || true)}"
 if [ -z "${APPIMAGETOOL}" ]; then
-    echo "NOTE: appimagetool not found in PATH. Install appimagetool and run:"
-    echo "  ARCH=${ARCH} appimagetool \"${APPDIR}\" \"${ROOT_DIR}/dist/Aagedal_Media_Converter-${VERSION}-${ARCH}.AppImage\""
-    exit 0
+    echo "ERROR: appimagetool not found in PATH (pass --appdir-only to stop after assembling AppDir)." >&2
+    echo "Install appimagetool and run:" >&2
+    echo "  ARCH=${ARCH} appimagetool \"${APPDIR}\" \"${ROOT_DIR}/dist/Aagedal_Media_Converter-${VERSION}-${ARCH}.AppImage\"" >&2
+    exit 1
 fi
 
 OUT_APPIMAGE="${ROOT_DIR}/dist/Aagedal_Media_Converter-${VERSION}-${ARCH}.AppImage"

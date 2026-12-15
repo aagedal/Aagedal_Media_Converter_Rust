@@ -33,7 +33,9 @@ fn ensure_macos_libmpv() {
     let repo_dylib = repo_root.join("packaging/macos/dist/lib/libmpv.2.dylib");
 
     println!("cargo:rerun-if-changed={}", script_path.display());
-    println!("cargo:rerun-if-changed={}", repo_dylib.display());
+    if repo_dylib.exists() {
+        println!("cargo:rerun-if-changed={}", repo_dylib.display());
+    }
 
     let skip = std::env::var("AMC_SKIP_LIBMPV_BUILD")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))

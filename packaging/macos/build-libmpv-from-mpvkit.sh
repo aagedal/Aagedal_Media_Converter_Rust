@@ -72,17 +72,19 @@ for entry in "${TARGETS[@]}"; do
   fi
 
   if [ ! -d "${target_extract}" ]; then
-    mkdir -p "${target_extract}"
-    unzip -qo "${zip_path}" -d "${target_extract}"
+    rm -rf "${target_extract}.tmp"
+    mkdir -p "${target_extract}.tmp"
+    unzip -qo "${zip_path}" -d "${target_extract}.tmp"
+    mv "${target_extract}.tmp" "${target_extract}"
   fi
 
   # Locate the macOS arm64 static library binary inside the xcframework
-  bin_path="$(find "${target_extract}" -path "*/macos-arm64*/*.framework/Versions/A/*" -type f ! -name "*.plist" ! -name "*.h" ! -name "*.modulemap" | head -n 1)"
+  bin_path="$(find "${target_extract}" -path "*/macos-arm64*/*.framework/Versions/A/*" -type f ! -name "*.plist" ! -name "*.h" ! -name "*.modulemap" -print -quit)"
   if [ -z "${bin_path}" ]; then
-    bin_path="$(find "${target_extract}" -path "*/macos-arm64*/*.framework/*" -maxdepth 4 -type f ! -name "*.plist" ! -name "*.h" ! -name "*.modulemap" ! -name "*.tbd" | head -n 1)"
+    bin_path="$(find "${target_extract}" -path "*/macos-arm64*/*.framework/*" -maxdepth 4 -type f ! -name "*.plist" ! -name "*.h" ! -name "*.modulemap" ! -name "*.tbd" -print -quit)"
   fi
   if [ -z "${bin_path}" ]; then
-    bin_path="$(find "${target_extract}" -path "*/macos-arm64*/*.a" -type f | head -n 1)"
+    bin_path="$(find "${target_extract}" -path "*/macos-arm64*/*.a" -type f -print -quit)"
   fi
   if [ -z "${bin_path}" ]; then
     echo "ERROR: Could not locate macOS arm64 binary inside ${name}.xcframework" >&2
@@ -172,7 +174,8 @@ if [ -n "${BAD_DEPS}" ]; then
 fi
 
 echo "Success! Built self-contained libmpv.2.dylib ($(du -h "${OUT_DYLIB}" | awk '{print $1}')):"
-otool -L "${OUT_DYLIB}" | head -n 30
+OTOOL_OUT="$(otool -L "${OUT_DYLIB}")"
+printf '%s\n' "${OTOOL_OUT}" | sed -n '1,30p'
 
 if [ "${1:-}" = "--install-user" ]; then
   USER_LIB_DIR="${HOME}/Library/Application Support/com.aagedal.AagedalMediaConverter/lib"

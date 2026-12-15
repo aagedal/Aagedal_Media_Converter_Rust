@@ -75,6 +75,7 @@ impl McpJobState {
 #[derive(Debug, Clone)]
 struct McpJobRecord {
     id: Uuid,
+    owner_pid: u32,
     input_path: PathBuf,
     output_path: PathBuf,
     preset: String,
@@ -115,6 +116,8 @@ const MAX_RETAINED_MCP_JOBS: usize = 200;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedMcpJob {
     id: Uuid,
+    #[serde(default)]
+    owner_pid: Option<u32>,
     input_path: PathBuf,
     output_path: PathBuf,
     preset: String,
@@ -132,10 +135,51 @@ fn mcp_jobs_path() -> Option<PathBuf> {
     AppSettings::config_path().and_then(|p| p.parent().map(|d| d.join("mcp_jobs.json")))
 }
 
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM means the process exists (owned by another user); ESRCH means it is gone.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn lock_mcp_jobs_file(path: &Path) -> Option<std::fs::File> {
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()
+        .and_then(|f| f.lock().ok().map(|()| f))
+}
+
 fn load_persisted_mcp_jobs() -> HashMap<Uuid, McpJobRecord> {
     let Some(path) = mcp_jobs_path() else {
         return HashMap::new();
     };
+    let _lock = lock_mcp_jobs_file(&path);
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return HashMap::new();
     };
@@ -144,10 +188,14 @@ fn load_persisted_mcp_jobs() -> HashMap<Uuid, McpJobRecord> {
     };
     let mut map = HashMap::with_capacity(items.len());
     for item in items {
+        let owner_alive = item.owner_pid.is_some_and(is_pid_alive);
         let (state, error) = match item.state.as_str() {
             "done" => (McpJobState::Done, item.error),
             "cancelled" => (McpJobState::Cancelled, item.error),
             "failed" => (McpJobState::Failed, item.error),
+            "queued" if owner_alive => (McpJobState::Queued, item.error),
+            "running" if owner_alive => (McpJobState::Running, item.error),
+            "cancelling" if owner_alive => (McpJobState::Cancelling, item.error),
             _ => (
                 McpJobState::Failed,
                 item.error
@@ -158,6 +206,7 @@ fn load_persisted_mcp_jobs() -> HashMap<Uuid, McpJobRecord> {
             item.id,
             McpJobRecord {
                 id: item.id,
+                owner_pid: item.owner_pid.unwrap_or(0),
                 input_path: item.input_path,
                 output_path: item.output_path,
                 preset: item.preset,
@@ -180,23 +229,48 @@ fn save_persisted_mcp_jobs(jobs: &HashMap<Uuid, McpJobRecord>) {
     let Some(path) = mcp_jobs_path() else {
         return;
     };
-    let list: Vec<PersistedMcpJob> = jobs
-        .values()
-        .map(|r| PersistedMcpJob {
-            id: r.id,
-            input_path: r.input_path.clone(),
-            output_path: r.output_path.clone(),
-            preset: r.preset.clone(),
-            state: r.state.as_str().to_string(),
-            progress: r.progress,
-            speed: r.speed.clone(),
-            eta: r.eta.clone(),
-            warnings: r.warnings.clone(),
-            error: r.error.clone(),
-            created_at_utc: r.created_at_utc,
-            finished_at_utc: r.finished_at_utc,
-        })
+    let _lock = lock_mcp_jobs_file(&path);
+    let my_pid = std::process::id();
+    // Read-merge-write under lock so concurrent MCP server processes never clobber each other's
+    // live jobs on disk.
+    let mut merged: HashMap<Uuid, PersistedMcpJob> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<PersistedMcpJob>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| item.owner_pid != Some(my_pid))
+        .map(|item| (item.id, item))
         .collect();
+    for r in jobs.values() {
+        // Keep fresher records written by another live process intact unless this process owns `r`.
+        if r.owner_pid != my_pid
+            && merged
+                .get(&r.id)
+                .and_then(|existing| existing.owner_pid)
+                .is_some_and(is_pid_alive)
+        {
+            continue;
+        }
+        merged.insert(
+            r.id,
+            PersistedMcpJob {
+                id: r.id,
+                owner_pid: Some(r.owner_pid),
+                input_path: r.input_path.clone(),
+                output_path: r.output_path.clone(),
+                preset: r.preset.clone(),
+                state: r.state.as_str().to_string(),
+                progress: r.progress,
+                speed: r.speed.clone(),
+                eta: r.eta.clone(),
+                warnings: r.warnings.clone(),
+                error: r.error.clone(),
+                created_at_utc: r.created_at_utc,
+                finished_at_utc: r.finished_at_utc,
+            },
+        );
+    }
+    let list: Vec<PersistedMcpJob> = merged.into_values().collect();
     if let Ok(json) = serde_json::to_string_pretty(&list) {
         let _ = amc_core::atomic_write_string(&path, &json);
     }
@@ -308,11 +382,29 @@ fn main() {
                     let _ = out.flush();
                 }
             }));
-        } else if let Some(resp) = handle_request(&req, &settings, &binaries)
-            && let Ok(mut out) = stdout.lock()
-        {
-            let _ = writeln!(out, "{resp}");
-            let _ = out.flush();
+        } else {
+            let req_id = req.get("id").cloned();
+            let resp_opt = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_request(&req, &settings, &binaries)
+            })) {
+                Ok(r) => r,
+                Err(_) => req_id.map(|id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32603,
+                            "message": "Internal server error: request handler panicked"
+                        }
+                    })
+                }),
+            };
+            if let Some(resp) = resp_opt
+                && let Ok(mut out) = stdout.lock()
+            {
+                let _ = writeln!(out, "{resp}");
+                let _ = out.flush();
+            }
         }
     }
 
@@ -321,8 +413,9 @@ fn main() {
     server_shutdown_flag().store(true, Ordering::Release);
     let mut had_active = false;
     if let Ok(mut guard) = mcp_jobs().lock() {
+        let my_pid = std::process::id();
         for rec in guard.values_mut() {
-            if rec.state.is_active() {
+            if rec.owner_pid == my_pid && rec.state.is_active() {
                 rec.cancel_flag.store(true, Ordering::Release);
                 rec.state = McpJobState::Cancelling;
                 had_active = true;
@@ -334,8 +427,9 @@ fn main() {
     }
     // Re-scan jobs after joining active request handlers in case a concurrent submit raced with EOF.
     if let Ok(mut guard) = mcp_jobs().lock() {
+        let my_pid = std::process::id();
         for rec in guard.values_mut() {
-            if rec.state.is_active() {
+            if rec.owner_pid == my_pid && rec.state.is_active() {
                 rec.cancel_flag.store(true, Ordering::Release);
                 rec.state = McpJobState::Cancelling;
                 had_active = true;
@@ -343,11 +437,12 @@ fn main() {
         }
     }
     if had_active {
+        let my_pid = std::process::id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             let still_active = mcp_jobs()
                 .lock()
-                .map(|g| g.values().any(|r| r.state.is_active()))
+                .map(|g| g.values().any(|r| r.owner_pid == my_pid && r.state.is_active()))
                 .unwrap_or(false);
             if !still_active {
                 break;
@@ -365,7 +460,49 @@ fn server_shutdown_flag() -> CancelFlag {
         .clone()
 }
 
+fn is_known_tool_name(name: &str) -> bool {
+    static KNOWN_TOOLS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let set = KNOWN_TOOLS.get_or_init(|| {
+        tool_definitions()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    });
+    set.contains(name)
+}
+
 pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinaries) -> Option<Value> {
+    if !req.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request: expected JSON object" }
+        }));
+    }
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        let safe_id = req
+            .get("id")
+            .filter(|v| v.is_string() || v.is_i64() || v.is_u64())
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": safe_id,
+            "error": { "code": -32600, "message": "Invalid Request: `jsonrpc` must be \"2.0\"" }
+        }));
+    }
+    if let Some(raw_id) = req.get("id")
+        && !(raw_id.is_string() || raw_id.is_i64() || raw_id.is_u64())
+    {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request: `id` must be a string or integer (null is not allowed)" }
+        }));
+    }
+
     let method_opt = req.get("method").and_then(Value::as_str);
     let id = req.get("id").cloned();
 
@@ -404,21 +541,48 @@ pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinar
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
-            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(params) = req.get("params").filter(|p| p.is_object()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: expected `params` object" }
+                }));
+            };
+            let Some(tool_name) = params.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: missing string `params.name`" }
+                }));
+            };
+            let args = match params.get("arguments") {
+                None => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: `params.arguments` must be an object" }
+                    }));
+                }
+            };
+            if !is_known_tool_name(tool_name) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": format!("Unknown tool: {tool_name}") }
+                }));
+            }
             let dispatch_result = if !settings.mcp_enabled && tool_name != "get_app_status" {
                 Err(
                     "Local MCP agent access is disabled in Aagedal Media Converter (Settings -> Agent / MCP)."
                         .to_string(),
                 )
-            } else if let Err(msg) = enforce_mcp_approved_folders(tool_name, &args, settings) {
-                Err(msg)
             } else {
-                dispatch_tool(tool_name, &args, settings, binaries)
+                match enforce_mcp_approved_folders(tool_name, &args, settings) {
+                    Err(msg) => Err(msg),
+                    Ok(sanitized_args) => dispatch_tool(tool_name, &sanitized_args, settings, binaries),
+                }
             };
             match dispatch_result {
                 Ok(payload) => {
@@ -464,8 +628,13 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_presets",
-            "description": "List all built-in and custom export presets supported by Aagedal Media Converter.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List agent-exposed export presets supported by Aagedal Media Converter (set include_all=true to also inspect GUI-only presets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_all": { "type": "boolean", "description": "Include GUI-only presets (LosslessFfv1, Custom1..10) for inspection." }
+                }
+            }
         },
         {
             "name": "check_binaries",
@@ -1043,6 +1212,9 @@ fn tool_definitions() -> Value {
                     "dcp_resolution": { "type": "string" },
                     "dcp_fps": { "type": "integer" },
                     "imf_profile": { "type": "string" },
+                    "rating_label": { "type": "string" },
+                    "audio_language": { "type": "string" },
+                    "keep_intermediate_files": { "type": "boolean" },
                     "waveform_style": { "type": "string" },
                     "waveform_resolution": { "type": "string" },
                     "image_sequence_format": { "type": "string" },
@@ -1344,16 +1516,22 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn normalize_policy_path(path: &Path) -> PathBuf {
+fn normalize_policy_path(path: &Path) -> Result<PathBuf, String> {
     normalize_policy_path_depth(path, 0)
 }
 
-fn normalize_policy_path_depth(path: &Path, depth: usize) -> PathBuf {
+fn normalize_policy_path_depth(path: &Path, depth: usize) -> Result<PathBuf, String> {
     const MAX_SYMLINK_DEPTH: usize = 40;
+    if depth >= MAX_SYMLINK_DEPTH {
+        return Err(format!(
+            "Access denied: symlink depth limit ({MAX_SYMLINK_DEPTH}) exceeded while resolving `{}`",
+            path.display()
+        ));
+    }
     // Always canonicalize existing paths directly first so symlinks are resolved BEFORE `..`
     // (matching the OS kernel and preventing `/approved/symlink/../secret` sandbox escapes).
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+        return Ok(canon);
     }
     // For non-existent paths (including dangling symlinks whose target does not exist yet),
     // walk components left-to-right resolving both existing prefixes AND dangling symlinks
@@ -1382,22 +1560,135 @@ fn normalize_policy_path_depth(path: &Path, depth: usize) -> PathBuf {
                 cur.push(part);
                 if let Ok(canon) = std::fs::canonicalize(&cur) {
                     cur = canon;
-                } else if depth < MAX_SYMLINK_DEPTH
-                    && let Ok(meta) = std::fs::symlink_metadata(&cur)
+                } else if let Ok(meta) = std::fs::symlink_metadata(&cur)
                     && meta.file_type().is_symlink()
-                    && let Ok(target) = std::fs::read_link(&cur)
                 {
+                    let target = std::fs::read_link(&cur).map_err(|e| {
+                        format!(
+                            "Access denied: failed to resolve symlink `{}`: {e}",
+                            cur.display()
+                        )
+                    })?;
                     let resolved_target = if target.is_absolute() {
                         target
                     } else {
                         parent.join(target)
                     };
-                    cur = normalize_policy_path_depth(&resolved_target, depth + 1);
+                    cur = normalize_policy_path_depth(&resolved_target, depth + 1)?;
                 }
             }
         }
     }
-    cur
+    Ok(cur)
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    // Allow Windows drive letters like `C:\` or `C:/`.
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return false;
+    }
+    if let Some(colon) = raw.find(':')
+        && colon > 0
+    {
+        let scheme = &raw[..colon];
+        if scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects malformed or injection-prone raw MCP filesystem path strings (URI/protocol schemes
+/// such as `file://`, `http://`, `concat:`, NUL bytes, leading `-` flags, or leading/trailing
+/// whitespace that would desync validation from handler execution).
+fn validate_and_normalize_mcp_path(raw: &str, key: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(format!("Invalid empty path for `{key}`"));
+    }
+    if raw != raw.trim() {
+        return Err(format!(
+            "Invalid path for `{key}`: leading or trailing whitespace is not allowed"
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(format!("Invalid path for `{key}`: NUL byte not allowed"));
+    }
+    if raw.starts_with('-') {
+        return Err(format!(
+            "Invalid path for `{key}`: leading '-' is not allowed (pass an absolute filesystem path)"
+        ));
+    }
+    if has_uri_scheme(raw) {
+        return Err(format!(
+            "Access denied: protocol/URI paths are not allowed for `{key}` (`{raw}`)"
+        ));
+    }
+    normalize_policy_path(Path::new(raw))
+}
+
+fn mcp_write_roots(settings: &AppSettings, include_download_dir: bool) -> Result<Vec<PathBuf>, String> {
+    let mut roots = Vec::with_capacity(settings.mcp_approved_folders.len() + 2);
+    for p in &settings.mcp_approved_folders {
+        roots.push(normalize_policy_path(p)?);
+    }
+    roots.push(normalize_policy_path(&settings.output_dir)?);
+    if include_download_dir {
+        roots.push(normalize_policy_path(&settings.download_dir)?);
+    }
+    Ok(roots)
+}
+
+fn ensure_mcp_write_target_allowed(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    if settings.mcp_approved_folders.is_empty() {
+        return Err(
+            "Access denied: no approved MCP folders are configured. Add approved folders in Settings -> Agent / MCP."
+                .to_string(),
+        );
+    }
+    let norm = normalize_policy_path(path)?;
+    let write_roots = mcp_write_roots(settings, false)?;
+    if write_roots.iter().any(|root| norm.starts_with(root)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Access denied: derived write target `{}` resolves outside approved MCP folders and configured output folder.",
+            path.display()
+        ))
+    }
+}
+
+fn effective_mcp_default_preset(settings: &AppSettings) -> ExportPreset {
+    if is_agent_exposed_preset(settings.default_preset) {
+        settings.default_preset
+    } else {
+        ExportPreset::H264
+    }
+}
+
+fn mcp_fps_label(meta: Option<&amc_core::MediaMetadata>) -> Option<String> {
+    meta.and_then(|m| m.primary_video())
+        .and_then(|v| v.frame_rate.as_ref())
+        .map(|f| f.as_f64())
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .map(|f| {
+            if (f - f.round()).abs() < 0.05 {
+                format!("{:.0}fps", f.round())
+            } else {
+                format!("{f:.2}fps")
+            }
+        })
 }
 
 fn is_agent_exposed_preset(preset: ExportPreset) -> bool {
@@ -1421,9 +1712,9 @@ fn enforce_mcp_approved_folders(
     tool_name: &str,
     args: &Value,
     settings: &AppSettings,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     if tool_name == "get_app_status" {
-        return Ok(());
+        return Ok(args.clone());
     }
 
     const READ_PATH_KEYS: &[&str] = &[
@@ -1458,70 +1749,96 @@ fn enforce_mcp_approved_folders(
         "package_dir",
     ];
 
-    let mut read_paths: Vec<String> = Vec::new();
-    let mut write_paths: Vec<String> = Vec::new();
-    if let Some(obj) = args.as_object() {
+    let mut sanitized = args.clone();
+    let mut read_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut write_paths: Vec<(String, PathBuf)> = Vec::new();
+
+    if let Some(obj) = sanitized.as_object_mut() {
         for key in READ_PATH_KEYS {
-            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("Invalid empty path for `{key}`"));
-                }
-                read_paths.push(trimmed.to_string());
+            if let Some(s) = obj.get(*key).and_then(Value::as_str).map(str::to_string) {
+                let norm = validate_and_normalize_mcp_path(&s, key)?;
+                obj.insert(
+                    (*key).to_string(),
+                    Value::String(norm.to_string_lossy().into_owned()),
+                );
+                read_paths.push((s, norm));
             }
         }
         for key in WRITE_PATH_KEYS {
-            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("Invalid empty path for `{key}`"));
-                }
-                write_paths.push(trimmed.to_string());
+            if let Some(s) = obj.get(*key).and_then(Value::as_str).map(str::to_string) {
+                let norm = validate_and_normalize_mcp_path(&s, key)?;
+                obj.insert(
+                    (*key).to_string(),
+                    Value::String(norm.to_string_lossy().into_owned()),
+                );
+                write_paths.push((s, norm));
             }
         }
-        if let Some(inputs) = obj.get("inputs").and_then(Value::as_array) {
-            for item in inputs {
-                if let Some(s) = item.as_str() {
-                    if !s.trim().is_empty() {
-                        read_paths.push(s.to_string());
-                    }
-                } else if let Some(s) = item.get("path").and_then(Value::as_str)
-                    && !s.trim().is_empty()
+        if let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_array_mut) {
+            for item in inputs.iter_mut() {
+                if let Some(s) = item.as_str().map(str::to_string) {
+                    let norm = validate_and_normalize_mcp_path(&s, "inputs[]")?;
+                    *item = Value::String(norm.to_string_lossy().into_owned());
+                    read_paths.push((s, norm));
+                } else if let Some(s) = item.get("path").and_then(Value::as_str).map(str::to_string)
                 {
-                    read_paths.push(s.to_string());
+                    let norm = validate_and_normalize_mcp_path(&s, "inputs[].path")?;
+                    if let Some(map) = item.as_object_mut() {
+                        map.insert(
+                            "path".to_string(),
+                            Value::String(norm.to_string_lossy().into_owned()),
+                        );
+                    }
+                    read_paths.push((s, norm));
                 }
             }
         }
         // Nested subtitle track paths (`embed_subtitles` `tracks[*].srt_path`)
-        if let Some(tracks) = obj.get("tracks").and_then(Value::as_array) {
-            for track in tracks {
-                for key in ["srt_path", "path", "subtitle_path"] {
-                    if let Some(s) = track.get(key).and_then(Value::as_str)
-                        && !s.trim().is_empty()
-                    {
-                        read_paths.push(s.to_string());
+        if let Some(tracks) = obj.get_mut("tracks").and_then(Value::as_array_mut) {
+            for track in tracks.iter_mut() {
+                if let Some(tmap) = track.as_object_mut() {
+                    for key in ["srt_path", "path", "subtitle_path"] {
+                        if let Some(s) = tmap.get(key).and_then(Value::as_str).map(str::to_string) {
+                            let norm = validate_and_normalize_mcp_path(&s, key)?;
+                            tmap.insert(
+                                key.to_string(),
+                                Value::String(norm.to_string_lossy().into_owned()),
+                            );
+                            read_paths.push((s, norm));
+                        }
                     }
                 }
             }
         }
         // Nested external subtitle paths inside `subtitle_routing.tracks[*].source`
-        if let Some(routing) = obj.get("subtitle_routing")
-            && let Some(tracks) = routing.get("tracks").and_then(Value::as_array)
+        if let Some(routing) = obj.get_mut("subtitle_routing")
+            && let Some(tracks) = routing.get_mut("tracks").and_then(Value::as_array_mut)
         {
-            for track in tracks {
-                if let Some(src) = track.get("source") {
-                    if let Some(s) = src
-                        .get("ExternalFile")
-                        .and_then(|ef| ef.get("path"))
-                        .and_then(Value::as_str)
-                        && !s.trim().is_empty()
+            for track in tracks.iter_mut() {
+                if let Some(src) = track.get_mut("source") {
+                    if let Some(ef) = src.get_mut("ExternalFile")
+                        && let Some(s) = ef.get("path").and_then(Value::as_str).map(str::to_string)
                     {
-                        read_paths.push(s.to_string());
+                        let norm =
+                            validate_and_normalize_mcp_path(&s, "subtitle_routing.ExternalFile.path")?;
+                        if let Some(ef_map) = ef.as_object_mut() {
+                            ef_map.insert(
+                                "path".to_string(),
+                                Value::String(norm.to_string_lossy().into_owned()),
+                            );
+                        }
+                        read_paths.push((s, norm));
                     }
-                    if let Some(s) = src.get("path").and_then(Value::as_str)
-                        && !s.trim().is_empty()
-                    {
-                        read_paths.push(s.to_string());
+                    if let Some(s) = src.get("path").and_then(Value::as_str).map(str::to_string) {
+                        let norm =
+                            validate_and_normalize_mcp_path(&s, "subtitle_routing.source.path")?;
+                        if let Some(src_map) = src.as_object_mut() {
+                            src_map.insert(
+                                "path".to_string(),
+                                Value::String(norm.to_string_lossy().into_owned()),
+                            );
+                        }
+                        read_paths.push((s, norm));
                     }
                 }
             }
@@ -1533,7 +1850,7 @@ fn enforce_mcp_approved_folders(
         "list_media" | "download_url" | "cleanup_old_outputs"
     );
     if read_paths.is_empty() && write_paths.is_empty() && !uses_implicit_dir {
-        return Ok(());
+        return Ok(sanitized);
     }
 
     if settings.mcp_approved_folders.is_empty() {
@@ -1544,25 +1861,21 @@ fn enforce_mcp_approved_folders(
     }
 
     if tool_name == "cleanup_old_outputs" && write_paths.is_empty() {
-        write_paths.push(settings.output_dir.to_string_lossy().into_owned());
+        let norm = normalize_policy_path(&settings.output_dir)?;
+        write_paths.push((settings.output_dir.to_string_lossy().into_owned(), norm));
     }
     if tool_name == "download_url" && write_paths.is_empty() {
-        write_paths.push(settings.download_dir.to_string_lossy().into_owned());
+        let norm = normalize_policy_path(&settings.download_dir)?;
+        write_paths.push((settings.download_dir.to_string_lossy().into_owned(), norm));
     }
 
-    let approved_roots: Vec<PathBuf> = settings
-        .mcp_approved_folders
-        .iter()
-        .map(|p| normalize_policy_path(p))
-        .collect();
-    let mut write_roots = approved_roots.clone();
-    write_roots.push(normalize_policy_path(&settings.output_dir));
-    if tool_name == "download_url" {
-        write_roots.push(normalize_policy_path(&settings.download_dir));
+    let mut approved_roots = Vec::with_capacity(settings.mcp_approved_folders.len());
+    for p in &settings.mcp_approved_folders {
+        approved_roots.push(normalize_policy_path(p)?);
     }
+    let write_roots = mcp_write_roots(settings, tool_name == "download_url")?;
 
-    for raw in read_paths {
-        let norm = normalize_policy_path(Path::new(&raw));
+    for (raw, norm) in read_paths {
         let permitted = approved_roots.iter().any(|root| norm.starts_with(root));
         if !permitted {
             return Err(format!(
@@ -1570,8 +1883,7 @@ fn enforce_mcp_approved_folders(
             ));
         }
     }
-    for raw in write_paths {
-        let norm = normalize_policy_path(Path::new(&raw));
+    for (raw, norm) in write_paths {
         let permitted = write_roots.iter().any(|root| norm.starts_with(root));
         if !permitted {
             return Err(format!(
@@ -1579,7 +1891,7 @@ fn enforce_mcp_approved_folders(
             ));
         }
     }
-    Ok(())
+    Ok(sanitized)
 }
 
 fn parse_preset(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
@@ -1643,13 +1955,8 @@ fn resolve_mcp_output_dir(
         settings.resolved_output_dir_for(input_path, preset)
     };
     if !settings.mcp_approved_folders.is_empty() {
-        let mut write_roots: Vec<PathBuf> = settings
-            .mcp_approved_folders
-            .iter()
-            .map(|p| normalize_policy_path(p))
-            .collect();
-        write_roots.push(normalize_policy_path(&settings.output_dir));
-        let norm = normalize_policy_path(&resolved);
+        let write_roots = mcp_write_roots(settings, false)?;
+        let norm = normalize_policy_path(&resolved)?;
         if !write_roots.iter().any(|root| norm.starts_with(root)) {
             return Err(format!(
                 "Access denied: resolved output directory `{}` is outside approved MCP folders and configured output folder.",
@@ -2275,7 +2582,7 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
                 .transpose()?
-                .unwrap_or(settings.default_preset);
+                .unwrap_or_else(|| effective_mcp_default_preset(settings));
             if !is_agent_exposed_preset(preset) {
                 return Err(format!(
                     "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
@@ -2357,6 +2664,7 @@ fn dispatch_tool(
 
             let eff_tpl = settings.effective_filename_template();
             let eff_proc = settings.effective_filename_processing();
+            let fps_label = mcp_fps_label(meta.as_ref());
             let output_path = resolve_output_path_with_processing(
                 &input_path,
                 &out_dir,
@@ -2365,11 +2673,19 @@ fn dispatch_tool(
                 eff_tpl,
                 None,
                 args.get("comment").and_then(Value::as_str),
-                None,
+                fps_label.as_deref(),
                 None,
                 &eff_proc,
                 overwrite,
             );
+            ensure_mcp_write_target_allowed(&output_path, settings)?;
+            let eff_target_check = amc_media::effective_output_target(preset, &output_path);
+            ensure_mcp_write_target_allowed(&eff_target_check, settings)?;
+            if settings.post_conversion.generate_metadata_sidecar {
+                let sc_check =
+                    sidecar_path_for(&eff_target_check, settings.post_conversion.sidecar_format);
+                ensure_mcp_write_target_allowed(&sc_check, settings)?;
+            }
 
             match preset {
                 ExportPreset::Av2 => {
@@ -2456,7 +2772,7 @@ fn dispatch_tool(
                         width: w,
                         height: h,
                         fps: options.waveform_fps.clamp(15, 60),
-                        band_count: options.waveform_bands.clamp(16, 128),
+                        band_count: options.waveform_bands.clamp(8, 128),
                         normalize: options.waveform_normalize,
                         foreground: Rgb::new(fr, fg, fb),
                         foreground_gradient_end: options
@@ -3609,6 +3925,7 @@ fn dispatch_tool(
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.with_extension("ocr.srt"));
+            ensure_mcp_write_target_allowed(&output_srt, settings)?;
             let cfg = SubtitleOcrConfig {
                 language,
                 trim_start: args.get("trim_start").and_then(Value::as_f64),
@@ -4141,7 +4458,7 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
                 .transpose()?
-                .unwrap_or(settings.default_preset);
+                .unwrap_or_else(|| effective_mcp_default_preset(settings));
             if !is_agent_exposed_preset(preset) {
                 return Err(format!(
                     "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
@@ -4191,6 +4508,7 @@ fn dispatch_tool(
             }
             let eff_tpl = settings.effective_filename_template();
             let eff_proc = settings.effective_filename_processing();
+            let fps_label = mcp_fps_label(meta.as_ref());
             let output_path = resolve_output_path_with_processing(
                 &input_path,
                 &out_dir,
@@ -4199,7 +4517,7 @@ fn dispatch_tool(
                 eff_tpl,
                 None,
                 args.get("comment").and_then(Value::as_str),
-                None,
+                fps_label.as_deref(),
                 None,
                 &eff_proc,
                 overwrite,
@@ -4216,6 +4534,110 @@ fn dispatch_tool(
                 ExportPreset::ImageSequence => "image_sequence",
                 _ => "ffmpeg",
             };
+            let effective_dur = adjustments_opt
+                .as_ref()
+                .and_then(|a| a.adjusted_duration(trim.effective_duration(duration)))
+                .or_else(|| trim.effective_duration(duration));
+            let ffmpeg_bin = binaries
+                .ffmpeg
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or("ffmpeg");
+            if preset == ExportPreset::Av2 {
+                let pv = meta.as_ref().and_then(|m| m.primary_video());
+                let (w, h) = dims.unwrap_or((1920, 1080));
+                let (fps_num, fps_den) = pv
+                    .and_then(|v| v.frame_rate.as_ref())
+                    .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
+                    .unwrap_or((30, 1));
+                let geom = Av2SourceGeometry {
+                    width: w,
+                    height: h,
+                    bit_depth: pv.and_then(|v| v.bit_depth),
+                    fps_numerator: fps_num,
+                    fps_denominator: fps_den,
+                    duration_secs: duration,
+                };
+                let av2_trim = Av2TrimPlan {
+                    start: trim.start.unwrap_or(0.0),
+                    end: trim.end,
+                };
+                let av2_cmd = amc_core::build_av2_command(
+                    &input_path,
+                    &effective_out,
+                    &geom,
+                    av2_trim,
+                    crop.as_ref(),
+                    &options.av2,
+                )
+                .map_err(|e| e.to_string())?;
+                let av2_seg_count = amc_core::build_av2_segment_plan(
+                    &input_path,
+                    out_dir.as_path(),
+                    &geom,
+                    av2_trim,
+                    crop.as_ref(),
+                    &options.av2,
+                )
+                .ok()
+                .flatten()
+                .map(|p| p.segments.len())
+                .unwrap_or(1);
+                let avmenc_bin = binaries
+                    .avmenc
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("avmenc");
+                let quoted_ff: Vec<String> = av2_cmd
+                    .ffmpeg_args
+                    .iter()
+                    .map(|a| amc_core::shell_quote_arg(a))
+                    .collect();
+                let quoted_avm: Vec<String> = av2_cmd
+                    .avmenc_args
+                    .iter()
+                    .map(|a| amc_core::shell_quote_arg(a))
+                    .collect();
+                let shell_cmd = format!(
+                    "{} {} | {} {}",
+                    amc_core::shell_quote_arg(ffmpeg_bin),
+                    quoted_ff.join(" "),
+                    amc_core::shell_quote_arg(avmenc_bin),
+                    quoted_avm.join(" "),
+                );
+                return Ok(json!({
+                    "input_path": input_path.display().to_string(),
+                    "output_dir": out_dir.display().to_string(),
+                    "output_path": effective_out.display().to_string(),
+                    "preset": format!("{preset:?}"),
+                    "preset_display_name": preset.resolved_display_name(&options),
+                    "pipeline": pipeline,
+                    "effective_duration_secs": effective_dur,
+                    "preflight_ok": preflight_error.is_none(),
+                    "preflight_error": preflight_error,
+                    "av2_ffmpeg_args": av2_cmd.ffmpeg_args,
+                    "av2_avmenc_args": av2_cmd.avmenc_args,
+                    "av2_segment_count": av2_seg_count,
+                    "shell_command": shell_cmd,
+                }));
+            }
+            if matches!(
+                pipeline,
+                "native_waveform" | "dcp_package" | "imf_package" | "image_sequence"
+            ) {
+                return Ok(json!({
+                    "input_path": input_path.display().to_string(),
+                    "output_dir": out_dir.display().to_string(),
+                    "output_path": effective_out.display().to_string(),
+                    "preset": format!("{preset:?}"),
+                    "preset_display_name": preset.resolved_display_name(&options),
+                    "pipeline": pipeline,
+                    "multi_stage": true,
+                    "effective_duration_secs": effective_dur,
+                    "preflight_ok": preflight_error.is_none(),
+                    "preflight_error": preflight_error,
+                }));
+            }
             let meta_edits_val = MetadataEdits {
                 title: args.get("title").and_then(Value::as_str).map(str::to_string),
                 artist: args.get("artist").and_then(Value::as_str).map(str::to_string),
@@ -4275,77 +4697,6 @@ fn dispatch_tool(
                 duration,
             )
             .map_err(|e| e.to_string())?;
-            let ffmpeg_bin = binaries
-                .ffmpeg
-                .as_deref()
-                .and_then(|p| p.to_str())
-                .unwrap_or("ffmpeg");
-            if preset == ExportPreset::Av2 {
-                let pv = meta.as_ref().and_then(|m| m.primary_video());
-                let (w, h) = dims.unwrap_or((1920, 1080));
-                let (fps_num, fps_den) = pv
-                    .and_then(|v| v.frame_rate.as_ref())
-                    .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
-                    .unwrap_or((30, 1));
-                let geom = Av2SourceGeometry {
-                    width: w,
-                    height: h,
-                    bit_depth: pv.and_then(|v| v.bit_depth),
-                    fps_numerator: fps_num,
-                    fps_denominator: fps_den,
-                    duration_secs: duration,
-                };
-                let av2_trim = Av2TrimPlan {
-                    start: trim.start.unwrap_or(0.0),
-                    end: trim.end,
-                };
-                let av2_cmd = amc_core::build_av2_command(
-                    &input_path,
-                    &effective_out,
-                    &geom,
-                    av2_trim,
-                    crop.as_ref(),
-                    &options.av2,
-                )
-                .map_err(|e| e.to_string())?;
-                let av2_seg_count = amc_core::build_av2_segment_plan(
-                    &input_path,
-                    out_dir.as_path(),
-                    &geom,
-                    av2_trim,
-                    crop.as_ref(),
-                    &options.av2,
-                )
-                .ok()
-                .flatten()
-                .map(|p| p.segments.len())
-                .unwrap_or(1);
-                let avmenc_bin = binaries
-                    .avmenc
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("avmenc");
-                let shell_cmd = format!(
-                    "{ffmpeg_bin} {} | {avmenc_bin} {}",
-                    av2_cmd.ffmpeg_args.join(" "),
-                    av2_cmd.avmenc_args.join(" "),
-                );
-                return Ok(json!({
-                    "input_path": input_path.display().to_string(),
-                    "output_dir": out_dir.display().to_string(),
-                    "output_path": effective_out.display().to_string(),
-                    "preset": format!("{preset:?}"),
-                    "preset_display_name": preset.resolved_display_name(&options),
-                    "pipeline": pipeline,
-                    "effective_duration_secs": cmd.effective_duration,
-                    "preflight_ok": preflight_error.is_none(),
-                    "preflight_error": preflight_error,
-                    "av2_ffmpeg_args": av2_cmd.ffmpeg_args,
-                    "av2_avmenc_args": av2_cmd.avmenc_args,
-                    "av2_segment_count": av2_seg_count,
-                    "shell_command": shell_cmd,
-                }));
-            }
             Ok(json!({
                 "input_path": input_path.display().to_string(),
                 "output_dir": out_dir.display().to_string(),
@@ -4377,7 +4728,7 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
                 .transpose()?
-                .unwrap_or(settings.default_preset);
+                .unwrap_or_else(|| effective_mcp_default_preset(settings));
             if !is_agent_exposed_preset(preset) {
                 return Err(format!(
                     "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
@@ -4446,6 +4797,7 @@ fn dispatch_tool(
             let comment = args.get("comment").and_then(Value::as_str).map(str::to_string);
             let eff_tpl = settings.effective_filename_template();
             let eff_proc = settings.effective_filename_processing();
+            let fps_label = mcp_fps_label(meta.as_ref());
             let output_path = resolve_output_path_with_processing(
                 &input_path,
                 &out_dir,
@@ -4454,11 +4806,18 @@ fn dispatch_tool(
                 eff_tpl,
                 None,
                 comment.as_deref(),
-                None,
+                fps_label.as_deref(),
                 None,
                 &eff_proc,
                 overwrite,
             );
+            ensure_mcp_write_target_allowed(&output_path, settings)?;
+            let eff_target = amc_media::effective_output_target(preset, &output_path);
+            ensure_mcp_write_target_allowed(&eff_target, settings)?;
+            if settings.post_conversion.generate_metadata_sidecar {
+                let sc_check = sidecar_path_for(&eff_target, settings.post_conversion.sidecar_format);
+                ensure_mcp_write_target_allowed(&sc_check, settings)?;
+            }
             let rating_label_arg = args
                 .get("rating_label")
                 .and_then(Value::as_str)
@@ -4476,8 +4835,9 @@ fn dispatch_tool(
             let job_cancel = Arc::new(AtomicBool::new(false));
             let record = McpJobRecord {
                 id: job_id,
+                owner_pid: std::process::id(),
                 input_path: input_path.clone(),
-                output_path: amc_media::effective_output_target(preset, &output_path),
+                output_path: eff_target,
                 preset: format!("{preset:?}"),
                 state: McpJobState::Queued,
                 progress: 0.0,
@@ -4615,7 +4975,7 @@ fn dispatch_tool(
                             width: w,
                             height: h,
                             fps: options.waveform_fps.clamp(15, 60),
-                            band_count: options.waveform_bands.clamp(16, 128),
+                            band_count: options.waveform_bands.clamp(8, 128),
                             normalize: options.waveform_normalize,
                             foreground: Rgb::new(fr, fg, fb),
                             foreground_gradient_end: options
@@ -4907,44 +5267,12 @@ fn dispatch_tool(
                     Err(_) => Err("Internal worker panic during conversion job".into()),
                 };
 
-                // Atomically commit terminal job state before recording history/ledger/sidecars
-                // so a concurrent `cancel_job` never causes a Cancelled job to be logged as Done.
-                let mut completed_final_path: Option<PathBuf> = None;
-                if let Ok(mut guard) = mcp_jobs().lock()
-                    && let Some(rec) = guard.get_mut(&job_id)
+                // Write metadata sidecar, completed-output ledger, and encode history BEFORE
+                // publishing `McpJobState::Done`, so `wait_for_job` observes artifacts on disk
+                // immediately and client EOF cannot terminate the worker mid-write.
+                if let Ok(ref final_path) = run_res
+                    && !job_cancel.load(Ordering::Acquire)
                 {
-                    rec.warnings = warnings;
-                    rec.finished_at_utc = Some(now_utc_secs());
-                    let cancelled = rec.state == McpJobState::Cancelling
-                        || rec.state == McpJobState::Cancelled
-                        || job_cancel.load(Ordering::Acquire);
-                    if cancelled {
-                        rec.state = McpJobState::Cancelled;
-                        rec.eta = None;
-                    } else {
-                        match run_res {
-                            Ok(final_path) => {
-                                rec.output_path = final_path.clone();
-                                rec.progress = 1.0;
-                                rec.eta = None;
-                                rec.state = McpJobState::Done;
-                                completed_final_path = Some(final_path);
-                            }
-                            Err(msg) if msg == "__CANCELLED__" => {
-                                rec.state = McpJobState::Cancelled;
-                                rec.eta = None;
-                            }
-                            Err(err) => {
-                                rec.state = McpJobState::Failed;
-                                rec.error = Some(err);
-                                rec.eta = None;
-                            }
-                        }
-                    }
-                    save_persisted_mcp_jobs(&guard);
-                }
-
-                if let Some(ref final_path) = completed_final_path {
                     if gen_sidecar {
                         let sc_path = sidecar_path_for(final_path, sidecar_fmt);
                         let content = render_metadata_sidecar(
@@ -4966,6 +5294,39 @@ fn dispatch_tool(
                         record_history,
                         history_retention_days,
                     );
+                }
+
+                if let Ok(mut guard) = mcp_jobs().lock()
+                    && let Some(rec) = guard.get_mut(&job_id)
+                {
+                    rec.warnings = warnings;
+                    rec.finished_at_utc = Some(now_utc_secs());
+                    let cancelled = rec.state == McpJobState::Cancelling
+                        || rec.state == McpJobState::Cancelled
+                        || job_cancel.load(Ordering::Acquire);
+                    if cancelled {
+                        rec.state = McpJobState::Cancelled;
+                        rec.eta = None;
+                    } else {
+                        match run_res {
+                            Ok(final_path) => {
+                                rec.output_path = final_path;
+                                rec.progress = 1.0;
+                                rec.eta = None;
+                                rec.state = McpJobState::Done;
+                            }
+                            Err(msg) if msg == "__CANCELLED__" => {
+                                rec.state = McpJobState::Cancelled;
+                                rec.eta = None;
+                            }
+                            Err(err) => {
+                                rec.state = McpJobState::Failed;
+                                rec.error = Some(err);
+                                rec.eta = None;
+                            }
+                        }
+                    }
+                    save_persisted_mcp_jobs(&guard);
                 }
             });
 
@@ -5554,11 +5915,10 @@ fn dispatch_tool(
                 .unwrap_or(50);
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
-            let approved_roots: Vec<PathBuf> = settings
-                .mcp_approved_folders
-                .iter()
-                .map(|p| normalize_policy_path(p))
-                .collect();
+            let mut approved_roots: Vec<PathBuf> = Vec::with_capacity(settings.mcp_approved_folders.len());
+            for p in &settings.mcp_approved_folders {
+                approved_roots.push(normalize_policy_path(p)?);
+            }
             let roots: Vec<PathBuf> = if let Some(folder) = args.get("folder").and_then(Value::as_str) {
                 vec![PathBuf::from(folder)]
             } else {
@@ -5569,7 +5929,9 @@ fn dispatch_tool(
             let mut stack: Vec<PathBuf> = roots.clone();
             let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
             while let Some(dir) = stack.pop() {
-                let norm_dir = normalize_policy_path(&dir);
+                let Ok(norm_dir) = normalize_policy_path(&dir) else {
+                    continue;
+                };
                 if !approved_roots.iter().any(|r| norm_dir.starts_with(r))
                     || !visited_dirs.insert(norm_dir)
                 {
@@ -5580,7 +5942,9 @@ fn dispatch_tool(
                 };
                 for entry in rd.flatten() {
                     let path = entry.path();
-                    let norm_entry = normalize_policy_path(&path);
+                    let Ok(norm_entry) = normalize_policy_path(&path) else {
+                        continue;
+                    };
                     if !approved_roots.iter().any(|r| norm_entry.starts_with(r)) {
                         continue;
                     }
@@ -6691,5 +7055,62 @@ mod tests {
             .collect();
         assert_eq!(req_fields, vec!["video_path"]);
         assert!(embed_def["inputSchema"]["properties"]["tracks"].is_object());
+    }
+
+    #[test]
+    fn mcp_blocks_protocol_uri_whitespace_flag_paths_and_enforces_jsonrpc_conformance() {
+        let approved = tempfile::tempdir().unwrap();
+        let s = AppSettings {
+            mcp_enabled: true,
+            mcp_approved_folders: vec![approved.path().to_path_buf()],
+            output_dir: approved.path().to_path_buf(),
+            ..Default::default()
+        };
+        let bins = MediaBinaries::default();
+
+        // Protocol/URI paths, leading '-', and whitespace-padded paths must be rejected
+        for bad in [
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "concat:/etc/hosts|/etc/passwd",
+            "-version",
+            &format!(" {}", approved.path().join("a.mp4").display()),
+            &format!("{} ", approved.path().join("a.mp4").display()),
+        ] {
+            assert!(
+                enforce_mcp_approved_folders("probe_media", &json!({ "path": bad }), &s).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // JSON-RPC 2.0 conformance: reject id=null, missing jsonrpc, unknown tool -> -32602
+        let null_id = handle_request(
+            &json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }),
+            &s,
+            &bins,
+        )
+        .unwrap();
+        assert_eq!(null_id["error"]["code"], -32600);
+
+        let bad_ver = handle_request(
+            &json!({ "jsonrpc": "1.0", "id": 1, "method": "ping" }),
+            &s,
+            &bins,
+        )
+        .unwrap();
+        assert_eq!(bad_ver["error"]["code"], -32600);
+
+        let unknown_tool = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "nonexistent_tool", "arguments": {} }
+            }),
+            &s,
+            &bins,
+        )
+        .unwrap();
+        assert_eq!(unknown_tool["error"]["code"], -32602);
     }
 }

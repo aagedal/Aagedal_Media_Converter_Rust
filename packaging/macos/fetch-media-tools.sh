@@ -59,7 +59,11 @@ if [ ! -x "${BIN_DIR}/rclone" ]; then
         -o "${RCLONE_ZIP}"
     rm -rf "${WORK_DIR}/rclone-extract"
     unzip -qo "${RCLONE_ZIP}" -d "${WORK_DIR}/rclone-extract"
-    RCLONE_BIN="$(find "${WORK_DIR}/rclone-extract" -maxdepth 2 -type f -name rclone | head -n 1)"
+    RCLONE_BIN="$(find "${WORK_DIR}/rclone-extract" -maxdepth 2 -type f -name rclone -print -quit)"
+    if [ -z "${RCLONE_BIN}" ] || [ ! -f "${RCLONE_BIN}" ]; then
+        echo "ERROR: Could not locate rclone binary inside ${RCLONE_ZIP}" >&2
+        exit 1
+    fi
     install -m755 "${RCLONE_BIN}" "${BIN_DIR}/rclone"
 fi
 
@@ -87,7 +91,11 @@ if [ ! -x "${BIN_DIR}/raw2bmx" ] || [ ! -x "${BIN_DIR}/bmxtranswrap" ] || [ ! -x
         -DBMX_BUILD_EXPAT_SOURCE=ON
     cmake --build "${BMX_BUILD}" -j "${CPU_COUNT}" --target raw2bmx bmxtranswrap mxf2raw
     for tool in raw2bmx bmxtranswrap mxf2raw; do
-        src_bin="$(find "${BMX_BUILD}" -type f -name "${tool}" -perm +111 | head -n 1)"
+        src_bin="$(find "${BMX_BUILD}" -type f -name "${tool}" -perm +111 -print -quit)"
+        if [ -z "${src_bin}" ] || [ ! -x "${src_bin}" ]; then
+            echo "ERROR: Could not locate built ${tool} binary under ${BMX_BUILD}" >&2
+            exit 1
+        fi
         install -m755 "${src_bin}" "${BIN_DIR}/${tool}"
     done
 fi
@@ -129,7 +137,8 @@ if [ ! -x "${BIN_DIR}/ssimulacra2_rs" ] && command -v cargo >/dev/null 2>&1; the
     echo "Building ssimulacra2_rs..."
     SSIM_ROOT="${WORK_DIR}/ssimulacra2-root"
     rm -rf "${SSIM_ROOT}"
-    cargo install --locked --root "${SSIM_ROOT}" ssimulacra2_rs
+    MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}" \
+        cargo install --locked --root "${SSIM_ROOT}" ssimulacra2_rs
     install -m755 "${SSIM_ROOT}/bin/ssimulacra2_rs" "${BIN_DIR}/ssimulacra2_rs"
 fi
 

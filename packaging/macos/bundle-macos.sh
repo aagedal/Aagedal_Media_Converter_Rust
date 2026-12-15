@@ -67,6 +67,8 @@ verify_macos_macho_portable() {
     fi
 }
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
 if [ "${SKIP_CARGO}" -eq 0 ]; then
     cargo build --release --workspace --manifest-path "${ROOT_DIR}/Cargo.toml"
 fi
@@ -177,8 +179,13 @@ fi
 if command -v codesign >/dev/null 2>&1; then
     SIGN_ID="${AMC_CODESIGN_IDENTITY:--}"
     SIGN_OPTS=(--force --sign "${SIGN_ID}")
+    APP_SIGN_OPTS=(--force --sign "${SIGN_ID}")
     if [ "${SIGN_ID}" != "-" ]; then
         SIGN_OPTS+=(--options runtime --timestamp)
+        APP_SIGN_OPTS+=(--options runtime --timestamp)
+        if [ -f "${ROOT_DIR}/packaging/macos/entitlements.plist" ]; then
+            APP_SIGN_OPTS+=(--entitlements "${ROOT_DIR}/packaging/macos/entitlements.plist")
+        fi
     fi
     echo "Signing ${OUT_DIR} inside-out with identity '${SIGN_ID}'..."
     for f in "${OUT_DIR}/Contents/Frameworks/"*.dylib "${OUT_DIR}/Contents/MacOS/bin/"*; do
@@ -186,8 +193,8 @@ if command -v codesign >/dev/null 2>&1; then
         codesign "${SIGN_OPTS[@]}" "${f}"
     done
     codesign "${SIGN_OPTS[@]}" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter-mcp"
-    codesign "${SIGN_OPTS[@]}" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
-    codesign "${SIGN_OPTS[@]}" "${OUT_DIR}"
+    codesign "${APP_SIGN_OPTS[@]}" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
+    codesign "${APP_SIGN_OPTS[@]}" "${OUT_DIR}"
 fi
 
 echo "Built self-contained macOS bundle at: ${OUT_DIR}"

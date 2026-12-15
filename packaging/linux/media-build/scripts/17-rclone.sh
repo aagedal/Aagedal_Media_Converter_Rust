@@ -39,7 +39,7 @@ else
     python3 -m zipfile -e "${ZIP_PATH}" "${EXTRACT_DIR}"
 fi
 
-SRC_BIN="$(find "${EXTRACT_DIR}" -maxdepth 2 -type f -name rclone | head -n 1)"
+SRC_BIN="$(find "${EXTRACT_DIR}" -maxdepth 2 -type f -name rclone -print -quit)"
 if [ -z "${SRC_BIN}" ] || [ ! -f "${SRC_BIN}" ]; then
     echo "ERROR: Could not find rclone binary inside ${ZIP_PATH}" >&2
     exit 1
@@ -48,7 +48,8 @@ fi
 copy_dist_binary "${SRC_BIN}" "${DEST_BIN}"
 # rclone is a statically linked Go binary; verify no unexpected DT_NEEDED entries exist.
 verify_linux_elf_deps "${DEST_BIN}"
-"${DEST_BIN}" --version | head -n 1
+RCLONE_VER_OUT="$("${DEST_BIN}" --version)"
+printf '%s\n' "${RCLONE_VER_OUT}" | sed -n '1p'
 
 echo "rclone installed to ${DEST_BIN}"
 mark_complete "${COMPONENT}"

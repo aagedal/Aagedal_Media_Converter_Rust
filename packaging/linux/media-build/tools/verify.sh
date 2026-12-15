@@ -28,7 +28,8 @@ for bin in "${FFMPEG}" "${FFPROBE}"; do
         exit 1
     fi
     echo "Checking $(basename "${bin}"):"
-    "${bin}" -version | head -n 1
+    VER_OUT="$("${bin}" -version)"
+    printf '%s\n' "${VER_OUT}" | sed -n '1p'
     verify_linux_elf_deps "${bin}"
     echo "  ldd OK"
 done

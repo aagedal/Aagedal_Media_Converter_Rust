@@ -17,14 +17,20 @@ echo "Building Leptonica ${LEPTONICA_VERSION} + Tesseract ${TESSERACT_VERSION} (
 mkdir -p "${SOURCE_DIR}" "${BUILD_DIR}" "${ARCH_DIST_DIR}/bin" "${ARCH_DIST_DIR}/tessdata"
 cd "${SOURCE_DIR}"
 
-# 1. Static Leptonica (uses static libpng + libwebp built in earlier steps + system zlib)
+# 1. Static Leptonica (uses static libpng built in 11-extras.sh + system zlib; AMC feeds PNG frames)
 LEPT_SRC="${SOURCE_DIR}/leptonica-${LEPTONICA_VERSION}"
 if [ ! -d "${LEPT_SRC}" ]; then
     download_file \
         "https://github.com/DanBloomberg/leptonica/releases/download/${LEPTONICA_VERSION}/leptonica-${LEPTONICA_VERSION}.tar.gz" \
         "leptonica-${LEPTONICA_VERSION}.tar.gz"
-    tar xf "leptonica-${LEPTONICA_VERSION}.tar.gz"
+    rm -rf "${LEPT_SRC}.tmp"
+    mkdir -p "${LEPT_SRC}.tmp"
+    tar xf "leptonica-${LEPTONICA_VERSION}.tar.gz" --strip-components=1 -C "${LEPT_SRC}.tmp"
+    mv "${LEPT_SRC}.tmp" "${LEPT_SRC}"
 fi
+
+PNG_STATIC_LIB="${LIB_DIR}/libpng.a"
+[ -f "${PNG_STATIC_LIB}" ] || PNG_STATIC_LIB="${LIB_DIR}/libpng16.a"
 
 LEPT_BUILD="${BUILD_DIR}/leptonica-${LEPTONICA_VERSION}"
 rm -rf "${LEPT_BUILD}"
@@ -35,6 +41,9 @@ cmake -S "${LEPT_SRC}" -B "${LEPT_BUILD}" \
     -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_PREFIX_PATH="${INSTALL_DIR}" \
+    -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
+    -DPNG_LIBRARY="${PNG_STATIC_LIB}" \
+    -DPNG_PNG_INCLUDE_DIR="${INCLUDE_DIR}" \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DBUILD_SHARED_LIBS=OFF \
     -DBUILD_PROG=OFF \
@@ -44,7 +53,7 @@ cmake -S "${LEPT_SRC}" -B "${LEPT_BUILD}" \
     -DENABLE_GIF=OFF \
     -DENABLE_JPEG=OFF \
     -DENABLE_TIFF=OFF \
-    -DENABLE_WEBP=ON \
+    -DENABLE_WEBP=OFF \
     -DENABLE_OPENJPEG=OFF
 ninja -C "${LEPT_BUILD}" -j "${CPU_COUNT}"
 ninja -C "${LEPT_BUILD}" install
@@ -99,7 +108,8 @@ download_file \
     "${SRC_ENG}"
 install -m644 "${SRC_ENG}" "${DEST_TESSDATA}"
 
-TESSDATA_PREFIX="${ARCH_DIST_DIR}/tessdata" "${DEST_BIN}" --version | head -n 1
+TESS_VER_OUT="$(TESSDATA_PREFIX="${ARCH_DIST_DIR}/tessdata" "${DEST_BIN}" --version)"
+printf '%s\n' "${TESS_VER_OUT}" | sed -n '1p'
 TESSDATA_PREFIX="${ARCH_DIST_DIR}/tessdata" "${DEST_BIN}" --list-langs
 
 echo "Tesseract + eng.traineddata installed to ${DEST_BIN} and ${DEST_TESSDATA}"
