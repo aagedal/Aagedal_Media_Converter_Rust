@@ -137,12 +137,14 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
         }
         2 => {
             if add == 31 {
-                // Indefinite-length byte string
+                // Indefinite-length byte string (must terminate with 0xFF break)
                 let mut out = Vec::new();
+                let mut closed = false;
                 while reader.remaining() > 0 {
                     let peek = reader.remaining_slice()[0];
                     if peek == 0xFF {
                         reader.read_u8()?;
+                        closed = true;
                         break;
                     }
                     let chunk = decode_item(reader, depth + 1)?;
@@ -154,6 +156,11 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                         ));
                     }
                 }
+                if !closed {
+                    return Err(MetadataError::InvalidCbor(
+                        "Unterminated indefinite byte string".into(),
+                    ));
+                }
                 Ok(CborValue::Bytes(out))
             } else {
                 let len = usize::try_from(read_additional(reader, add)?)
@@ -164,10 +171,12 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
         3 => {
             if add == 31 {
                 let mut out = String::new();
+                let mut closed = false;
                 while reader.remaining() > 0 {
                     let peek = reader.remaining_slice()[0];
                     if peek == 0xFF {
                         reader.read_u8()?;
+                        closed = true;
                         break;
                     }
                     let chunk = decode_item(reader, depth + 1)?;
@@ -178,6 +187,11 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                             "Non-text chunk in indefinite text string".into(),
                         ));
                     }
+                }
+                if !closed {
+                    return Err(MetadataError::InvalidCbor(
+                        "Unterminated indefinite text string".into(),
+                    ));
                 }
                 Ok(CborValue::Text(out))
             } else {
@@ -192,12 +206,19 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
         4 => {
             let mut items = Vec::new();
             if add == 31 {
+                let mut closed = false;
                 while reader.remaining() > 0 {
                     if reader.remaining_slice()[0] == 0xFF {
                         reader.read_u8()?;
+                        closed = true;
                         break;
                     }
                     items.push(decode_item(reader, depth + 1)?);
+                }
+                if !closed {
+                    return Err(MetadataError::InvalidCbor(
+                        "Unterminated indefinite array".into(),
+                    ));
                 }
             } else {
                 let len = usize::try_from(read_additional(reader, add)?)
@@ -217,14 +238,21 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
         5 => {
             let mut pairs = Vec::new();
             if add == 31 {
+                let mut closed = false;
                 while reader.remaining() > 0 {
                     if reader.remaining_slice()[0] == 0xFF {
                         reader.read_u8()?;
+                        closed = true;
                         break;
                     }
                     let k = decode_item(reader, depth + 1)?;
                     let v = decode_item(reader, depth + 1)?;
                     pairs.push((k, v));
+                }
+                if !closed {
+                    return Err(MetadataError::InvalidCbor(
+                        "Unterminated indefinite map".into(),
+                    ));
                 }
             } else {
                 let len = usize::try_from(read_additional(reader, add)?)
@@ -249,6 +277,7 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
             Ok(CborValue::Tag(tag, Box::new(inner)))
         }
         7 => match add {
+            0..=19 => Ok(CborValue::Null),
             20 => Ok(CborValue::Bool(false)),
             21 => Ok(CborValue::Bool(true)),
             22 | 23 => Ok(CborValue::Null),
@@ -259,7 +288,9 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
             25 => Ok(CborValue::Float(decode_f16(reader.read_u16_be()?))),
             26 => Ok(CborValue::Float(reader.read_f32()? as f64)),
             27 => Ok(CborValue::Float(reader.read_f64()?)),
-            _ => Ok(CborValue::Null),
+            _ => Err(MetadataError::InvalidCbor(format!(
+                "Invalid CBOR simple/break additional info: {add}"
+            ))),
         },
         _ => unreachable!(),
     }
@@ -293,5 +324,16 @@ mod tests {
         assert_eq!(val.get_str("n"), Some(&CborValue::Negative(-5)));
         assert_eq!(val.get_str("ok").and_then(CborValue::as_bool), Some(true));
         assert_eq!(val.get_str("arr").and_then(CborValue::as_array).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rejects_unterminated_indefinite_items_and_stray_break() {
+        // Unterminated indefinite array: [1, 2 (missing 0xFF)
+        assert!(decode_cbor(&[0x9F, 0x01, 0x02]).is_err());
+        // Odd-length indefinite map: { "a": <break> }
+        assert!(decode_cbor(&[0xBF, 0x61, b'a', 0xFF]).is_err());
+        // Properly terminated indefinite map: { "a": 1 }
+        let val = decode_cbor(&[0xBF, 0x61, b'a', 0x01, 0xFF]).unwrap();
+        assert_eq!(val.get_str("a"), Some(&CborValue::Unsigned(1)));
     }
 }

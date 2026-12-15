@@ -426,7 +426,10 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
     if let Some(fmt) = raw.format {
         meta.format_name = fmt.format_name;
         meta.format_long_name = fmt.format_long_name;
-        meta.duration = fmt.duration.and_then(|s| s.parse::<f64>().ok());
+        meta.duration = fmt
+            .duration
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d > 0.0);
         meta.size_bytes = fmt.size.and_then(|s| s.parse::<u64>().ok());
         meta.bit_rate = fmt.bit_rate.and_then(|s| s.parse::<u64>().ok());
         meta.timecode = tag_ci(&fmt.tags, "timecode");
@@ -523,7 +526,10 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     frame_rate,
                     bit_depth: stream.bits_per_raw_sample.and_then(|s| s.parse().ok()),
                     bit_rate: stream.bit_rate.and_then(|s| s.parse().ok()),
-                    duration: stream.duration.and_then(|s| s.parse().ok()),
+                    duration: stream
+                        .duration
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|d| d.is_finite() && *d > 0.0),
                     color_primaries: stream.color_primaries,
                     color_transfer: stream.color_transfer,
                     color_space: stream.color_space,
@@ -578,8 +584,10 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                 });
             }
             Some("attachment") => {
+                // Use 0-based attachment-relative index to match `probe_file_native` and `-dump_attachment:t:<idx>`.
+                let att_idx = meta.attachments.len();
                 meta.attachments.push(AttachmentStream {
-                    index: stream.index,
+                    index: Some(att_idx),
                     file_name: tag_ci(&stream.tags, "filename"),
                     mime_type: tag_ci(&stream.tags, "mimetype"),
                     description: tag_ci(&stream.tags, "comment"),
@@ -627,10 +635,12 @@ pub fn extract_container_attachment(
         uuid::Uuid::new_v4()
     ));
     let mut last_stderr = String::new();
-    // Try absolute stream index first (ffprobe), then attachment-relative index (`t:<idx>`, native prober).
+    // Try attachment-relative index (`t:<idx>`) first so ffprobe and native prober agree and never
+    // accidentally extract an earlier attachment when an attachment-relative index collides with an
+    // absolute stream index; fall back to absolute index for direct callers.
     for dump_flag in [
-        format!("-dump_attachment:{stream_index}"),
         format!("-dump_attachment:t:{stream_index}"),
+        format!("-dump_attachment:{stream_index}"),
     ] {
         let _ = std::fs::remove_file(&tmp_path);
         let output = Command::new(ffmpeg_path)
@@ -903,5 +913,22 @@ mod tests {
         assert_eq!(native_mxf.video_streams[0].height, Some(576));
         assert!(!native_mxf.audio_streams.is_empty());
         assert_eq!(native_mxf.audio_streams[0].sample_rate, Some(48000));
+    }
+
+    #[test]
+    fn ffprobe_falls_back_to_stream_duration_when_format_duration_is_zero() {
+        let json = br#"{
+            "format": { "format_name": "mp4", "duration": "0.000000" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264", "duration": "12.5" },
+                { "index": 3, "codec_type": "attachment", "tags": { "filename": "fontA.ttf" } },
+                { "index": 4, "codec_type": "attachment", "tags": { "filename": "fontB.ttf" } }
+            ]
+        }"#;
+        let meta = parse_ffprobe_json(json).unwrap();
+        assert_eq!(meta.duration, Some(12.5));
+        assert_eq!(meta.attachments.len(), 2);
+        assert_eq!(meta.attachments[0].index, Some(0));
+        assert_eq!(meta.attachments[1].index, Some(1));
     }
 }

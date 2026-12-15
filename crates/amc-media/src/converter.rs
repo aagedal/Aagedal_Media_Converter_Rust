@@ -51,10 +51,7 @@ where
     }
 
     let existed_before = command.output_path.exists();
-    let is_pattern_or_special = command
-        .output_path
-        .to_string_lossy()
-        .contains('%')
+    let is_pattern_or_special = is_ffmpeg_sequence_pattern(&command.output_path)
         || command.output_path.as_os_str() == "-"
         || command.output_path.is_dir();
 
@@ -101,11 +98,10 @@ where
     // Stop watchdog before reaping `child` so `child_id` cannot be recycled and signalled.
     finished_flag.store(true, Ordering::Release);
     let _ = watchdog.join();
-    if cancel.load(Ordering::Relaxed) && child.try_wait()?.is_none() {
+    let status = wait_child_cancellable(&mut child, &cancel)?;
+    if cancel.load(Ordering::Relaxed) && !status.success() {
         cancelled_during_run = true;
-        let _ = child.kill();
     }
-    let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancelled_during_run || (cancel.load(Ordering::Relaxed) && !status.success()) {
@@ -155,6 +151,33 @@ where
     }
 
     Ok(())
+}
+
+/// Returns `true` only if `path`'s filename contains an FFmpeg printf integer sequence specifier
+/// such as `%d` or `%04d` (not literal `%` characters like `50%_final.mp4` or `%20`).
+fn is_ffmpeg_sequence_pattern(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'd' | b'i' | b'u') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Creates a unique `<stem>_generations` output directory for multi-generation recursive encoding
@@ -571,5 +594,14 @@ mod tests {
             Some("Studio Master")
         );
         assert_eq!(out_sub_meta.timecode.as_deref(), Some("01:00:00:00"));
+    }
+
+    #[test]
+    fn sequence_pattern_detection_ignores_literal_percent_in_filenames_and_dirs() {
+        assert!(is_ffmpeg_sequence_pattern(Path::new("/tmp/frame_%04d.png")));
+        assert!(is_ffmpeg_sequence_pattern(Path::new("/tmp/img_%d.jpg")));
+        assert!(!is_ffmpeg_sequence_pattern(Path::new("/tmp/Sale_50%_final.mp4")));
+        assert!(!is_ffmpeg_sequence_pattern(Path::new("/media/100%/my%20clip.mov")));
+        assert!(!is_ffmpeg_sequence_pattern(Path::new("/tmp/100%%done.mp4")));
     }
 }

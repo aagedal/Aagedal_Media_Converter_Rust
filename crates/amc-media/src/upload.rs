@@ -168,7 +168,18 @@ pub fn build_profile_rclone_env(
                 } else {
                     "http"
                 };
-                format!("{scheme}://{raw}:{}", profile.effective_port())
+                let (host, path_tail) = match raw.find('/') {
+                    Some(idx) => (&raw[..idx], &raw[idx..]),
+                    None => (raw, ""),
+                };
+                let has_port = host.rsplit_once(':').is_some_and(|(h, p)| {
+                    !h.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
+                });
+                if has_port {
+                    format!("{scheme}://{host}{path_tail}")
+                } else {
+                    format!("{scheme}://{host}:{}{path_tail}", profile.effective_port())
+                }
             };
             env.push((format!("{PREFIX}URL"), url));
             env.push((format!("{PREFIX}VENDOR"), "other".into()));
@@ -231,7 +242,7 @@ pub fn test_rclone_connection(
         .active_profile()
         .is_some_and(|p| p.backend != UploadBackendType::RcloneRemote)
     {
-        args.push("--config=/dev/null".into());
+        args.push("--config=".into());
     }
     args.push("--".into());
     args.push(dest.clone());
@@ -436,10 +447,7 @@ where
         // Stop watchdog before reaping `child` so PID cannot be recycled and signalled.
         finished.store(true, Ordering::Release);
         let _ = watchdog.join();
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
+        let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
 
         if cancel.load(Ordering::Relaxed) {
             return Err(UploadError::Cancelled);
@@ -550,7 +558,7 @@ pub fn import_filezilla_server_to_rclone(
                 });
             }
             args[pos] = format!("pass={obscured}");
-            args.push("--obscure=false".to_string());
+            args.push("--no-obscure".to_string());
         }
     }
     let out = Command::new(rclone_path)
@@ -584,5 +592,22 @@ mod tests {
         let pct_name = "2026/12/03 23:00:01 NOTICE: my%20clip.mp4: 25 MiB / 50 MiB, 50%, 5.0 MiB/s, ETA 5s";
         let p2 = parse_rclone_stats_line(pct_name).unwrap();
         assert!((p2.fraction - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn webdav_url_inserts_port_after_host_not_path() {
+        let mut profile = UploadProfile::new_for_backend(UploadBackendType::WebDav);
+        profile.server = "cloud.example.com/remote.php/dav/files/alice".into();
+        profile.port = 443;
+        profile.use_ftps = true;
+        let env = build_profile_rclone_env(Path::new("rclone"), &profile).unwrap();
+        let url = env
+            .iter()
+            .find(|(k, _)| k == "RCLONE_CONFIG_AMC_UPLOAD_URL")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            url,
+            Some("https://cloud.example.com:443/remote.php/dav/files/alice")
+        );
     }
 }

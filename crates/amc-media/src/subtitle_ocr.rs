@@ -162,7 +162,15 @@ where
         (BitmapSubtitleFormat::Pgs, parse_pgs_sup(&bytes)?, None)
     } else if ext == "idx" {
         let idx_text = fs::read_to_string(input)?;
-        let sub_path = input.with_extension("sub");
+        let sub_path = {
+            let lower = input.with_extension("sub");
+            if lower.is_file() {
+                lower
+            } else {
+                let upper = input.with_extension("SUB");
+                if upper.is_file() { upper } else { lower }
+            }
+        };
         let sub_bytes = fs::read(&sub_path).map_err(|e| {
             SubtitleOcrError::ExtractFailed(format!(
                 "Missing sibling .sub file ({}): {e}",

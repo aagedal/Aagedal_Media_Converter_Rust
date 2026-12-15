@@ -509,7 +509,8 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         let is_audio_only = meta
             .as_ref()
             .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
-        let effective_preset = if is_audio_only
+        let effective_preset = if launch.preset.is_none()
+            && is_audio_only
             && settings.default_waveform_video_enabled
             && preset != ExportPreset::Av2
         {
@@ -531,6 +532,23 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             failed += 1;
             continue;
         }
+        let mut default_meta_edits = amc_core::MetadataEdits {
+            timecode_mode: settings.default_timecode_mode,
+            ..Default::default()
+        };
+        if settings.default_timecode_mode == amc_core::TimecodeMode::Manual {
+            let tc = settings.default_manual_timecode.trim();
+            if !tc.is_empty() {
+                default_meta_edits.timecode_override = Some(tc.to_string());
+            }
+        }
+        let meta_edits_opt = (!default_meta_edits.is_empty()).then_some(default_meta_edits);
+        let audio_routing_opt = (effective_preset == ExportPreset::VideoLoop
+            && settings.videoloop_mute_by_default)
+            .then(|| amc_core::AudioRoutingConfig {
+                mute_all: true,
+                ..Default::default()
+            });
         let source_fps = meta
             .as_ref()
             .and_then(|m| m.primary_video())
@@ -620,6 +638,14 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                             fps_denominator: fps_den,
                             duration_secs: dur,
                         };
+                        let av2_meta = meta_edits_opt.as_ref().and_then(|e| {
+                            let tc = e.timecode_override.clone();
+                            (tc.is_some() || e.title.is_some()).then(|| amc_core::MatroskaMetadata {
+                                title: e.title.clone(),
+                                timecode: tc,
+                                ..Default::default()
+                            })
+                        });
                         run_av2_conversion(
                             ffmpeg,
                             avmenc,
@@ -629,7 +655,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                             Av2TrimPlan { start: 0.0, end: None },
                             None,
                             &options.av2,
-                            None,
+                            av2_meta.as_ref(),
                             cancel.clone(),
                             |_| {},
                         )
@@ -794,6 +820,8 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                         &options,
                         &TrimPlan::default(),
                         &CommandExtras {
+                            audio_routing: audio_routing_opt.as_ref(),
+                            metadata_edits: meta_edits_opt.as_ref(),
                             image_sequence: image_seq.as_ref(),
                             loudness: Some(&options.loudness),
                             loudness_measurement: measured.as_ref(),
@@ -823,6 +851,9 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     run_conversion(ffmpeg, &c, cancel.clone(), |_| {})
                         .map_err(|e| e.to_string())?;
                     let mut final_out = output.clone();
+                    let tc_override = meta_edits_opt
+                        .as_ref()
+                        .and_then(|e| e.timecode_override.as_deref());
                     match apply_post_encode_mxf_processing_with_mca_defaults(
                         Some(ffmpeg),
                         binaries.bmxtranswrap.as_deref(),
@@ -830,9 +861,9 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                         &options,
                         &final_out,
                         meta.as_ref(),
-                        None,
+                        audio_routing_opt.as_ref(),
                         Some(&settings.avc_intra_mca_defaults),
-                        None,
+                        tc_override,
                         None,
                         cancel.clone(),
                         |_| {},
@@ -926,7 +957,10 @@ fn main() {
                 Some(lvl) => EnvFilter::new(lvl),
                 None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
             };
-            tracing_subscriber::fmt().with_env_filter(filter).init();
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .init();
 
             if launch.headless {
                 let code = run_headless_batch(launch);

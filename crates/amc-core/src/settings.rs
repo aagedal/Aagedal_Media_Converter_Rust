@@ -884,8 +884,9 @@ impl PlayerTimecodeDisplayMode {
 
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
 
-fn default_settings_schema_version() -> u32 {
-    CURRENT_SETTINGS_SCHEMA_VERSION
+fn default_deserialized_schema_version() -> u32 {
+    // Legacy pre-schema_version configs deserialize as 0 so `migrate_in_place()` runs.
+    0
 }
 
 fn default_whisper_max_line_length() -> usize {
@@ -903,7 +904,7 @@ fn default_vad_min_silence_ms() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    #[serde(default = "default_settings_schema_version")]
+    #[serde(default = "default_deserialized_schema_version")]
     pub schema_version: u32,
     pub output_dir: PathBuf,
     #[serde(default)]
@@ -1999,5 +2000,15 @@ mod tests {
                 .shortcuts
                 .is_customized(crate::shortcuts::ShortcutCommand::PreviewClearTrim)
         );
+    }
+
+    #[test]
+    fn legacy_settings_without_schema_version_runs_v3_volume_migration() {
+        let mut legacy: AppSettings =
+            toml::from_str("fullscreen_player_volume = 0.8\n").expect("legacy TOML parses");
+        assert_eq!(legacy.schema_version, 0);
+        legacy.migrate_in_place();
+        assert_eq!(legacy.schema_version, CURRENT_SETTINGS_SCHEMA_VERSION);
+        assert!((legacy.fullscreen_player_volume - 80.0).abs() < 0.01);
     }
 }

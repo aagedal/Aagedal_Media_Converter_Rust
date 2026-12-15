@@ -836,6 +836,21 @@ pub fn validate_imf_package(dir: &Path, verify_hashes: bool) -> ImfValidationRep
     }
 
     for track in &summary.tracks {
+        if track.file_path.as_os_str().is_empty() {
+            issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "MISSING_ASSETMAP_REF".into(),
+                message: format!(
+                    "CPL references track file '{}' which is not listed in ASSETMAP.xml.",
+                    track.track_file_id
+                ),
+                file: summary
+                    .cpl_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned()),
+            });
+            continue;
+        }
         if !track.file_path.is_file() {
             issues.push(DcpValidationIssue {
                 severity: DcpValidationSeverity::Error,
@@ -897,9 +912,34 @@ pub fn validate_imf_package(dir: &Path, verify_hashes: bool) -> ImfValidationRep
                     if let (Some(id), Some(expected_hash)) = (
                         extract_tag_text(&asset, "Id"),
                         extract_tag_text(&asset, "Hash"),
-                    ) && let Some(file_path) = id_to_path.get(&id)
-                        && file_path.is_file()
-                    {
+                    ) {
+                        let Some(file_path) = id_to_path.get(&id) else {
+                            issues.push(DcpValidationIssue {
+                                severity: DcpValidationSeverity::Error,
+                                code: "PKL_MISSING_ASSETMAP_REF".into(),
+                                message: format!(
+                                    "PKL asset '{id}' is not mapped in ASSETMAP.xml."
+                                ),
+                                file: pkl_path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned()),
+                            });
+                            continue;
+                        };
+                        if !file_path.is_file() {
+                            issues.push(DcpValidationIssue {
+                                severity: DcpValidationSeverity::Error,
+                                code: "PKL_MISSING_FILE".into(),
+                                message: format!(
+                                    "PKL asset '{}' is missing on disk.",
+                                    file_path.display()
+                                ),
+                                file: file_path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned()),
+                            });
+                            continue;
+                        }
                         match sha1_base64_file(file_path) {
                             Ok(actual) if actual == expected_hash => {
                                 hashes_verified += 1;
@@ -973,16 +1013,14 @@ pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
         let Some(full) = resolve_safe_package_path(dir, &rel) else {
             continue;
         };
-        if full.is_file() {
-            if cpl_path.is_none()
-                && rel.to_ascii_lowercase().ends_with(".xml")
-                && fs::read_to_string(&full)
-                    .is_ok_and(|t| t.contains("CompositionPlaylist"))
-            {
-                cpl_path = Some(full.clone());
-            }
-            id_to_path.insert(id, full);
+        if full.is_file()
+            && cpl_path.is_none()
+            && rel.to_ascii_lowercase().ends_with(".xml")
+            && fs::read_to_string(&full).is_ok_and(|t| t.contains("CompositionPlaylist"))
+        {
+            cpl_path = Some(full.clone());
         }
+        id_to_path.insert(id, full);
     }
 
     let cpl_path = cpl_path.ok_or_else(|| "No IMF CompositionPlaylist XML found".to_string())?;
@@ -1027,28 +1065,37 @@ pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
                 }
                 let tid = extract_tag_text(&res, "TrackFileId")
                     .or_else(|| extract_tag_text(&res, "Id"));
-                if let Some(tid) = tid
-                    && let Some(path) = id_to_path.get(&tid)
-                {
+                if let Some(tid) = tid {
                     let dur = extract_tag_text(&res, "SourceDuration")
                         .or_else(|| extract_tag_text(&res, "IntrinsicDuration"))
                         .and_then(|s| s.parse::<u64>().ok());
-                    if !essence_files.contains(path) {
-                        essence_files.push(path.clone());
+                    if let Some(path) = id_to_path.get(&tid) {
+                        if path.is_file() && !essence_files.contains(path) {
+                            essence_files.push(path.clone());
+                        }
+                        tracks.push(ImfTrackSummary {
+                            kind: kind.into(),
+                            track_file_id: tid,
+                            file_path: path.clone(),
+                            duration_frames: dur,
+                        });
+                    } else if extract_tag_text(&res, "TrackFileId").is_some() {
+                        tracks.push(ImfTrackSummary {
+                            kind: kind.into(),
+                            track_file_id: tid,
+                            file_path: PathBuf::new(),
+                            duration_frames: dur,
+                        });
                     }
-                    tracks.push(ImfTrackSummary {
-                        kind: kind.into(),
-                        track_file_id: tid,
-                        file_path: path.clone(),
-                        duration_frames: dur,
-                    });
                 }
             }
             if let Some(tid) = extract_tag_text(&seq, "Id")
                 && let Some(path) = id_to_path.get(&tid)
-                && !essence_files.contains(path)
+                && !tracks.iter().any(|t| t.track_file_id == tid)
             {
-                essence_files.push(path.clone());
+                if path.is_file() && !essence_files.contains(path) {
+                    essence_files.push(path.clone());
+                }
                 tracks.push(ImfTrackSummary {
                     kind: kind.into(),
                     track_file_id: tid,
@@ -1061,14 +1108,16 @@ pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
     }
 
     // Fallback: include any .mxf files mapped in ASSETMAP if sequences used prefixed tags.
-    if essence_files.is_empty() {
+    if tracks.is_empty() && essence_files.is_empty() {
         for (id, path) in &id_to_path {
             if path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
             {
-                essence_files.push(path.clone());
+                if path.is_file() {
+                    essence_files.push(path.clone());
+                }
                 tracks.push(ImfTrackSummary {
                     kind: "Essence".into(),
                     track_file_id: id.clone(),
@@ -1514,6 +1563,28 @@ mod tests {
         let bad_report = validate_imf_package(dir.path(), false);
         assert!(!bad_report.valid);
         assert!(bad_report.issues.iter().any(|i| i.code == "DANGLING_SOURCE_ENCODING"));
+
+        // Restore valid CPL, then delete video.mxf and verify validator flags missing track & PKL file
+        fs::write(dir.path().join(&cpl_name), &cpl_xml).unwrap();
+        fs::remove_file(dir.path().join("video.mxf")).unwrap();
+        let missing_report = validate_imf_package(dir.path(), true);
+        assert!(!missing_report.valid);
+        assert!(
+            missing_report
+                .issues
+                .iter()
+                .any(|i| i.code == "MISSING_TRACK_FILE"),
+            "issues: {:?}",
+            missing_report.issues
+        );
+        assert!(
+            missing_report
+                .issues
+                .iter()
+                .any(|i| i.code == "PKL_MISSING_FILE"),
+            "issues: {:?}",
+            missing_report.issues
+        );
     }
 
     #[test]

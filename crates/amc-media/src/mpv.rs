@@ -1248,13 +1248,12 @@ impl MpvPlayer {
         if let Some(fps) = mf_fps.filter(|f| f.is_finite() && *f > 0.0) {
             let _ = self.set_property_str("mf-fps", &format!("{fps:.6}"));
         }
-        match external_audio.filter(|p| !p.as_os_str().is_empty()) {
-            Some(audio_path) => {
-                let _ = self.set_property_str("audio-files", &audio_path.to_string_lossy());
-            }
-            None => {
-                let _ = self.set_property_str("audio-files", "");
-            }
+        // Clear `audio-files` first, then append a single literal path via `change-list` so paths
+        // containing `:` (Unix) or `;` (Windows) are never split as path-list delimiters.
+        let _ = self.set_property_str("audio-files", "");
+        if let Some(audio_path) = external_audio.filter(|p| !p.as_os_str().is_empty()) {
+            let audio_str = audio_path.to_string_lossy();
+            let _ = self.command(&["change-list", "audio-files", "append", &audio_str]);
         }
         match start_secs.filter(|t| t.is_finite() && *t > 0.0005) {
             Some(t) => {

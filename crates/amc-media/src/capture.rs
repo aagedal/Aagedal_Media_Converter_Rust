@@ -835,7 +835,9 @@ pub fn capture_preview_png(
         }
     }
 
-    if let Some(grim) = &caps.grim {
+    if caps.is_wayland
+        && let Some(grim) = &caps.grim
+    {
         let mut cmd = Command::new(grim);
         if let Some(r) = region.filter(|r| r.is_valid()) {
             cmd.args(["-g", &r.wl_geometry()]);
@@ -852,7 +854,8 @@ pub fn capture_preview_png(
         }
     }
 
-    if let Some(ffmpeg) = &caps.ffmpeg
+    if caps.ffmpeg_x11grab
+        && let Some(ffmpeg) = &caps.ffmpeg
         && let Some(x11) = &caps.x11_display
     {
         let (x, y, w, h) = if let Some(r) = region.filter(|r| r.is_valid()) {
@@ -954,8 +957,10 @@ pub fn take_screenshot_to_file(
     }
 
     // Full-resolution X11 fallback via FFmpeg x11grab (do not downscale like capture_preview_png).
-    if let (Some(ffmpeg), Some(x11)) = (&caps.ffmpeg, &caps.x11_display) {
-        let _ = &grim_err;
+    let mut x11_err: Option<String> = None;
+    if caps.ffmpeg_x11grab
+        && let (Some(ffmpeg), Some(x11)) = (&caps.ffmpeg, &caps.x11_display)
+    {
         let (x, y, w, h) = if let Some(r) = region.filter(|r| r.is_valid()) {
             let n = r.normalized();
             (n.x, n.y, n.width, n.height)
@@ -987,11 +992,16 @@ pub fn take_screenshot_to_file(
         if out.status.success() && output_path.is_file() {
             return Ok(output_path.to_path_buf());
         }
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !msg.is_empty() {
+            x11_err = Some(msg);
+        }
     }
 
-    let png = capture_preview_png(caps, display, region)?;
-    std::fs::write(output_path, png)?;
-    Ok(output_path.to_path_buf())
+    if let Some(err) = grim_err.or(x11_err) {
+        return Err(CaptureError::ProcessFailed(err));
+    }
+    Err(CaptureError::PreviewUnavailable)
 }
 
 #[derive(Debug, Clone)]

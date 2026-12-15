@@ -354,7 +354,10 @@ pub fn prepare_p2_shot(
         return Err(CameraCardError::Cancelled);
     }
 
-    // 1. Prefer bmxtranswrap OP1a rewrap for video shots (preserves AVC-Intra labels, field order, timecode)
+    // 1. Prefer bmxtranswrap OP1a rewrap for video shots (preserves AVC-Intra labels, field order, timecode).
+    // BBC `bmxtranswrap` interprets multiple inputs as sequential segments unless `--group` is passed.
+    // For single-clip OP-Atom shots, pass `--group`. For spanned multi-clip shots, group each clip
+    // into a temporary OP1a segment first, then concatenate those OP1a segments sequentially.
     if !audio_only
         && let Some(bmx) = binaries.bmxtranswrap.as_deref()
     {
@@ -362,15 +365,15 @@ pub fn prepare_p2_shot(
             "{cache_key}.tmp.{}.mxf",
             uuid::Uuid::new_v4()
         ));
-        let mut cmd = Command::new(bmx);
-        cmd.arg("-t").arg("op1a").arg("-o").arg(&mxf_tmp);
-        for src in &sources {
-            cmd.arg(src);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if let Ok(mut child) = cmd.spawn() {
+        let run_bmx_step = |args: &[std::ffi::OsString]| -> Result<bool, CameraCardError> {
+            let mut cmd = Command::new(bmx);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            let Ok(mut child) = cmd.spawn() else {
+                return Ok(false);
+            };
             let stderr = child.stderr.take();
             let stderr_handle = std::thread::spawn(move || {
                 let mut buf = String::new();
@@ -383,13 +386,86 @@ pub fn prepare_p2_shot(
             let wait_res = crate::converter::wait_child_cancellable(&mut child, &cancel);
             let _ = stderr_handle.join();
             if cancel.load(Ordering::Relaxed) {
+                return Err(CameraCardError::Cancelled);
+            }
+            Ok(wait_res.is_ok_and(|s| s.success()))
+        };
+
+        let bmx_ok: Result<bool, CameraCardError> = if shot.clips.len() <= 1 {
+            let mut args: Vec<std::ffi::OsString> = vec![
+                "-t".into(),
+                "op1a".into(),
+                "--group".into(),
+                "-o".into(),
+                mxf_tmp.as_os_str().to_os_string(),
+            ];
+            for src in &sources {
+                args.push(src.as_os_str().to_os_string());
+            }
+            run_bmx_step(&args)
+        } else {
+            let seg_dir = tempfile::tempdir_in(cache_dir).ok();
+            if let Some(seg_dir) = seg_dir {
+                let mut seg_paths = Vec::with_capacity(shot.clips.len());
+                let mut all_ok = true;
+                let mut cancelled_err = None;
+                for (i, clip) in shot.clips.iter().enumerate() {
+                    let seg_out = seg_dir.path().join(format!("seg_{i:03}.mxf"));
+                    let mut args: Vec<std::ffi::OsString> = vec![
+                        "-t".into(),
+                        "op1a".into(),
+                        "--group".into(),
+                        "-o".into(),
+                        seg_out.as_os_str().to_os_string(),
+                    ];
+                    if let Some(v) = &clip.video_path {
+                        args.push(v.as_os_str().to_os_string());
+                    }
+                    for a in &clip.audio_paths {
+                        args.push(a.as_os_str().to_os_string());
+                    }
+                    match run_bmx_step(&args) {
+                        Ok(true) if seg_out.is_file() => seg_paths.push(seg_out),
+                        Ok(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            cancelled_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = cancelled_err {
+                    Err(e)
+                } else if all_ok && !seg_paths.is_empty() {
+                    let mut concat_args: Vec<std::ffi::OsString> = vec![
+                        "-t".into(),
+                        "op1a".into(),
+                        "-o".into(),
+                        mxf_tmp.as_os_str().to_os_string(),
+                    ];
+                    for seg in &seg_paths {
+                        concat_args.push(seg.as_os_str().to_os_string());
+                    }
+                    run_bmx_step(&concat_args)
+                } else {
+                    Ok(false)
+                }
+            } else {
+                Ok(false)
+            }
+        };
+
+        match bmx_ok {
+            Err(CameraCardError::Cancelled) => {
                 let _ = std::fs::remove_file(&mxf_tmp);
                 return Err(CameraCardError::Cancelled);
             }
-            if wait_res.is_ok_and(|s| s.success())
-                && mxf_tmp.is_file()
-                && std::fs::metadata(&mxf_tmp).is_ok_and(|m| m.len() > 0)
-                && std::fs::rename(&mxf_tmp, &mxf_out).is_ok()
+            Ok(true)
+                if mxf_tmp.is_file()
+                    && std::fs::metadata(&mxf_tmp).is_ok_and(|m| m.len() > 0)
+                    && std::fs::rename(&mxf_tmp, &mxf_out).is_ok() =>
             {
                 // Retire superseded legacy MKV cache + marker if present.
                 let _ = std::fs::remove_file(&mkv_out);
@@ -397,6 +473,7 @@ pub fn prepare_p2_shot(
                 write_p2_card_root_marker(&mxf_out, &sources);
                 return Ok(mxf_out);
             }
+            _ => {}
         }
         let _ = std::fs::remove_file(&mxf_tmp);
     }

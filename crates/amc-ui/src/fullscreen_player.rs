@@ -64,6 +64,8 @@ pub struct FullscreenPlayerView {
     path: PathBuf,
     playlist: Vec<FullscreenPlaylistItem>,
     playlist_index: usize,
+    pending_playlist_load: bool,
+    audio_asset_generation: u64,
     auto_next: bool,
     loop_queue: bool,
     source_timecode: Option<String>,
@@ -209,6 +211,8 @@ impl FullscreenPlayerView {
             path: path.clone(),
             playlist: Vec::new(),
             playlist_index: 0,
+            pending_playlist_load: false,
+            audio_asset_generation: 0,
             auto_next: false,
             loop_queue: false,
             source_timecode: None,
@@ -351,6 +355,8 @@ impl FullscreenPlayerView {
         let Some(ffmpeg) = self.ffmpeg_path.clone() else {
             return;
         };
+        self.audio_asset_generation = self.audio_asset_generation.wrapping_add(1);
+        let expected_gen = self.audio_asset_generation;
         let expected_id = self.item_id;
         let path = self.path.clone();
         let duration = (self.state.duration > 0.0).then_some(self.state.duration);
@@ -368,7 +374,7 @@ impl FullscreenPlayerView {
                 .await;
             if let Some(img) = strip {
                 let _ = this.update(cx, |view, cx| {
-                    if view.item_id == expected_id {
+                    if view.item_id == expected_id && view.audio_asset_generation == expected_gen {
                         view.filmstrip = Some(img);
                         cx.notify();
                     }
@@ -400,7 +406,7 @@ impl FullscreenPlayerView {
                 .await;
             if let Some(img) = wave {
                 let _ = this.update(cx, |view, cx| {
-                    if view.item_id == expected_id {
+                    if view.item_id == expected_id && view.audio_asset_generation == expected_gen {
                         view.waveform = Some(img);
                         cx.notify();
                     }
@@ -429,7 +435,7 @@ impl FullscreenPlayerView {
                 .await;
             if let Some(meter) = track {
                 let _ = this.update(cx, |view, cx| {
-                    if view.item_id == expected_id {
+                    if view.item_id == expected_id && view.audio_asset_generation == expected_gen {
                         view.audio_meter = Some(meter);
                         cx.notify();
                     }
@@ -453,7 +459,7 @@ impl FullscreenPlayerView {
                 .await;
             if let Some(timeline) = lufs {
                 let _ = this.update(cx, |view, cx| {
-                    if view.item_id == expected_id {
+                    if view.item_id == expected_id && view.audio_asset_generation == expected_gen {
                         view.session_lufs = Some(timeline);
                         cx.notify();
                     }
@@ -462,32 +468,32 @@ impl FullscreenPlayerView {
         })
         .detach();
 
-        // Probe packet-level I-frame keyframes via sibling ffprobe for [ / ] jump & Shift+K snap
-        if let Some(ffprobe) = ffmpeg_kf
-            .parent()
-            .map(|dir| {
-                let name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
-                dir.join(name)
-            })
-            .filter(|p| p.is_file())
-            .or_else(|| MediaBinaries::discover().ffprobe)
-        {
-            cx.spawn(async move |this, cx| {
-                let kf = cx
-                    .background_executor()
-                    .spawn(async move { probe_keyframes(&ffprobe, &path_kf).ok() })
-                    .await;
-                if let Some(index) = kf {
-                    let _ = this.update(cx, |view, cx| {
-                        if view.item_id == expected_id {
-                            view.keyframes = index;
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
+        // Probe packet-level I-frame keyframes via sibling ffprobe off the UI thread.
+        cx.spawn(async move |this, cx| {
+            let kf = cx
+                .background_executor()
+                .spawn(async move {
+                    let ffprobe = ffmpeg_kf
+                        .parent()
+                        .map(|dir| {
+                            let name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+                            dir.join(name)
+                        })
+                        .filter(|p| p.is_file())
+                        .or_else(|| MediaBinaries::discover().ffprobe)?;
+                    probe_keyframes(&ffprobe, &path_kf).ok()
+                })
+                .await;
+            if let Some(index) = kf {
+                let _ = this.update(cx, |view, cx| {
+                    if view.item_id == expected_id && view.audio_asset_generation == expected_gen {
+                        view.keyframes = index;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn start_render_loop(&mut self, cx: &mut Context<Self>) {
@@ -682,16 +688,27 @@ impl FullscreenPlayerView {
                         peak_changed = (prev_l - view.peak_hold_l_db).abs() > 0.05
                             || (prev_r - view.peak_hold_r_db).abs() > 0.05;
                     }
-                    if view.auto_next && view.playlist.len() > 1 && !view.state.paused {
-                        let end_target = view
-                            .trim
-                            .end
-                            .unwrap_or(view.state.duration)
-                            .max(0.0);
-                        if end_target > 0.25 && view.state.position >= end_target - 0.12 {
-                            view.step_playlist(1, cx);
-                            return;
-                        }
+                    let end_target = view
+                        .trim
+                        .end
+                        .unwrap_or(view.state.duration)
+                        .max(0.0);
+                    if view.pending_playlist_load
+                        && view.state.file_loaded
+                        && (end_target <= 0.25 || view.state.position < end_target - 0.12)
+                    {
+                        view.pending_playlist_load = false;
+                    }
+                    if view.auto_next
+                        && view.playlist.len() > 1
+                        && !view.state.paused
+                        && view.state.file_loaded
+                        && !view.pending_playlist_load
+                        && end_target > 0.25
+                        && view.state.position >= end_target - 0.12
+                    {
+                        view.step_playlist(1, cx);
+                        return;
                     }
                     // Keep display awake ONLY while actively playing (Swift FullscreenPlayerView parity).
                     if !view.state.paused && view._power_guard.is_none() {
@@ -1377,12 +1394,20 @@ impl FullscreenPlayerView {
         if next_idx == self.playlist_index {
             return;
         }
-        // Save current trim back into playlist slot before switching
+        // Sync outgoing clip's playback position and trim back before switching
+        if let Some(cb) = &self.on_position_sync {
+            cb(self.item_id, self.state.position.max(0.0));
+        }
+        if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.seek = None;
+        }
         if let Some(slot) = self.playlist.get_mut(self.playlist_index) {
             slot.trim = self.trim.clone();
         }
         let entry = self.playlist[next_idx].clone();
         self.playlist_index = next_idx;
+        self.pending_playlist_load = true;
+        self.state.file_loaded = false;
         self.item_id = entry.item_id;
         self.path = entry.path.clone();
         self.title = entry

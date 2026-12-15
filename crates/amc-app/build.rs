@@ -102,7 +102,10 @@ fn ensure_macos_libmpv() {
     cmd.arg(&script_path).arg("--install-user");
     if let Some(h) = &home {
         let shared_cache = h.join("Library/Caches/com.aagedal.AagedalMediaConverter/mpvkit-cache");
+        let user_lib_dir =
+            h.join("Library/Application Support/com.aagedal.AagedalMediaConverter/lib");
         cmd.env("AMC_MPVKIT_CACHE_DIR", shared_cache);
+        cmd.env("AMC_LIBMPV_OUT_DIR", user_lib_dir);
     }
 
     match cmd.output() {

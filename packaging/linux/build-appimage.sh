@@ -118,6 +118,7 @@ install -m644 "${ROOT_DIR}/assets/icon.svg" \
     "${APPDIR}/usr/share/icons/hicolor/scalable/apps/aagedal-media-converter.svg"
 install -m644 "${ROOT_DIR}/assets/icon.svg" \
     "${APPDIR}/aagedal-media-converter.svg"
+ln -sf aagedal-media-converter.svg "${APPDIR}/.DirIcon"
 
 cat > "${APPDIR}/AppRun" << 'EOF'
 #!/usr/bin/env bash

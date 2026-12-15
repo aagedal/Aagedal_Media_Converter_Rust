@@ -146,7 +146,9 @@ pub fn read_mp4_metadata(path: &Path) -> Result<Mp4Metadata> {
                 } else if b.uuid == Some(BMFF_C2PA_UUID) {
                     let data = read_box_payload(&mut file, b.payload_offset, b.payload_size)?;
                     let slice = find_jumb_offset(&data).map(|i| &data[i..]).unwrap_or(&data);
-                    if let Ok(c2pa) = parse_c2pa_manifest_store(slice, "Embedded ISO-BMFF") {
+                    if let Ok(c2pa) = parse_c2pa_manifest_store(slice, "Embedded ISO-BMFF")
+                        && !c2pa.manifests.is_empty()
+                    {
                         meta.c2pa = Some(c2pa);
                     }
                 } else if b.payload_size <= 4 * 1024 * 1024 {
@@ -480,9 +482,16 @@ fn apply_fragment_durations(frag: &FragmentAccum, meta: &mut Mp4Metadata) {
             continue;
         }
         any_fragment = true;
-        let total_ticks = state
-            .moov_duration_ticks
+        // Prefer stts sample deltas + fragment ticks to avoid doubling when `mdhd` already
+        // records total duration while `stts` is empty (e.g. FFmpeg/CMAF fragmented MP4).
+        let sample_ticks = state
+            .moov_sample_delta
             .saturating_add(state.fragment_duration_ticks);
+        let total_ticks = if state.moov_sample_delta > 0 {
+            sample_ticks
+        } else {
+            sample_ticks.max(state.moov_duration_ticks)
+        };
         let dur_secs = total_ticks as f64 / state.timescale as f64;
         if dur_secs.is_finite() && dur_secs > max_dur {
             max_dur = dur_secs;
@@ -1287,9 +1296,24 @@ pub(crate) fn decode_aac_audio_specific_config(asc: &[u8]) -> Option<(u32, Optio
         let _ = read_bits(&mut bit_pos, 24)?;
     }
     let ch_cfg = read_bits(&mut bit_pos, 4)?;
-    // Skip SBR/PS extension header check for common AAC-LC/Main/SSR/LTP
-    let _ = aot;
+    let is_ps = aot == 29;
+    // ISO 14496-3 §1.6.2.1: explicit SBR (5) and PS (29) carry an extension sampling frequency
+    // and inner audioObjectType before GASpecificConfig.
+    if aot == 5 || aot == 29 {
+        let ext_sr_idx = read_bits(&mut bit_pos, 4)?;
+        if ext_sr_idx == 15 {
+            let _ = read_bits(&mut bit_pos, 24)?;
+        }
+        let mut inner_aot = read_bits(&mut bit_pos, 5)?;
+        if inner_aot == 31 {
+            inner_aot = 32 + read_bits(&mut bit_pos, 6)?;
+        }
+        if inner_aot == 22 {
+            let _ = read_bits(&mut bit_pos, 4)?; // extensionChannelConfiguration
+        }
+    }
     match ch_cfg {
+        1 if is_ps => Some((2, Some("stereo"))),
         1 => Some((1, Some("mono"))),
         2 => Some((2, Some("stereo"))),
         3 => Some((3, Some("3.0"))),
@@ -1356,6 +1380,7 @@ fn parse_esds_aac_layout(esds: &[u8]) -> Option<(u32, Option<&'static str>)> {
         return None;
     }
     let data = &esds[4..];
+    let mut object_type_indication: Option<u8> = None;
     let mut i = 0usize;
     while i + 2 < data.len() {
         let tag = data[i];
@@ -1391,13 +1416,20 @@ fn parse_esds_aac_layout(esds: &[u8]) -> Option<(u32, Option<&'static str>)> {
                 }
             }
             0x04 => {
-                // DecoderConfigDescriptor: 13-byte header before DecoderSpecificInfo
+                // DecoderConfigDescriptor: 1-byte objectTypeIndication + 12-byte header before DecoderSpecificInfo
                 if i + 13 > data.len() {
                     break;
                 }
+                object_type_indication = Some(data[i]);
                 i += 13;
             }
             0x05 => {
+                // Only decode AudioSpecificConfig for MPEG-4/MPEG-2 AAC object types (0x40, 0x66..=0x68).
+                if let Some(oti) = object_type_indication
+                    && !matches!(oti, 0x40 | 0x66 | 0x67 | 0x68)
+                {
+                    return None;
+                }
                 let end = i.saturating_add(size).min(data.len());
                 return decode_aac_audio_specific_config(&data[i..end]);
             }
@@ -1956,5 +1988,52 @@ mod tests {
                 assert_eq!(track.channel_layout.as_deref(), Some("5.1"));
             }
         }
+    }
+
+    #[test]
+    fn esds_ignores_non_aac_oti_and_decodes_he_aac_v2_ps_stereo() {
+        // HE-AAC v2 (AOT=29, sr_idx=6 (24kHz), ch_cfg=1, ext_sr_idx=3 (48kHz), inner_aot=2):
+        // Bits: 11101 0110 0001 0011 00010 000 -> 0xEB 0x09 0x88
+        assert_eq!(
+            decode_aac_audio_specific_config(&[0xEB, 0x09, 0x88]),
+            Some((2, Some("stereo")))
+        );
+
+        // Non-AAC objectTypeIndication (0xDD = Vorbis) inside esds must NOT be decoded as AAC
+        let mut esds_vorbis = vec![0, 0, 0, 0]; // fullbox
+        esds_vorbis.push(0x04); // DecoderConfigDescriptor
+        esds_vorbis.push(18);
+        esds_vorbis.push(0xDD); // OTI = Vorbis
+        esds_vorbis.extend_from_slice(&[0u8; 12]);
+        esds_vorbis.push(0x05); // DecoderSpecificInfo
+        esds_vorbis.push(2);
+        esds_vorbis.extend_from_slice(&[0x11, 0x90]); // would look like AAC stereo if misparsed
+        assert_eq!(parse_esds_aac_layout(&esds_vorbis), None);
+    }
+
+    #[test]
+    fn fragmented_mp4_does_not_double_duration_when_mdhd_matches_fragments() {
+        let mut frag = FragmentAccum::default();
+        frag.tracks.insert(
+            1,
+            TrackFragmentState {
+                timescale: 1000,
+                moov_duration_ticks: 10_000,
+                moov_sample_delta: 0,
+                moov_samples: 0,
+                fragment_duration_ticks: 10_000,
+                fragment_samples: 250,
+                trex_default_sample_duration: Some(40),
+                video_track_index: Some(0),
+            },
+        );
+        let mut meta = Mp4Metadata {
+            duration_secs: Some(10.0),
+            video_tracks: vec![NativeVideoTrack::default()],
+            ..Default::default()
+        };
+        apply_fragment_durations(&frag, &mut meta);
+        assert!((meta.duration_secs.unwrap() - 10.0).abs() < 1e-6);
+        assert!((meta.video_tracks[0].duration_secs.unwrap() - 10.0).abs() < 1e-6);
     }
 }

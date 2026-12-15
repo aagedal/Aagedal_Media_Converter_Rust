@@ -1824,6 +1824,33 @@ impl SettingsView {
         let yt_prof = self.settings.ytdlp_cookie_profile.clone();
         self.ytdlp_cookie_profile_input
             .update(cx, |i, cx| i.set_value(yt_prof, window, cx));
+        let wf_fg = self
+            .settings
+            .preset_options
+            .waveform_custom_fg_hex
+            .clone()
+            .unwrap_or_default();
+        self.wf_fg_hex_input
+            .update(cx, |i, cx| i.set_value(wf_fg, window, cx));
+        let wf_grad = self
+            .settings
+            .preset_options
+            .waveform_custom_bg_gradient_hex
+            .clone()
+            .unwrap_or_default();
+        self.wf_grad_hex_input
+            .update(cx, |i, cx| i.set_value(wf_grad, window, cx));
+        let wf_bg = self
+            .settings
+            .preset_options
+            .waveform_custom_bg_hex
+            .clone()
+            .unwrap_or_default();
+        self.wf_bg_hex_input
+            .update(cx, |i, cx| i.set_value(wf_bg, window, cx));
+        let default_tc = self.settings.default_manual_timecode.clone();
+        self.default_tc_input
+            .update(cx, |i, cx| i.set_value(default_tc, window, cx));
         self.syncing_inputs = false;
     }
 
@@ -4702,6 +4729,7 @@ impl SettingsView {
                                     this.settings.preset_options.waveform_bands = d.waveform_bands;
                                     this.settings.preset_options.waveform_normalize =
                                         d.waveform_normalize;
+                                    this.syncing_inputs = true;
                                     this.wf_fg_hex_input.update(cx, |i, cx| {
                                         i.set_value(String::new(), window, cx)
                                     });
@@ -4711,6 +4739,7 @@ impl SettingsView {
                                     this.wf_grad_hex_input.update(cx, |i, cx| {
                                         i.set_value(String::new(), window, cx)
                                     });
+                                    this.syncing_inputs = false;
                                     this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 })),
@@ -11620,8 +11649,8 @@ impl SettingsView {
                         .unwrap_or("")
                         .to_string();
                     let sftp_using_key = !sftp_key.is_empty();
-                    let sftp_key_valid =
-                        !sftp_key.is_empty() && std::path::Path::new(&sftp_key).is_file();
+                    let sftp_key_valid = !sftp_key.is_empty()
+                        && crate::cached_path_exists(std::path::Path::new(&sftp_key));
                     el.child(
                         div()
                             .flex()

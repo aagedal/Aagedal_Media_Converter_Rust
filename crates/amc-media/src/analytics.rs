@@ -361,7 +361,7 @@ impl QualityMetricsSelection {
             ssim: has("ssim"),
             vmaf: has("vmaf"),
             ssimulacra2: has("ssimulacra2"),
-            ssimulacra2_max_frames: ssimulacra2_max_frames.clamp(1, 120),
+            ssimulacra2_max_frames: ssimulacra2_max_frames.clamp(1, 240),
             compare_at_source_res: true,
             vmaf_model: None,
         };
@@ -426,7 +426,7 @@ pub fn measure_video_quality_with_selection(
     if selection.ssim {
         if let Some(p) = &ssim_stats_path {
             branches.push(format!(
-                "ssim=stats_file={}",
+                "ssim=stats_file='{}'",
                 escape_ffmpeg_filter_path(&p.to_string_lossy())
             ));
         } else {
@@ -436,7 +436,7 @@ pub fn measure_video_quality_with_selection(
     if selection.psnr {
         if let Some(p) = &psnr_stats_path {
             branches.push(format!(
-                "psnr=stats_file={}",
+                "psnr=stats_file='{}'",
                 escape_ffmpeg_filter_path(&p.to_string_lossy())
             ));
         } else {
@@ -465,7 +465,7 @@ pub fn measure_video_quality_with_selection(
         if let Some(p) = &vmaf_json_path {
             opts.push("log_fmt=json".to_string());
             opts.push(format!(
-                "log_path={}",
+                "log_path='{}'",
                 escape_ffmpeg_filter_path(&p.to_string_lossy())
             ));
         }
@@ -624,7 +624,7 @@ pub fn measure_video_quality_with_selection(
             s2_bin,
             reference,
             distorted,
-            selection.ssimulacra2_max_frames.clamp(1, 120),
+            selection.ssimulacra2_max_frames.clamp(1, 240),
             cancel,
         ) {
             Ok(scores) => {
@@ -951,10 +951,7 @@ pub fn analyze_bitrate_stream(
 
     finished_flag.store(true, Ordering::Release);
     let _ = watchdog.join();
-    if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {

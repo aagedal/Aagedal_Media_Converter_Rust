@@ -419,6 +419,7 @@ fn scan_partition_metadata(
         .saturating_add(MAX_HEADER_SCAN_BYTES)
         .min(file_len);
     let mut footer_partition: Option<u64> = None;
+    let mut pending_header_byte_count: Option<u64> = None;
     let mut header_meta_end: Option<u64> = None;
     let mut first_pack = true;
     let mut packets = 0usize;
@@ -447,9 +448,11 @@ fn scan_partition_metadata(
                 }
                 // SMPTE ST 377-1 §7.1 Partition Pack:
                 // [24..32] FooterPartition, [32..40] HeaderByteCount, [40..48] IndexByteCount.
+                // HeaderByteCount begins at the first packet of Header Metadata (Primer Pack),
+                // after any KAG-alignment KLVFill that follows the Partition Pack itself.
                 let header_byte_count = u64::from_be_bytes(pack[32..40].try_into().unwrap());
                 if header_byte_count > 0 {
-                    header_meta_end = Some(next_pos.saturating_add(header_byte_count).min(scan_end));
+                    pending_header_byte_count = Some(header_byte_count);
                 }
                 if meta.operational_pattern.is_none()
                     && let Some(op) = decode_mxf_operational_pattern_ul(&pack[64..80])
@@ -464,6 +467,15 @@ fn scan_partition_metadata(
         // Stop as soon as body essence elements start.
         if key[0..12] == ESSENCE_ELEMENT_PREFIX {
             break;
+        }
+
+        // SMPTE ST 377-1 KLVFill UL: 06.0e.2b.34.01.01.01.<ver>.03.01.02.10.01.00.00.00
+        let is_klv_fill = key[0..7] == [0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01]
+            && key[8..13] == [0x03, 0x01, 0x02, 0x10, 0x01];
+        if !is_klv_fill
+            && let Some(hbc) = pending_header_byte_count.take()
+        {
+            header_meta_end = Some(pos.saturating_add(hbc).min(scan_end));
         }
 
         // Header Metadata local set (2-byte local tags)
@@ -500,7 +512,9 @@ fn scan_partition_metadata(
                 .and_then(|j| j.checked_sub(4))
                 .map(|off| &payload[off..])
                 .unwrap_or(&payload);
-            if let Ok(c2pa) = parse_c2pa_manifest_store(slice, "Embedded MXF") {
+            if let Ok(c2pa) = parse_c2pa_manifest_store(slice, "Embedded MXF")
+                && !c2pa.manifests.is_empty()
+            {
                 meta.c2pa = Some(c2pa);
             }
         } else if (32..=2 * 1024 * 1024).contains(&val_len) && meta.camera.is_none() {
@@ -866,8 +880,40 @@ fn parse_sound_descriptor(
         }
     }
 
+    // Refine bit-depth-agnostic SMPTE ST 382 uncompressed PCM essence ULs using QuantizationBits (0x3D01).
+    if let Some(bits) = track.bit_depth {
+        match track.codec.as_str() {
+            "pcm_s16le" | "pcm_s24le" | "pcm_s32le" => {
+                track.codec = match bits {
+                    8 => "pcm_u8".into(),
+                    16 => "pcm_s16le".into(),
+                    24 => "pcm_s24le".into(),
+                    32 => "pcm_s32le".into(),
+                    _ => track.codec,
+                };
+            }
+            "pcm_s16be" | "pcm_s24be" | "pcm_s32be" => {
+                track.codec = match bits {
+                    16 => "pcm_s16be".into(),
+                    24 => "pcm_s24be".into(),
+                    32 => "pcm_s32be".into(),
+                    _ => track.codec,
+                };
+            }
+            "pcm_f32le" | "pcm_f64le" => {
+                track.codec = match bits {
+                    32 => "pcm_f32le".into(),
+                    64 => "pcm_f64le".into(),
+                    _ => track.codec,
+                };
+            }
+            _ => {}
+        }
+    }
+
     if track.codec.is_empty() && track.channels.is_some() {
         track.codec = match track.bit_depth {
+            Some(8) => "pcm_u8".into(),
             Some(16) => "pcm_s16le".into(),
             Some(24) => "pcm_s24le".into(),
             Some(32) => "pcm_s32le".into(),
@@ -1422,5 +1468,27 @@ mod tests {
         assert_eq!(parsed.video_tracks.len(), 1);
         assert_eq!(parsed.video_tracks[0].width, Some(3840));
         assert_eq!(parsed.video_tracks[0].height, Some(2160));
+    }
+
+    #[test]
+    fn refines_st382_pcm_codec_by_quantization_bits() {
+        let mut sound = Vec::new();
+        push_tag(&mut sound, 0x3D07, &2u32.to_be_bytes()); // 2 channels
+        push_tag(&mut sound, 0x3D01, &24u32.to_be_bytes()); // 24-bit QuantizationBits
+        // Generic ST 382 Little-Endian Uncompressed PCM UL
+        push_tag(
+            &mut sound,
+            0x3D06,
+            &[
+                0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x01, 0x04, 0x02, 0x02, 0x01, 0x01, 0x01,
+                0x00, 0x00,
+            ],
+        );
+        let mut meta = MxfMetadata::default();
+        let mut seen = Vec::new();
+        parse_sound_descriptor(&sound, &mut meta, &mut seen, false);
+        assert_eq!(meta.audio_tracks.len(), 1);
+        assert_eq!(meta.audio_tracks[0].codec, "pcm_s24le");
+        assert_eq!(meta.audio_tracks[0].bit_depth, Some(24));
     }
 }

@@ -1230,8 +1230,8 @@ fn extract_filezilla_pass(block: &str) -> Option<String> {
     }
 }
 
-/// Decodes FileZilla's `<type> <prefix> <len1> <seg1> <len2> <seg2> …` remote dir format
-/// (byte-length-aware so folder names containing spaces are preserved) or plain Unix paths.
+/// Decodes FileZilla's `<type> <prefix_len> [<prefix>] <len1> <seg1> <len2> <seg2> …` remote dir format
+/// (length-aware so folder names containing spaces or non-ASCII characters are preserved) or plain Unix paths.
 pub fn decode_filezilla_remote_dir(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1241,19 +1241,33 @@ pub fn decode_filezilla_remote_dir(raw: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     let tokens: Vec<&str> = trimmed.split(' ').collect();
-    if tokens.len() >= 4
+    if tokens.len() >= 2
         && tokens[0].parse::<i32>().is_ok()
-        && tokens[1].parse::<i32>().is_ok()
+        && let Ok(prefix_len) = tokens[1].parse::<usize>()
     {
-        let mut segs = Vec::new();
+        if tokens.len() == 2 && prefix_len == 0 {
+            return Some("/".to_string());
+        }
         let mut i = 2usize;
+        // Skip optional prefix tokens when prefix_len > 0 (e.g. VMS/DOS drive prefix).
+        if prefix_len > 0 {
+            let mut prefix = String::new();
+            while i < tokens.len() && prefix.chars().count() < prefix_len {
+                if !prefix.is_empty() {
+                    prefix.push(' ');
+                }
+                prefix.push_str(tokens[i]);
+                i += 1;
+            }
+        }
+        let mut segs = Vec::new();
         while i < tokens.len() {
-            let Ok(byte_len) = tokens[i].parse::<usize>() else {
+            let Ok(char_len) = tokens[i].parse::<usize>() else {
                 break;
             };
             i += 1;
             let mut consumed = String::new();
-            while i < tokens.len() && consumed.len() < byte_len {
+            while i < tokens.len() && consumed.chars().count() < char_len {
                 if !consumed.is_empty() {
                     consumed.push(' ');
                 }
@@ -1526,6 +1540,19 @@ mod tests {
         assert_eq!(
             cfg.profiles[0].s3_secret_access_key.as_deref(),
             Some("supersecret")
+        );
+    }
+
+    #[test]
+    fn decodes_filezilla_root_prefixed_and_non_ascii_remote_dirs() {
+        assert_eq!(decode_filezilla_remote_dir("1 0"), Some("/".to_string()));
+        assert_eq!(
+            decode_filezilla_remote_dir("1 0 8 ÆØÅÆØÅ a 6 Export"),
+            Some("/ÆØÅÆØÅ a/Export".to_string())
+        );
+        assert_eq!(
+            decode_filezilla_remote_dir("8 2 C: 5 Users 6 Render"),
+            Some("/Users/Render".to_string())
         );
     }
 }
