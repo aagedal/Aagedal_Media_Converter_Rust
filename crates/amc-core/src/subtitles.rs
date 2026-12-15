@@ -213,17 +213,18 @@ impl SubtitleAttachment {
         self.ffmpeg_burn_filter_for_input(None)
     }
 
-    /// Builds the `subtitles='...'` burn-in filter, using `source_input` + `:si=N` when burning in
-    /// an embedded text subtitle stream.
+    /// Builds the `subtitles=filename='...'` burn-in filter, using `source_input` + `:si=N` when
+    /// burning in an embedded text subtitle stream. Explicit `filename=` ensures paths containing
+    /// `=` (e.g. `watch?v=...`) are never misinterpreted as filter option keys by `av_opt_set_from_string`.
     pub fn ffmpeg_burn_filter_for_input(&self, source_input: Option<&Path>) -> String {
         let style = self.force_style_string();
         if let Some(si) = self.embedded_stream_index {
             let target = source_input.unwrap_or(&self.path);
             let escaped = Self::escape_filter_path(target);
-            format!("subtitles='{escaped}':si={si}:force_style='{style}'")
+            format!("subtitles=filename='{escaped}':si={si}:force_style='{style}'")
         } else {
             let escaped = Self::escape_filter_path(&self.path);
-            format!("subtitles='{escaped}':force_style='{style}'")
+            format!("subtitles=filename='{escaped}':force_style='{style}'")
         }
     }
 

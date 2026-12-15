@@ -316,7 +316,17 @@ pub fn renumber_mxf_mpeg2_first_gop(path: &Path) -> std::io::Result<bool> {
     let mut pictures: Vec<(u64, u16, u8)> = Vec::new();
     let mut gop_headers = 0usize;
     let mut picture_elements = 0usize;
+    // Skip optional SMPTE ST 377-1 run-in up to 64 KiB (matching `write_mxf_index_temporal_offsets`).
     let mut offset = 0u64;
+    let probe_len = file_size.min(64 * 1024) as usize;
+    if probe_len >= 16 {
+        let mut probe = vec![0u8; probe_len];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut probe)?;
+        if let Some(pos) = probe.windows(4).position(|w| w == UL_PREFIX) {
+            offset = pos as u64;
+        }
+    }
     let mut head = [0u8; 25];
 
     'scan: while offset + 17 <= file_size {

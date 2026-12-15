@@ -386,47 +386,47 @@ pub fn parse_timestamp_secs(raw: &str) -> Option<f64> {
 
 /// Parses an SRT subtitle file into structured `TranscriptSegment`s.
 pub fn parse_srt(raw: &str) -> Vec<TranscriptSegment> {
-    let normalized = raw.replace("\r\n", "\n");
     let mut segments = Vec::new();
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
+    let mut block_lines: Vec<&str> = Vec::new();
+
+    let flush_block = |lines: &mut Vec<&str>, segments: &mut Vec<TranscriptSegment>| {
         if lines.len() < 2 {
-            continue;
+            lines.clear();
+            return;
         }
-        let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
-            continue;
-        };
-        let timing = lines[arrow_idx];
-        let mut parts = timing.split("-->");
-        let Some(start_str) = parts.next() else {
-            continue;
-        };
-        let Some(end_str) = parts.next() else {
-            continue;
-        };
-        let Some(start_secs) = parse_timestamp_secs(start_str) else {
-            continue;
-        };
-        let Some(end_secs) = parse_timestamp_secs(end_str.split_whitespace().next().unwrap_or(""))
-        else {
-            continue;
-        };
-        let text = lines[arrow_idx + 1..].join("\n").trim().to_string();
-        if text.is_empty() {
-            continue;
+        if let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) {
+            let timing = lines[arrow_idx];
+            let mut parts = timing.split("-->");
+            if let (Some(start_str), Some(end_str)) = (parts.next(), parts.next())
+                && let (Some(start_secs), Some(end_secs)) = (
+                    parse_timestamp_secs(start_str),
+                    parse_timestamp_secs(end_str.split_whitespace().next().unwrap_or("")),
+                )
+            {
+                let text = lines[arrow_idx + 1..].join("\n").trim().to_string();
+                if !text.is_empty() {
+                    segments.push(TranscriptSegment {
+                        index: segments.len() + 1,
+                        start_secs,
+                        end_secs,
+                        text,
+                        words: Vec::new(),
+                    });
+                }
+            }
         }
-        segments.push(TranscriptSegment {
-            index: segments.len() + 1,
-            start_secs,
-            end_secs,
-            text,
-            words: Vec::new(),
-        });
+        lines.clear();
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush_block(&mut block_lines, &mut segments);
+        } else {
+            block_lines.push(trimmed);
+        }
     }
+    flush_block(&mut block_lines, &mut segments);
     segments
 }
 
@@ -1418,6 +1418,24 @@ pub fn build_ffmpeg_whisper_filter_with_vad(
     config: &WhisperConfig,
     vad_model_path: Option<&Path>,
 ) -> String {
+    build_ffmpeg_whisper_filter_with_options(
+        model_path,
+        destination_srt,
+        config,
+        vad_model_path,
+        true,
+    )
+}
+
+/// Builds an FFmpeg `af_whisper` filter string, optionally omitting `initial_prompt` when
+/// running against an unpatched upstream FFmpeg build whose `whisper` filter does not expose it.
+pub fn build_ffmpeg_whisper_filter_with_options(
+    model_path: &Path,
+    destination_srt: &Path,
+    config: &WhisperConfig,
+    vad_model_path: Option<&Path>,
+    supports_initial_prompt: bool,
+) -> String {
     let raw_lang = config.language.trim();
     let sanitized_lang: String = raw_lang
         .chars()
@@ -1434,16 +1452,18 @@ pub fn build_ffmpeg_whisper_filter_with_vad(
     if config.translate_to_english {
         flt.push_str(":translate=1");
     }
-    let prompt_clean = config
-        .vocabulary
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if !prompt_clean.is_empty() {
-        let prompt_esc = escape_ffmpeg_filter_str(&prompt_clean);
-        flt.push_str(&format!(":initial_prompt='{prompt_esc}'"));
+    if supports_initial_prompt {
+        let prompt_clean = config
+            .vocabulary
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !prompt_clean.is_empty() {
+            let prompt_esc = escape_ffmpeg_filter_str(&prompt_clean);
+            flt.push_str(&format!(":initial_prompt='{prompt_esc}'"));
+        }
     }
     if config.faster_transcription {
         flt.push_str(":queue=30");

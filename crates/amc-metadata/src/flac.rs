@@ -111,32 +111,48 @@ fn parse_vorbis_comment(
     }
     let vendor_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let mut off = 4usize;
-    if off + vendor_len > buf.len() {
+    let Some(vendor_slice) = buf.get(off..).and_then(|s| s.get(..vendor_len)) else {
         return;
-    }
-    let v = String::from_utf8_lossy(&buf[off..off + vendor_len])
-        .trim()
-        .to_string();
+    };
+    let v = String::from_utf8_lossy(vendor_slice).trim().to_string();
     if !v.is_empty() {
         *vendor = Some(v);
     }
-    off += vendor_len;
-    if off + 4 > buf.len() {
+    off = match off.checked_add(vendor_len) {
+        Some(n) => n,
+        None => return,
+    };
+    let Some(count_bytes) = buf.get(off..).and_then(|s| s.get(..4)) else {
         return;
-    }
-    let count = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
-    off += 4;
+    };
+    let count = u32::from_le_bytes([
+        count_bytes[0],
+        count_bytes[1],
+        count_bytes[2],
+        count_bytes[3],
+    ]) as usize;
+    off = match off.checked_add(4) {
+        Some(n) => n,
+        None => return,
+    };
     for _ in 0..count.min(1024) {
-        if off + 4 > buf.len() {
+        let Some(len_bytes) = buf.get(off..).and_then(|s| s.get(..4)) else {
             break;
-        }
-        let len = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
-        off += 4;
-        if off + len > buf.len() {
+        };
+        let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
+            as usize;
+        off = match off.checked_add(4) {
+            Some(n) => n,
+            None => break,
+        };
+        let Some(comment_bytes) = buf.get(off..).and_then(|s| s.get(..len)) else {
             break;
-        }
-        let comment = String::from_utf8_lossy(&buf[off..off + len]);
-        off += len;
+        };
+        let comment = String::from_utf8_lossy(comment_bytes);
+        off = match off.checked_add(len) {
+            Some(n) => n,
+            None => break,
+        };
         if let Some((k, v)) = comment.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();

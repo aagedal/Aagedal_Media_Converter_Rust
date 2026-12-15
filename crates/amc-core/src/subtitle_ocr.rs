@@ -711,6 +711,7 @@ fn extract_mpeg_ps_spu(slice: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut expected_spu_size: Option<usize> = None;
+    let mut locked_substream: Option<u8> = None;
 
     while i + 6 <= slice.len() {
         if slice[i] == 0x00 && slice[i + 1] == 0x00 && slice[i + 2] == 0x01 && slice[i + 3] == 0xBD
@@ -719,28 +720,28 @@ fn extract_mpeg_ps_spu(slice: &[u8]) -> Vec<u8> {
             let pes_end = (i + 6 + pes_len).min(slice.len());
             if i + 9 <= pes_end {
                 let hdr_data_len = usize::from(slice[i + 8]);
-                // After PES header comes 1-byte DVD substream ID (0x20..0x3F for SPU)
+                // After PES header comes 1-byte DVD substream ID (`0x20..=0x3F` for SPU).
+                // Skip non-SPU `0xBD` packets (e.g. AC-3 `0x80`) and other subtitle tracks.
                 let payload_start = i + 9 + hdr_data_len;
                 if payload_start < pes_end {
                     let substream_id = slice[payload_start];
-                    let data_start = if (0x20..=0x3F).contains(&substream_id) {
-                        payload_start + 1
-                    } else {
-                        payload_start
-                    };
-                    if data_start < pes_end {
-                        out.extend_from_slice(&slice[data_start..pes_end]);
-                        if expected_spu_size.is_none() && out.len() >= 2 {
-                            let sz = u16::from_be_bytes([out[0], out[1]]) as usize;
-                            if sz >= 4 {
-                                expected_spu_size = Some(sz);
+                    if (0x20..=0x3F).contains(&substream_id) {
+                        let target_substream = *locked_substream.get_or_insert(substream_id);
+                        let data_start = payload_start + 1;
+                        if substream_id == target_substream && data_start < pes_end {
+                            out.extend_from_slice(&slice[data_start..pes_end]);
+                            if expected_spu_size.is_none() && out.len() >= 2 {
+                                let sz = u16::from_be_bytes([out[0], out[1]]) as usize;
+                                if sz >= 4 {
+                                    expected_spu_size = Some(sz);
+                                }
                             }
-                        }
-                        if let Some(target) = expected_spu_size
-                            && out.len() >= target
-                        {
-                            out.truncate(target);
-                            break;
+                            if let Some(target) = expected_spu_size
+                                && out.len() >= target
+                            {
+                                out.truncate(target);
+                                break;
+                            }
                         }
                     }
                 }
