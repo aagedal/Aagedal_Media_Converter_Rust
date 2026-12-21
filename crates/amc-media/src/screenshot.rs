@@ -146,7 +146,9 @@ pub fn extract_audio_meter_track_with_channels(
     extract_audio_meter_track_for_stream(ffmpeg_path, input, None, source_channels, bucket_ms)
 }
 
-/// Extracts a stereo dBFS audio meter track from a specific 0-based audio stream (`0:a:{idx}`).
+/// Extracts a multi-channel (1–8 ch) dBFS audio meter track from a specific 0-based audio stream (`0:a:{idx}`).
+/// When `source_channels` is provided, pins channels 1:1 via `pan={n}c|c0=c0|...` so mono, stereo,
+/// 4ch, 5.1 (6ch), and 7.1 (8ch) files meter every real channel without downmixing.
 pub fn extract_audio_meter_track_for_stream(
     ffmpeg_path: &Path,
     input: &Path,
@@ -155,13 +157,15 @@ pub fn extract_audio_meter_track_for_stream(
     bucket_ms: u32,
 ) -> Result<AudioMeterTrack, ScreenshotError> {
     const SAMPLE_RATE: u32 = 8000;
+    let channels = source_channels.unwrap_or(2).clamp(1, 8);
     let af = match source_channels {
-        Some(n) if n >= 2 => format!(
+        Some(n) if n >= 1 => format!(
             "{},aresample={SAMPLE_RATE}:async=1:first_pts=0",
-            build_pinned_channel_pan_filter(2)
+            build_pinned_channel_pan_filter(channels)
         ),
         _ => format!("aresample={SAMPLE_RATE}:async=1:first_pts=0"),
     };
+    let ac_str = channels.to_string();
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args([
         "-hide_banner",
@@ -186,7 +190,7 @@ pub fn extract_audio_meter_track_for_stream(
             "-af",
             &af,
             "-ac",
-            "2",
+            &ac_str,
             "-ar",
             &SAMPLE_RATE.to_string(),
             "-f",
@@ -199,7 +203,8 @@ pub fn extract_audio_meter_track_for_stream(
     if !out.status.success() || out.stdout.is_empty() {
         return Err(ScreenshotError::NoAudio);
     }
-    let track = AudioMeterTrack::from_stereo_s16le_pcm(&out.stdout, SAMPLE_RATE, bucket_ms);
+    let track =
+        AudioMeterTrack::from_multichannel_s16le_pcm(&out.stdout, channels, SAMPLE_RATE, bucket_ms);
     if track.is_empty() {
         return Err(ScreenshotError::NoAudio);
     }
@@ -418,6 +423,7 @@ mod tests {
 
         let meter = extract_audio_meter_track(&ffmpeg, &clip, 50).unwrap();
         assert!(meter.samples.len() >= 25);
+        assert_eq!(meter.channel_count(), 2);
         let sample = meter.sample_at(0.5).unwrap();
         assert!(
             sample.left_peak_db > -30.0 && sample.left_peak_db <= 0.0,
@@ -429,6 +435,13 @@ mod tests {
             "unexpected right_peak_db: {}",
             sample.right_peak_db
         );
+
+        let meter_mono =
+            extract_audio_meter_track_for_stream(&ffmpeg, &clip, Some(0), Some(1), 50).unwrap();
+        assert_eq!(meter_mono.channel_count(), 1);
+        let meter_6ch =
+            extract_audio_meter_track_for_stream(&ffmpeg, &clip, Some(0), Some(6), 50).unwrap();
+        assert_eq!(meter_6ch.channel_count(), 6);
 
         let spectrum = extract_audio_spectrum_track(&ffmpeg, &clip, SPECTRUM_BANDS, 15.0).unwrap();
         assert!(!spectrum.is_empty());

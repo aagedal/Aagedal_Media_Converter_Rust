@@ -722,6 +722,11 @@ impl CropOverlayLayers {
     }
 }
 
+/// Sentinel cached state that forces the next visible `sync_bounds` call to recompute
+/// `content_view.bounds` and apply `setFrame:` atomically.
+const INVALID_METAL_STATE: (i32, i32, i32, i32, i32, i32, i32, bool) =
+    (-1, -1, -1, -1, -1, -1, -1, true);
+
 /// Manages a macOS `CAMetalLayer` attached to a GPUI `Window` for direct MoltenVK/Metal presentation.
 pub struct MacMetalVideoHost {
     placement: LayerPlacement,
@@ -730,7 +735,8 @@ pub struct MacMetalVideoHost {
     crop_view: *mut c_void,
     metal_layer: *mut c_void,
     crop_overlay: Option<CropOverlayLayers>,
-    last_state: Cell<(i32, i32, i32, i32, i32, bool)>,
+    last_state: Cell<(i32, i32, i32, i32, i32, i32, i32, bool)>,
+    is_hidden: Cell<bool>,
     last_drawable: Cell<(u32, u32)>,
 }
 
@@ -853,7 +859,8 @@ impl MacMetalVideoHost {
                         crop_view,
                         metal_layer,
                         crop_overlay,
-                        last_state: Cell::new((-1, -1, -1, -1, -1, initially_hidden)),
+                        last_state: Cell::new(INVALID_METAL_STATE),
+                        is_hidden: Cell::new(initially_hidden),
                         last_drawable: Cell::new((
                             init_drawable.width as u32,
                             init_drawable.height as u32,
@@ -885,7 +892,8 @@ impl MacMetalVideoHost {
                         crop_view: ptr::null_mut(),
                         metal_layer,
                         crop_overlay: None,
-                        last_state: Cell::new((-1, -1, -1, -1, -1, initially_hidden)),
+                        last_state: Cell::new(INVALID_METAL_STATE),
+                        is_hidden: Cell::new(initially_hidden),
                         last_drawable: Cell::new((
                             init_drawable.width as u32,
                             init_drawable.height as u32,
@@ -911,13 +919,21 @@ impl MacMetalVideoHost {
         }
     }
 
+    /// Forces the next `sync_bounds` call to recompute `content_view` bounds and re-apply
+    /// `setFrame:` even if GPUI's viewport coordinates match a previous open.
+    pub fn invalidate_bounds(&self) {
+        self.last_state.set(INVALID_METAL_STATE);
+    }
+
     /// Immediately hides or shows the native Metal layer (and any sibling crop overlay).
+    /// Always invalidates cached geometry so the next visible `sync_bounds` repositions the view
+    /// before/when showing it (preventing stale `(0, 0)` offsets after closing and re-opening).
     pub fn set_hidden(&self, hidden: bool) {
         if self.metal_layer.is_null() {
             return;
         }
-        let (lx, ly, lw, lh, ls, was_hidden) = self.last_state.get();
-        if was_hidden == hidden && lw >= 0 {
+        if hidden && self.is_hidden.get() {
+            self.last_state.set(INVALID_METAL_STATE);
             return;
         }
         unsafe {
@@ -937,7 +953,10 @@ impl MacMetalVideoHost {
                 }
             });
         }
-        self.last_state.set((lx, ly, lw, lh, ls, hidden));
+        self.is_hidden.set(hidden);
+        // Always invalidate cached frame state on hide/show transitions so `sync_bounds`
+        // re-applies `setFrame:` using current `content_view.bounds` on the next paint pass.
+        self.last_state.set(INVALID_METAL_STATE);
     }
 
     /// Synchronizes the `CAMetalLayer` frame, scale, visibility, and drawable size with GPUI's
@@ -959,57 +978,69 @@ impl MacMetalVideoHost {
         let h = (f32::from(bounds.size.height) as f64).max(0.0);
         let eff_hidden = hidden || w < 4.0 || h < 4.0;
 
-        let state_key = (
-            (x * 2.0).round() as i32,
-            (top * 2.0).round() as i32,
-            (w * 2.0).round() as i32,
-            (h * 2.0).round() as i32,
-            (scale * 100.0).round() as i32,
-            eff_hidden,
-        );
-        if self.last_state.get() == state_key {
-            return None;
-        }
-
-        let mut committed_state = false;
-        let mut new_drawable = None;
-        unsafe {
-            with_disabled_ca_actions(|| {
-                if !self.host_view.is_null() {
-                    msg_void_bool(self.host_view, sel(c"setHidden:"), eff_hidden);
-                }
-                if eff_hidden && !self.crop_view.is_null() {
-                    msg_void_bool(self.crop_view, sel(c"setHidden:"), true);
-                }
-                msg_void_bool(self.metal_layer, sel(c"setHidden:"), eff_hidden);
-                if eff_hidden {
+        if eff_hidden {
+            if self.is_hidden.get() {
+                self.last_state.set(INVALID_METAL_STATE);
+                return None;
+            }
+            unsafe {
+                with_disabled_ca_actions(|| {
+                    if !self.host_view.is_null() {
+                        msg_void_bool(self.host_view, sel(c"setHidden:"), true);
+                    }
+                    if !self.crop_view.is_null() {
+                        msg_void_bool(self.crop_view, sel(c"setHidden:"), true);
+                    }
+                    msg_void_bool(self.metal_layer, sel(c"setHidden:"), true);
                     if let Some(crop) = &self.crop_overlay {
                         crop.set_hidden(true);
                     }
-                    committed_state = true;
-                    return;
-                }
+                });
+            }
+            self.is_hidden.set(true);
+            // Keep geometry invalidated while hidden so re-showing ALWAYS calls `setFrame:`.
+            self.last_state.set(INVALID_METAL_STATE);
+            return None;
+        }
 
-                if self.ns_view.is_null() {
-                    return;
-                }
-                let content_view = msg_ptr(self.ns_view, sel(c"superview"));
-                if content_view.is_null() {
-                    return;
-                }
-                committed_state = true;
-                let content_bounds = msg_cgrect(content_view, sel(c"bounds"));
+        let committed_state;
+        let mut new_drawable = None;
+        unsafe {
+            if self.ns_view.is_null() {
+                return None;
+            }
+            let content_view = msg_ptr(self.ns_view, sel(c"superview"));
+            if content_view.is_null() {
+                return None;
+            }
+            let content_bounds = msg_cgrect(content_view, sel(c"bounds"));
+            let gpui_frame = msg_cgrect(self.ns_view, sel(c"frame"));
+            let state_key = (
+                (x * 2.0).round() as i32,
+                (top * 2.0).round() as i32,
+                (w * 2.0).round() as i32,
+                (h * 2.0).round() as i32,
+                (gpui_frame.size.width * 2.0).round() as i32,
+                (gpui_frame.size.height * 2.0).round() as i32,
+                (scale * 100.0).round() as i32,
+                false,
+            );
+            if self.last_state.get() == state_key {
+                return None;
+            }
 
+            with_disabled_ca_actions(|| {
                 match self.placement {
                     LayerPlacement::Above => {
                         let flipped = msg_bool(content_view, sel(c"isFlipped"));
-                        let y = if flipped {
-                            top
+                        let vx = gpui_frame.origin.x + x;
+                        let vy = if flipped {
+                            gpui_frame.origin.y + top
                         } else {
-                            content_bounds.size.height - top - h
+                            gpui_frame.origin.y + gpui_frame.size.height - top - h
                         };
                         let view_frame = CGRect {
-                            origin: CGPoint { x, y },
+                            origin: CGPoint { x: vx, y: vy },
                             size: CGSize {
                                 width: w,
                                 height: h,
@@ -1024,8 +1055,11 @@ impl MacMetalVideoHost {
                         };
                         let dw = (w * scale).round().max(2.0) as u32;
                         let dh = (h * scale).round().max(2.0) as u32;
+                        // `host_view` is a layer-hosting NSView whose backing layer is `metal_layer`
+                        // (a direct sublayer of `content_view.layer`). Setting `host_view`'s frame
+                        // positions `metal_layer` in `content_view.layer`; never overwrite
+                        // `metal_layer.frame` with `(0, 0, w, h)` or it snaps to bottom-left!
                         msg_void_cgrect(self.host_view, sel(c"setFrame:"), view_frame);
-                        msg_void_cgrect(self.metal_layer, sel(c"setFrame:"), local_bounds);
                         msg_void_f64(self.metal_layer, sel(c"setContentsScale:"), scale);
                         msg_void_cgsize(
                             self.metal_layer,
@@ -1051,15 +1085,7 @@ impl MacMetalVideoHost {
                         let ch = content_bounds.size.height.max(2.0);
                         let dw = (cw * scale).round().max(2.0) as u32;
                         let dh = (ch * scale).round().max(2.0) as u32;
-                        let local_bounds = CGRect {
-                            origin: CGPoint { x: 0.0, y: 0.0 },
-                            size: CGSize {
-                                width: cw,
-                                height: ch,
-                            },
-                        };
                         msg_void_cgrect(self.host_view, sel(c"setFrame:"), content_bounds);
-                        msg_void_cgrect(self.metal_layer, sel(c"setFrame:"), local_bounds);
                         msg_void_f64(self.metal_layer, sel(c"setContentsScale:"), scale);
                         msg_void_cgsize(
                             self.metal_layer,
@@ -1075,9 +1101,17 @@ impl MacMetalVideoHost {
                         }
                     }
                 }
+                // Position BEFORE unhiding inside the same CATransaction so the native layer
+                // never flashes at a stale or (0, 0) origin.
+                if !self.host_view.is_null() {
+                    msg_void_bool(self.host_view, sel(c"setHidden:"), false);
+                }
+                msg_void_bool(self.metal_layer, sel(c"setHidden:"), false);
             });
+            self.is_hidden.set(false);
+            committed_state = Some(state_key);
         }
-        if committed_state {
+        if let Some(state_key) = committed_state {
             self.last_state.set(state_key);
         }
 

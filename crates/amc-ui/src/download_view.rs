@@ -315,7 +315,7 @@ impl DownloadView {
         cx.notify();
     }
 
-    /// Schedules a quick download initiated from the global `URLInputOverlay` (`Ctrl/Cmd+U`).
+    /// Schedules a quick download initiated from the global `URLInputOverlay` (`Cmd/Ctrl+D`).
     #[allow(clippy::too_many_arguments)]
     pub fn schedule_quick_download(
         &mut self,
@@ -388,7 +388,7 @@ impl DownloadView {
         cx.notify();
     }
 
-    /// Starts a quick download initiated from the global `URLInputOverlay` (`Ctrl/Cmd+U`).
+    /// Starts a quick download initiated from the global `URLInputOverlay` (`Cmd/Ctrl+D`).
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_quick_download(
         &mut self,

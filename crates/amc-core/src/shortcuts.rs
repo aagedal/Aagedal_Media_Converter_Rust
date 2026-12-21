@@ -33,12 +33,14 @@ pub enum ShortcutSlot {
 pub enum ShortcutCommand {
     // Global commands
     OpenFiles,
+    ImportCameraCard,
     StartOrCancelConversion,
     TogglePresetQuickSelect,
     ToggleSettings,
     ToggleInspector,
     ToggleWatchDrawer,
     FocusSearch,
+    CycleQueueSort,
     ToggleDateTag,
     OpenQuickUrlOverlay,
     NextTip,
@@ -114,12 +116,14 @@ impl ShortcutCommand {
     pub const ALL: &'static [Self] = &[
         // Global
         Self::OpenFiles,
+        Self::ImportCameraCard,
         Self::StartOrCancelConversion,
         Self::TogglePresetQuickSelect,
         Self::ToggleSettings,
         Self::ToggleInspector,
         Self::ToggleWatchDrawer,
         Self::FocusSearch,
+        Self::CycleQueueSort,
         Self::ToggleDateTag,
         Self::OpenQuickUrlOverlay,
         Self::NextTip,
@@ -194,12 +198,14 @@ impl ShortcutCommand {
     pub fn scope(self) -> ShortcutScope {
         match self {
             Self::OpenFiles
+            | Self::ImportCameraCard
             | Self::StartOrCancelConversion
             | Self::TogglePresetQuickSelect
             | Self::ToggleSettings
             | Self::ToggleInspector
             | Self::ToggleWatchDrawer
             | Self::FocusSearch
+            | Self::CycleQueueSort
             | Self::ToggleDateTag
             | Self::OpenQuickUrlOverlay
             | Self::NextTip
@@ -273,12 +279,14 @@ impl ShortcutCommand {
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenFiles => "Add Files to Queue",
+            Self::ImportCameraCard => "Import Memory Card",
             Self::StartOrCancelConversion => "Start / Cancel Conversion",
             Self::TogglePresetQuickSelect => "Preset Quick-Select Overlay",
             Self::ToggleSettings => "Open / Close Settings",
             Self::ToggleInspector => "Toggle Clip Inspector",
             Self::ToggleWatchDrawer => "Toggle Watch Folder Drawer",
-            Self::FocusSearch => "Search Queue / Metadata",
+            Self::FocusSearch => "Search / Filter Queue & Metadata",
+            Self::CycleQueueSort => "Cycle Queue Sort Mode",
             Self::ToggleDateTag => "Toggle Date Tag on Selected Clip",
             Self::OpenQuickUrlOverlay => "Quick Download URL Overlay",
             Self::NextTip => "Show Next Workflow Tip",
@@ -352,14 +360,16 @@ impl ShortcutCommand {
     pub fn default_binding(self) -> KeyBinding {
         match self {
             Self::OpenFiles => KeyBinding::primary("o"),
+            Self::ImportCameraCard => KeyBinding::new("i", true, false, true),
             Self::StartOrCancelConversion => KeyBinding::primary("enter"),
             Self::TogglePresetQuickSelect => KeyBinding::primary("p"),
             Self::ToggleSettings => KeyBinding::primary(","),
             Self::ToggleInspector => KeyBinding::primary("i"),
             Self::ToggleWatchDrawer => KeyBinding::primary("w"),
             Self::FocusSearch => KeyBinding::primary("f"),
-            Self::ToggleDateTag => KeyBinding::primary("d"),
-            Self::OpenQuickUrlOverlay => KeyBinding::primary("u"),
+            Self::CycleQueueSort => KeyBinding::alt("s"),
+            Self::ToggleDateTag => KeyBinding::alt("d"),
+            Self::OpenQuickUrlOverlay => KeyBinding::primary("d"),
             Self::NextTip => KeyBinding::primary("r"),
             Self::NewEncodingGroup => KeyBinding::primary("n"),
             Self::GroupSelected => KeyBinding::primary("g"),
@@ -1076,5 +1086,42 @@ mod tests {
             Some(ShortcutCommand::TogglePresetQuickSelect)
         );
         assert_eq!(normalize_key("&"), "1");
+    }
+
+    #[test]
+    fn swiftui_download_and_camera_card_defaults_have_no_conflicts() {
+        let map = ShortcutMap::default();
+        // SwiftUI parity: Cmd/Ctrl+D opens Download URL overlay ("D for download")
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "d", true, false, false),
+            Some(ShortcutCommand::OpenQuickUrlOverlay)
+        );
+        // Alt/Option+D toggles Date Tag without colliding with Download
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "d", false, true, false),
+            Some(ShortcutCommand::ToggleDateTag)
+        );
+        // SwiftUI parity: Cmd/Ctrl+Shift+I opens Memory Card Import
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "i", true, false, true),
+            Some(ShortcutCommand::ImportCameraCard)
+        );
+
+        // Verify no two default bindings in the same scope collide
+        for &cmd in ShortcutCommand::ALL {
+            let primary = map.binding_for(cmd);
+            assert_eq!(
+                map.find_conflict(cmd, &primary),
+                None,
+                "default primary binding for {cmd:?} ({primary:?}) conflicts"
+            );
+            if let Some(sec) = map.secondary_binding_for(cmd) {
+                assert_eq!(
+                    map.find_conflict(cmd, &sec),
+                    None,
+                    "default secondary binding for {cmd:?} ({sec:?}) conflicts"
+                );
+            }
+        }
     }
 }

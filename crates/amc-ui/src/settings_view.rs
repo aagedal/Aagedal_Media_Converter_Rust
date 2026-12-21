@@ -14671,7 +14671,12 @@ impl Render for SettingsView {
                     ("Fullscreen Player", "Ctrl+B / Ctrl+N", "Previous / Next Clip in Playlist"),
                     ("Fullscreen Player", "H / Double-click", "Toggle HUD / Exit Fullscreen"),
                     ("Crop Canvas", "Ctrl/Cmd+1..7 / Ctrl+0", "Aspect presets (16:9..2.39:1) / Reset"),
-                    ("Queue", "Ctrl/Cmd+P / Ctrl/Cmd+U", "Preset Quick-Select / Quick URL Overlay"),
+                    ("Queue", "Ctrl/Cmd+P / Ctrl/Cmd+D", "Preset Quick-Select / Quick Download URL Overlay"),
+                    ("Queue", "Ctrl/Cmd+F", "Open Queue Filter, Search & Sort Overlay"),
+                    ("Queue", "Ctrl/Cmd+↑ / ↓", "Move Selected Queue Items Up / Down"),
+                    ("Queue", "Ctrl+S (macOS) / Alt+S", "Cycle Queue Sort Mode"),
+                    ("Queue", "Ctrl/Cmd+Shift+I", "Import Memory Card"),
+                    ("Queue", "Alt+D (Ctrl+D on macOS)", "Toggle Date Tag on Selected Clip"),
                 ];
                 el.child(
                     div()

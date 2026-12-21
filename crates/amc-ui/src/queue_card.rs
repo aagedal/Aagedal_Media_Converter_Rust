@@ -434,10 +434,17 @@ pub fn render_queue_card(
     } else {
         design::surface::CARD
     };
-    let card_border: Hsla = if is_highlighted {
+    let card_border: Hsla = if is_selected {
+        design::ring::SELECTED_PRIMARY.into()
+    } else if is_multi_selected {
         design::ring::SELECTED.into()
     } else {
         design::ring::DEFAULT.into()
+    };
+    let card_border_width = if is_selected {
+        design::SELECTED_PRIMARY_BORDER
+    } else {
+        design::HAIRLINE
     };
     let card_shadow = if is_highlighted {
         design::shadow::card_selected()
@@ -725,11 +732,11 @@ pub fn render_queue_card(
         return div()
             .id(SharedString::from(format!("queue-card-{id}")))
             .w_full()
-            .px_3()
-            .py(px(7.0))
+            .px(if is_selected { px(10.5) } else { px(12.0) })
+            .py(if is_selected { px(5.5) } else { px(7.0) })
             .rounded(design::radius::MD)
             .bg(card_bg)
-            .border(design::HAIRLINE)
+            .border(card_border_width)
             .border_color(card_border)
             .shadow(card_shadow)
             .when(!is_highlighted, |el| {
@@ -1125,10 +1132,10 @@ pub fn render_queue_card(
     div()
         .id(SharedString::from(format!("queue-card-{id}")))
         .w_full()
-        .p_3()
+        .p(if is_selected { px(10.5) } else { px(12.0) })
         .rounded(design::radius::XL)
         .bg(card_bg)
-        .border(design::HAIRLINE)
+        .border(card_border_width)
         .border_color(card_border)
         .shadow(card_shadow)
         .when(!is_highlighted, |el| {
@@ -1181,18 +1188,53 @@ pub fn render_queue_card(
         .flex()
         .items_center()
         .gap_4()
-        .child(
-            // Thumbnail box (SwiftUI 16:9 proportion with 4 corner circular icon overlays)
+        .child({
+            let active_crop = item.crop.as_ref().filter(|c| !c.is_full_frame()).cloned();
+            let crop_short_label = active_crop.as_ref().map(|c| c.short_label());
+            let thumb_w = 210.0_f32;
+            let thumb_h = 118.0_f32;
+            let crop_overlay_rect = active_crop.as_ref().map(|c| {
+                let (sw, sh) = item
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.primary_video())
+                    .and_then(|v| v.oriented_dimensions())
+                    .unwrap_or((16, 9));
+                let src_aspect = (sw.max(1) as f32) / (sh.max(1) as f32);
+                let (pic_l, pic_t, pic_w, pic_h) = if thumb_w / thumb_h > src_aspect {
+                    let pw = (thumb_h * src_aspect).min(thumb_w);
+                    ((thumb_w - pw) * 0.5, 0.0, pw, thumb_h)
+                } else {
+                    let ph = (thumb_w / src_aspect).min(thumb_h);
+                    (0.0, (thumb_h - ph) * 0.5, thumb_w, ph)
+                };
+                let cx = pic_l + (c.x.clamp(0.0, 0.99) as f32) * pic_w;
+                let cy = pic_t + (c.y.clamp(0.0, 0.99) as f32) * pic_h;
+                let cw = ((c.width.clamp(0.01, 1.0) as f32) * pic_w).max(4.0);
+                let ch = ((c.height.clamp(0.01, 1.0) as f32) * pic_h).max(4.0);
+                (
+                    cx,
+                    cy,
+                    cw.min((thumb_w - cx).max(2.0)),
+                    ch.min((thumb_h - cy).max(2.0)),
+                )
+            });
+
+            // Thumbnail box (SwiftUI 16:9 proportion with 4 corner circular icon overlays + live crop overlay)
             div()
                 .relative()
-                .w(px(210.0))
-                .h(px(118.0))
+                .w(px(thumb_w))
+                .h(px(thumb_h))
                 .flex_shrink_0()
                 .rounded(design::radius::LG)
                 .overflow_hidden()
                 .bg(design::surface::WELL)
                 .border(design::HAIRLINE)
-                .border_color(design::ring::SUBTLE)
+                .border_color(if active_crop.is_some() {
+                    design::chip::AMBER.border
+                } else {
+                    design::ring::SUBTLE
+                })
                 .shadow(design::shadow::well_inset())
                 .flex()
                 .items_center()
@@ -1207,7 +1249,78 @@ pub fn render_queue_card(
                     )
                 })
                 .when_some(thumbnail, |el, thumb| {
-                    el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
+                    // Use Contain when cropped so the entire frame & crop rectangle stay visible
+                    let fit = if active_crop.is_some() {
+                        ObjectFit::Contain
+                    } else {
+                        ObjectFit::Cover
+                    };
+                    el.child(img(thumb).size_full().object_fit(fit))
+                })
+                .when_some(crop_overlay_rect, |el, (cx, cy, cw, ch)| {
+                    let cr = (cx + cw).min(thumb_w);
+                    let cb = (cy + ch).min(thumb_h);
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            // Dimmed outside regions
+                            .when(cy > 0.5, |ov| {
+                                ov.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .w_full()
+                                        .h(px(cy))
+                                        .bg(rgba(0x0000009e)),
+                                )
+                            })
+                            .when(thumb_h - cb > 0.5, |ov| {
+                                ov.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(cb))
+                                        .w_full()
+                                        .h(px((thumb_h - cb).max(0.0)))
+                                        .bg(rgba(0x0000009e)),
+                                )
+                            })
+                            .when(cx > 0.5, |ov| {
+                                ov.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(cy))
+                                        .w(px(cx))
+                                        .h(px(ch))
+                                        .bg(rgba(0x0000009e)),
+                                )
+                            })
+                            .when(thumb_w - cr > 0.5, |ov| {
+                                ov.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(cr))
+                                        .top(px(cy))
+                                        .w(px((thumb_w - cr).max(0.0)))
+                                        .h(px(ch))
+                                        .bg(rgba(0x0000009e)),
+                                )
+                            })
+                            // Crisp crop frame outline
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(cx))
+                                    .top(px(cy))
+                                    .w(px(cw))
+                                    .h(px(ch))
+                                    .border(px(1.5))
+                                    .border_color(rgb(0xfbbf24)),
+                            ),
+                    )
                 })
                 .when(!has_thumbnail && !item.metadata_loaded, |el| {
                     el.child(icon(
@@ -1427,16 +1540,21 @@ pub fn render_queue_card(
                             .child(icon(AmcIcon::PlaySolid, 14.0, rgb(0xffffff))),
                     )
                 })
-                // Bottom-left: Trim / Preview scissors badge (shows trimmed duration when active)
-                .child(
+                // Bottom-left: Trim / Preview & Crop badge (shows trimmed duration & crop ratio when active)
+                .child({
+                    let has_trim_label = trimmed_dur_label.is_some();
                     div()
                         .id(SharedString::from(format!("q-trim-corner-{id}")))
                         .absolute()
                         .bottom(px(6.0))
                         .left(px(6.0))
                         .h(px(26.0))
-                        .when(trimmed_dur_label.is_some(), |el| el.px_2())
-                        .when(trimmed_dur_label.is_none(), |el| el.w(px(26.0)))
+                        .when(has_trim_label || crop_short_label.is_some(), |el| {
+                            el.px_2()
+                        })
+                        .when(!has_trim_label && crop_short_label.is_none(), |el| {
+                            el.w(px(26.0))
+                        })
                         .rounded(design::radius::PILL)
                         .bg(design::surface::MEDIA_OVERLAY)
                         .border(design::HAIRLINE)
@@ -1458,7 +1576,11 @@ pub fn render_queue_card(
                         })
                         .tooltip(design::tooltip("Preview, trim & crop"))
                         .child(icon(
-                            AmcIcon::Scissors,
+                            if crop_short_label.is_some() && !has_trim_label {
+                                AmcIcon::Crop
+                            } else {
+                                AmcIcon::Scissors
+                            },
                             13.0,
                             if has_trim_or_crop {
                                 rgb(0xfbbf24)
@@ -1474,8 +1596,20 @@ pub fn render_queue_card(
                                     .text_color(rgb(0xfcd34d))
                                     .child(dur_txt),
                             )
-                        }),
-                )
+                        })
+                        .when_some(crop_short_label, |el, crop_txt| {
+                            el.when(has_trim_label, |row| {
+                                row.child(icon(AmcIcon::Crop, 12.0, rgb(0xfbbf24)))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xfcd34d))
+                                    .child(crop_txt),
+                            )
+                        })
+                })
                 // Bottom-right: Metadata Info circle
                 .child(
                     div()
@@ -1522,8 +1656,8 @@ pub fn render_queue_card(
                             .justify_center()
                             .child(icon(AmcIcon::Check, 12.0, rgb(0xffffff))),
                     )
-                }),
-        )
+                })
+        })
         .child(
             // Right content stack (matches SwiftUI VideoFileCellView 4-row layout)
             div()
@@ -2331,9 +2465,23 @@ pub fn render_queue_card(
                                                 on_toggle_date_tag(id, window, cx);
                                             })
                                             .tooltip(design::tooltip(if item.include_date_tag {
-                                                "Date tag enabled (Ctrl/Cmd+D)"
+                                                #[cfg(target_os = "macos")]
+                                                {
+                                                    "Date tag enabled (⌃D / ⌥D)"
+                                                }
+                                                #[cfg(not(target_os = "macos"))]
+                                                {
+                                                    "Date tag enabled (Alt+D)"
+                                                }
                                             } else {
-                                                "Include date tag in comment (Ctrl/Cmd+D)"
+                                                #[cfg(target_os = "macos")]
+                                                {
+                                                    "Include date tag in comment (⌃D / ⌥D)"
+                                                }
+                                                #[cfg(not(target_os = "macos"))]
+                                                {
+                                                    "Include date tag in comment (Alt+D)"
+                                                }
                                             }))
                                             .child(icon(
                                                 AmcIcon::CalendarTag,

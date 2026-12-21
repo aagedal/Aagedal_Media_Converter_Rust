@@ -163,6 +163,90 @@ pub fn extract_waveform_png_for_stream_scaled(
     Ok(output.stdout)
 }
 
+/// Renders a per-channel stacked waveform PNG (`1..=8` channels) for a specific audio stream
+/// using FFmpeg's `showwavespic=split_channels=1` and 1:1 channel pinning so mono files draw
+/// 1 waveform lane, stereo files draw 2 lanes, and 4ch/5.1/7.1 files draw all real channels.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_waveform_png_for_stream_channels(
+    ffmpeg_path: &Path,
+    input: &Path,
+    audio_stream_index: Option<usize>,
+    channels: u32,
+    width: u32,
+    height: u32,
+    log_scale: bool,
+    gain_scale: f32,
+) -> Result<Vec<u8>, WaveformError> {
+    let ch = channels.clamp(1, 8);
+    if ch <= 1 {
+        return extract_waveform_png_for_stream_scaled(
+            ffmpeg_path,
+            input,
+            audio_stream_index,
+            Some(0),
+            width,
+            height,
+            log_scale,
+            gain_scale,
+        );
+    }
+    let w = width.clamp(120, 2048);
+    let h = height.clamp(32, 512);
+    let pan = crate::screenshot::build_pinned_channel_pan_filter(ch);
+    let gain_clamped = gain_scale.clamp(0.25, 16.0);
+    let gain_stage = if (gain_clamped - 1.0).abs() > 0.01 {
+        format!(",volume={gain_clamped:.2}")
+    } else {
+        String::new()
+    };
+    let scale_mode = if log_scale { "log" } else { "sqrt" };
+    let input_pad = match audio_stream_index {
+        Some(idx) => format!("[0:a:{idx}]"),
+        None => String::new(),
+    };
+    // Subtle studio sky/cyan alternating palette per channel for instant visual channel separation
+    const PALETTE: [&str; 8] = [
+        "0x38bdf8", "0x22d3ee", "0x60a5fa", "0x34d399", "0x818cf8", "0x2dd4bf", "0x93c5fd",
+        "0x67e8f9",
+    ];
+    let colors = PALETTE[..ch as usize].join("|");
+    let filter = format!(
+        "{input_pad}{pan}{gain_stage},showwavespic=s={w}x{h}:colors={colors}:scale={scale_mode}:split_channels=1"
+    );
+
+    let output = Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(input)
+        .args([
+            "-filter_complex",
+            &filter,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.trim().is_empty() {
+            return Err(WaveformError::EmptyOutput);
+        }
+        return Err(WaveformError::EncodeFailed(extract_ffmpeg_error_reason(
+            &stderr,
+            output.status.code(),
+        )));
+    }
+    if output.stdout.len() < 8 || !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(WaveformError::EmptyOutput);
+    }
+    Ok(output.stdout)
+}
+
 /// Renders an audio clip into an animated native waveform video using AMC's pure-Rust BGRA
 /// frequency-band visualizer (`Capsules`, `Bars`, `Wire`, `Halo`, `Orb`, `Ridgeline`, `LedMeter`),
 /// piping raw BGRA frames directly into FFmpeg muxed with the source audio track.
@@ -904,9 +988,17 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        // 1. Extract timeline waveform PNG
+        // 1. Extract timeline waveform PNG (mono + multi-channel split_channels)
         let png = extract_waveform_png(&ffmpeg, &audio, 640, 64).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
+        let png_mono =
+            extract_waveform_png_for_stream_channels(&ffmpeg, &audio, Some(0), 1, 640, 48, false, 1.0)
+                .unwrap();
+        assert!(png_mono.starts_with(b"\x89PNG"));
+        let png_6ch =
+            extract_waveform_png_for_stream_channels(&ffmpeg, &audio, Some(0), 6, 640, 84, false, 1.0)
+                .unwrap();
+        assert!(png_6ch.starts_with(b"\x89PNG"));
 
         // 2. Render classic FFmpeg Waveform Video preset to MP4
         let out_mp4 = dir.path().join("tone_waveform.mp4");

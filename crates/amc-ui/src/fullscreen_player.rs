@@ -3,18 +3,19 @@ use crate::design;
 use crate::macos_metal::{LayerPlacement, MacMetalVideoHost};
 use crate::mpv_preview::{
     PendingScrubState, TimecodeDisplayMode, TimelineDragMode, alpha_checkerboard_image,
-    mpv_bgra_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
+    mpv_bgra_frame_to_render_image, png_bytes_to_render_image, render_audio_meter,
 };
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, CropRect, KeyframeIndex, METER_FLOOR_DB, MarkerExportFormat,
-    MediaAdjustments, MergeTransition, PlaybackLoudnessSnapshot, PlayerTimecodeDisplayMode,
-    QueueItemId, ScreenshotSettings, ShortcutCommand, ShortcutMap, ShortcutScope, TimelineMarker,
-    TrimPlan, export_timeline_markers, format_duration, format_timecode, parse_timecode_jump,
+    AudioMeterSample, AudioMeterTrack, CropRect, KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB,
+    MarkerExportFormat, MediaAdjustments, MergeTransition, PlaybackLoudnessSnapshot,
+    PlayerTimecodeDisplayMode, QueueItemId, ScreenshotSettings, ShortcutCommand, ShortcutMap,
+    ShortcutScope, TimelineMarker, TrimPlan, export_timeline_markers, format_duration,
+    format_timecode, parse_timecode_jump,
 };
 use amc_media::{
     MediaBinaries, MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot,
     extract_audio_meter_track_for_stream, extract_filmstrip_png,
-    extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_scaled,
+    extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_channels,
     probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -51,6 +52,7 @@ pub struct FullscreenPlaylistItem {
     pub source_dimensions: Option<(u32, u32)>,
     pub source_timecode: Option<String>,
     pub audio_track_count: usize,
+    pub audio_track_channels: Vec<u32>,
     pub subtitle_track_count: usize,
     pub audio_track_labels: Vec<String>,
     pub subtitle_track_labels: Vec<String>,
@@ -81,6 +83,7 @@ pub struct FullscreenPlayerView {
     has_alpha: bool,
     audio_track_count: usize,
     audio_track_labels: Vec<String>,
+    audio_track_channels: Vec<u32>,
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
     subtitle_track_labels: Vec<String>,
@@ -111,8 +114,7 @@ pub struct FullscreenPlayerView {
     waveform: Option<Arc<RenderImage>>,
     audio_meter: Option<AudioMeterTrack>,
     session_lufs: Option<Vec<PlaybackLoudnessSnapshot>>,
-    peak_hold_l_db: f32,
-    peak_hold_r_db: f32,
+    peak_hold_db: [f32; MAX_METER_CHANNELS],
     notice: Option<String>,
     state: MpvState,
     trim: TrimPlan,
@@ -231,6 +233,7 @@ impl FullscreenPlayerView {
             has_alpha: false,
             audio_track_count: 0,
             audio_track_labels: Vec::new(),
+            audio_track_channels: Vec::new(),
             selected_audio_track: None,
             subtitle_track_count: 0,
             subtitle_track_labels: Vec::new(),
@@ -261,8 +264,7 @@ impl FullscreenPlayerView {
             waveform: None,
             audio_meter: None,
             session_lufs: None,
-            peak_hold_l_db: METER_FLOOR_DB,
-            peak_hold_r_db: METER_FLOOR_DB,
+            peak_hold_db: [METER_FLOOR_DB; MAX_METER_CHANNELS],
             notice: None,
             _power_guard: if !initial_state.paused {
                 Some(PowerAssertionGuard::acquire("Fullscreen video playback"))
@@ -388,17 +390,30 @@ impl FullscreenPlayerView {
         let clip_for_wave = path.clone();
         let ff_for_wave = ffmpeg.clone();
         let audio_stream_idx = self.selected_audio_track.and_then(|n| n.checked_sub(1));
+        let active_channels = self
+            .audio_track_channels
+            .get(audio_stream_idx.unwrap_or(0))
+            .copied()
+            .unwrap_or(2)
+            .clamp(1, MAX_METER_CHANNELS as u32);
+        let wave_h = if active_channels <= 2 {
+            64
+        } else if active_channels <= 4 {
+            80
+        } else {
+            96
+        };
         cx.spawn(async move |this, cx| {
             let wave = cx
                 .background_executor()
                 .spawn(async move {
-                    extract_waveform_png_for_stream_scaled(
+                    extract_waveform_png_for_stream_channels(
                         &ff_for_wave,
                         &clip_for_wave,
                         audio_stream_idx,
-                        None,
+                        active_channels,
                         1280,
-                        64,
+                        wave_h,
                         false,
                         1.0,
                     )
@@ -429,7 +444,7 @@ impl FullscreenPlayerView {
                         &ffmpeg,
                         &path,
                         audio_stream_idx,
-                        Some(2),
+                        Some(active_channels),
                         50,
                     )
                     .ok()
@@ -439,6 +454,7 @@ impl FullscreenPlayerView {
                 let _ = this.update(cx, |view, cx| {
                     if view.item_id == expected_id && view.audio_asset_generation == expected_gen {
                         view.audio_meter = Some(meter);
+                        view.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
                         cx.notify();
                     }
                 });
@@ -676,19 +692,22 @@ impl FullscreenPlayerView {
                     view.state = state;
                     let mut peak_changed = false;
                     if let Some(meter) = &view.audio_meter {
-                        let prev_l = view.peak_hold_l_db;
-                        let prev_r = view.peak_hold_r_db;
+                        let ch_n = meter.channel_count();
                         let sample = if !view.state.paused {
                             meter.sample_at(view.state.position).unwrap_or_default()
                         } else {
                             AudioMeterSample::default()
                         };
-                        view.peak_hold_l_db =
-                            (view.peak_hold_l_db - 0.6).max(sample.left_peak_db).max(METER_FLOOR_DB);
-                        view.peak_hold_r_db =
-                            (view.peak_hold_r_db - 0.6).max(sample.right_peak_db).max(METER_FLOOR_DB);
-                        peak_changed = (prev_l - view.peak_hold_l_db).abs() > 0.05
-                            || (prev_r - view.peak_hold_r_db).abs() > 0.05;
+                        for ch in 0..ch_n {
+                            let prev = view.peak_hold_db[ch];
+                            let next = (prev - 0.6)
+                                .max(sample.peak_db(ch))
+                                .max(METER_FLOOR_DB);
+                            view.peak_hold_db[ch] = next;
+                            if (prev - next).abs() > 0.05 {
+                                peak_changed = true;
+                            }
+                        }
                     }
                     let end_target = view
                         .trim
@@ -1111,6 +1130,17 @@ impl FullscreenPlayerView {
         self
     }
 
+    /// Sets per-stream audio channel counts and re-extracts the multi-channel meter & waveform
+    /// when the primary stream is non-stereo (e.g. mono, 4ch, 5.1, 7.1).
+    pub fn with_audio_track_channels(mut self, channels: Vec<u32>, cx: &mut Context<Self>) -> Self {
+        let non_stereo = channels.first().copied().is_some_and(|c| c != 2);
+        self.audio_track_channels = channels;
+        if non_stereo {
+            self.spawn_clip_assets(cx);
+        }
+        self
+    }
+
     /// Configures libmpv playback for an imported numbered image sequence (`mf://...`)
     /// with exact frame rate (`mf-fps`) and optional external linked audio (`audio-files`).
     pub fn with_sequence_playback(
@@ -1173,7 +1203,12 @@ impl FullscreenPlayerView {
                 .unwrap_or_else(|| format!("Audio Track {n}/{}", self.audio_track_count)),
         });
         // Re-extract stream-specific waveform, VU meter, and session LUFS for the selected track
-        if track != Some(0) {
+        self.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
+        if track == Some(0) {
+            self.waveform = None;
+            self.audio_meter = None;
+            self.session_lufs = None;
+        } else {
             self.spawn_clip_assets(cx);
         }
         cx.notify();
@@ -1429,6 +1464,7 @@ impl FullscreenPlayerView {
         self.trim = entry.trim.clone();
         self.audio_track_count = entry.audio_track_count;
         self.audio_track_labels = entry.audio_track_labels;
+        self.audio_track_channels = entry.audio_track_channels;
         self.subtitle_track_count = entry.subtitle_track_count;
         self.subtitle_track_labels = entry.subtitle_track_labels;
         self.has_alpha = entry.has_alpha;
@@ -1442,8 +1478,7 @@ impl FullscreenPlayerView {
         self.session_lufs = None;
         self.markers.clear();
         self.keyframes = KeyframeIndex::default();
-        self.peak_hold_l_db = METER_FLOOR_DB;
-        self.peak_hold_r_db = METER_FLOOR_DB;
+        self.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
         self.state.position = self.trim.start.unwrap_or(0.0);
         self.state.duration = entry
             .duration
@@ -1827,10 +1862,10 @@ impl Render for FullscreenPlayerView {
                 } else {
                     AudioMeterSample::default()
                 };
-                render_stereo_audio_meter(
+                render_audio_meter(
                     sample,
-                    self.peak_hold_l_db,
-                    self.peak_hold_r_db,
+                    meter.channel_count(),
+                    &self.peak_hold_db,
                     theme.mono_font_family.clone(),
                     rgba(0xffffff18).into(),
                     theme.muted_foreground,

@@ -193,10 +193,33 @@ pub fn generate_frame_screenshot_path(
 }
 
 // ============================================================================
-// Playhead-Synchronized Stereo Audio Level Meter (dBFS)
+// Playhead-Synchronized Multi-Channel Audio Level Meter (dBFS, 1–8 channels)
 // ============================================================================
 
 pub const METER_FLOOR_DB: f32 = -60.0;
+pub const MAX_METER_CHANNELS: usize = 8;
+
+fn default_meter_channels() -> u8 {
+    2
+}
+
+fn default_channel_levels() -> [f32; MAX_METER_CHANNELS] {
+    [METER_FLOOR_DB; MAX_METER_CHANNELS]
+}
+
+/// Returns concise standard channel labels matching `channels` (`1..=8`).
+pub fn meter_channel_labels(channels: u8) -> &'static [&'static str] {
+    match channels {
+        0 | 1 => &["M"],
+        2 => &["L", "R"],
+        3 => &["L", "R", "C"],
+        4 => &["1", "2", "3", "4"],
+        5 => &["L", "R", "C", "Ls", "Rs"],
+        6 => &["L", "R", "C", "LFE", "Ls", "Rs"],
+        7 => &["1", "2", "3", "4", "5", "6", "7"],
+        _ => &["1", "2", "3", "4", "5", "6", "7", "8"],
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AudioMeterSample {
@@ -205,6 +228,34 @@ pub struct AudioMeterSample {
     pub right_rms_db: f32,
     pub left_peak_db: f32,
     pub right_peak_db: f32,
+    #[serde(default = "default_meter_channels")]
+    pub channels: u8,
+    #[serde(default = "default_channel_levels")]
+    pub channel_rms_db: [f32; MAX_METER_CHANNELS],
+    #[serde(default = "default_channel_levels")]
+    pub channel_peak_db: [f32; MAX_METER_CHANNELS],
+}
+
+impl AudioMeterSample {
+    pub fn channel_count(&self) -> usize {
+        (self.channels as usize).clamp(1, MAX_METER_CHANNELS)
+    }
+
+    pub fn rms_db(&self, ch: usize) -> f32 {
+        if ch < MAX_METER_CHANNELS {
+            self.channel_rms_db[ch]
+        } else {
+            METER_FLOOR_DB
+        }
+    }
+
+    pub fn peak_db(&self, ch: usize) -> f32 {
+        if ch < MAX_METER_CHANNELS {
+            self.channel_peak_db[ch]
+        } else {
+            METER_FLOOR_DB
+        }
+    }
 }
 
 impl Default for AudioMeterSample {
@@ -215,64 +266,92 @@ impl Default for AudioMeterSample {
             right_rms_db: METER_FLOOR_DB,
             left_peak_db: METER_FLOOR_DB,
             right_peak_db: METER_FLOOR_DB,
+            channels: 2,
+            channel_rms_db: [METER_FLOOR_DB; MAX_METER_CHANNELS],
+            channel_peak_db: [METER_FLOOR_DB; MAX_METER_CHANNELS],
         }
     }
 }
 
-/// Pre-computed per-bucket stereo L/R RMS & Peak dBFS envelope for real-time preview VU meters.
+/// Pre-computed per-bucket multi-channel (1–8 ch) RMS & Peak dBFS envelope for real-time preview VU meters.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AudioMeterTrack {
     pub bucket_ms: u32,
+    #[serde(default = "default_meter_channels")]
+    pub channels: u8,
     pub samples: Vec<AudioMeterSample>,
 }
 
 impl AudioMeterTrack {
     /// Decodes raw interleaved stereo 16-bit signed little-endian PCM into `bucket_ms` dBFS buckets.
     pub fn from_stereo_s16le_pcm(pcm: &[u8], sample_rate: u32, bucket_ms: u32) -> Self {
+        Self::from_multichannel_s16le_pcm(pcm, 2, sample_rate, bucket_ms)
+    }
+
+    /// Decodes raw interleaved N-channel (`1..=8`) 16-bit signed little-endian PCM into `bucket_ms` dBFS buckets.
+    pub fn from_multichannel_s16le_pcm(
+        pcm: &[u8],
+        channels: u32,
+        sample_rate: u32,
+        bucket_ms: u32,
+    ) -> Self {
+        let ch_count = (channels as usize).clamp(1, MAX_METER_CHANNELS);
         let bucket_ms = bucket_ms.clamp(20, 500);
         let frames_per_bucket =
             ((u64::from(sample_rate.max(8000)) * u64::from(bucket_ms)) / 1000).max(1) as usize;
-        let bytes_per_frame = 4usize; // 2 channels * i16
+        let bytes_per_frame = ch_count * 2;
         let bytes_per_bucket = frames_per_bucket * bytes_per_frame;
         let mut samples = Vec::with_capacity(pcm.len() / bytes_per_bucket.max(1) + 1);
 
         for (idx, chunk) in pcm.chunks(bytes_per_bucket).enumerate() {
-            let mut l_sq = 0.0f64;
-            let mut r_sq = 0.0f64;
-            let mut l_peak = 0.0f64;
-            let mut r_peak = 0.0f64;
+            let mut sq = [0.0f64; MAX_METER_CHANNELS];
+            let mut peak = [0.0f64; MAX_METER_CHANNELS];
             let mut count = 0usize;
 
-            for frame in chunk.as_chunks::<4>().0 {
-                let l = f64::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
-                let r = f64::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0;
-                let la = l.abs();
-                let ra = r.abs();
-                l_sq += l * l;
-                r_sq += r * r;
-                if la > l_peak {
-                    l_peak = la;
-                }
-                if ra > r_peak {
-                    r_peak = ra;
+            for frame in chunk.chunks_exact(bytes_per_frame) {
+                for ch in 0..ch_count {
+                    let off = ch * 2;
+                    let v = f64::from(i16::from_le_bytes([frame[off], frame[off + 1]])) / 32768.0;
+                    let a = v.abs();
+                    sq[ch] += v * v;
+                    if a > peak[ch] {
+                        peak[ch] = a;
+                    }
                 }
                 count += 1;
             }
             if count == 0 {
                 continue;
             }
-            let l_rms = (l_sq / count as f64).sqrt();
-            let r_rms = (r_sq / count as f64).sqrt();
+            let mut channel_rms_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
+            let mut channel_peak_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
+            for ch in 0..ch_count {
+                let rms = (sq[ch] / count as f64).sqrt();
+                channel_rms_db[ch] = amp_to_db(rms);
+                channel_peak_db[ch] = amp_to_db(peak[ch]);
+            }
+            let r_idx = if ch_count >= 2 { 1 } else { 0 };
             samples.push(AudioMeterSample {
                 timestamp_secs: (idx as f64) * (f64::from(bucket_ms) / 1000.0),
-                left_rms_db: amp_to_db(l_rms),
-                right_rms_db: amp_to_db(r_rms),
-                left_peak_db: amp_to_db(l_peak),
-                right_peak_db: amp_to_db(r_peak),
+                left_rms_db: channel_rms_db[0],
+                right_rms_db: channel_rms_db[r_idx],
+                left_peak_db: channel_peak_db[0],
+                right_peak_db: channel_peak_db[r_idx],
+                channels: ch_count as u8,
+                channel_rms_db,
+                channel_peak_db,
             });
         }
 
-        Self { bucket_ms, samples }
+        Self {
+            bucket_ms,
+            channels: ch_count as u8,
+            samples,
+        }
+    }
+
+    pub fn channel_count(&self) -> usize {
+        (self.channels as usize).clamp(1, MAX_METER_CHANNELS)
     }
 
     /// Looks up the audio level bucket at `timestamp_secs` in O(1).
@@ -340,5 +419,40 @@ mod tests {
         assert_eq!(s.right_rms_db, METER_FLOOR_DB);
         assert!(db_to_meter_fraction(s.left_rms_db) > 0.85);
         assert_eq!(db_to_meter_fraction(METER_FLOOR_DB), 0.0);
+    }
+
+    #[test]
+    fn computes_mono_and_six_channel_dbfs_audio_meter_buckets() {
+        // Mono 1ch: -6dBFS square wave
+        let mut mono_pcm = Vec::with_capacity(8000 * 2);
+        for i in 0..8000 {
+            let v: i16 = if i % 2 == 0 { 16384 } else { -16384 };
+            mono_pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let mono = AudioMeterTrack::from_multichannel_s16le_pcm(&mono_pcm, 1, 8000, 50);
+        assert_eq!(mono.channel_count(), 1);
+        let ms = mono.sample_at(0.1).unwrap();
+        assert_eq!(ms.channel_count(), 1);
+        assert!((ms.rms_db(0) - (-6.02)).abs() < 0.2);
+        assert_eq!(meter_channel_labels(1), &["M"]);
+
+        // 5.1 (6ch): channel 2 (Center) has signal, all others silent
+        let mut surround_pcm = Vec::with_capacity(8000 * 6 * 2);
+        for i in 0..8000 {
+            let c: i16 = if i % 2 == 0 { 16384 } else { -16384 };
+            for ch in 0..6 {
+                let sample = if ch == 2 { c } else { 0 };
+                surround_pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let surround = AudioMeterTrack::from_multichannel_s16le_pcm(&surround_pcm, 6, 8000, 50);
+        assert_eq!(surround.channel_count(), 6);
+        let ss = surround.sample_at(0.25).unwrap();
+        assert_eq!(ss.channel_count(), 6);
+        assert_eq!(ss.rms_db(0), METER_FLOOR_DB);
+        assert_eq!(ss.rms_db(1), METER_FLOOR_DB);
+        assert!((ss.rms_db(2) - (-6.02)).abs() < 0.2);
+        assert_eq!(ss.rms_db(5), METER_FLOOR_DB);
+        assert_eq!(meter_channel_labels(6), &["L", "R", "C", "LFE", "Ls", "Rs"]);
     }
 }
