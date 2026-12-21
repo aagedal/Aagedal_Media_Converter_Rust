@@ -40,6 +40,7 @@ pub enum ShortcutCommand {
     ToggleInspector,
     ToggleWatchDrawer,
     FocusSearch,
+    CycleQueueSort,
     ToggleDateTag,
     OpenQuickUrlOverlay,
     NextTip,
@@ -122,6 +123,7 @@ impl ShortcutCommand {
         Self::ToggleInspector,
         Self::ToggleWatchDrawer,
         Self::FocusSearch,
+        Self::CycleQueueSort,
         Self::ToggleDateTag,
         Self::OpenQuickUrlOverlay,
         Self::NextTip,
@@ -203,6 +205,7 @@ impl ShortcutCommand {
             | Self::ToggleInspector
             | Self::ToggleWatchDrawer
             | Self::FocusSearch
+            | Self::CycleQueueSort
             | Self::ToggleDateTag
             | Self::OpenQuickUrlOverlay
             | Self::NextTip
@@ -282,7 +285,8 @@ impl ShortcutCommand {
             Self::ToggleSettings => "Open / Close Settings",
             Self::ToggleInspector => "Toggle Clip Inspector",
             Self::ToggleWatchDrawer => "Toggle Watch Folder Drawer",
-            Self::FocusSearch => "Search Queue / Metadata",
+            Self::FocusSearch => "Search / Filter Queue & Metadata",
+            Self::CycleQueueSort => "Cycle Queue Sort Mode",
             Self::ToggleDateTag => "Toggle Date Tag on Selected Clip",
             Self::OpenQuickUrlOverlay => "Quick Download URL Overlay",
             Self::NextTip => "Show Next Workflow Tip",
@@ -363,6 +367,7 @@ impl ShortcutCommand {
             Self::ToggleInspector => KeyBinding::primary("i"),
             Self::ToggleWatchDrawer => KeyBinding::primary("w"),
             Self::FocusSearch => KeyBinding::primary("f"),
+            Self::CycleQueueSort => KeyBinding::alt("s"),
             Self::ToggleDateTag => KeyBinding::alt("d"),
             Self::OpenQuickUrlOverlay => KeyBinding::primary("d"),
             Self::NextTip => KeyBinding::primary("r"),
