@@ -3476,6 +3476,10 @@ impl Render for MpvPreviewView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.focus_handle.focus(window, cx);
+                    if this.open_track_menu.is_some() {
+                        this.open_track_menu = None;
+                        cx.notify();
+                    }
                 }),
             )
             .flex()
@@ -3869,15 +3873,22 @@ impl Render for MpvPreviewView {
             )
             .child(
                 div()
-                    .id("mpv-preview-controls-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    // Clean Studio HUD & Track Switcher strip directly below video
-                    .child({
+                    .child(
+                        div()
+                            .id("mpv-preview-controls-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            // Clean Studio HUD & Track Switcher strip directly below video
+                            .child({
                         let audio_pill_label = if self.selected_audio_track == Some(0) {
                             "Audio: Off ▾".to_string()
                         } else if self.audio_track_count > 1 {
@@ -3941,21 +3952,6 @@ impl Render for MpvPreviewView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap_1p5()
-                                    .when(self.native_metal, |row| {
-                                        row.child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.5))
-                                                .rounded(design::radius::XS)
-                                                .bg(design::chip::BLUE.bg)
-                                                .border(design::HAIRLINE)
-                                                .border_color(design::chip::BLUE.border)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(0x93c5fd))
-                                                .child("Metal HDR"),
-                                        )
-                                    })
                                     .when_some(speed_badge, |row, badge| {
                                         row.child(
                                             div()
@@ -3983,16 +3979,22 @@ impl Render for MpvPreviewView {
                                         } else {
                                             btn.ghost()
                                         };
-                                        row.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_track_menu = if this.open_track_menu
-                                                == Some(PreviewTrackMenu::Audio)
-                                            {
-                                                None
-                                            } else {
-                                                Some(PreviewTrackMenu::Audio)
-                                            };
-                                            cx.notify();
-                                        })))
+                                        row.child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_track_menu = if this.open_track_menu
+                                                        == Some(PreviewTrackMenu::Audio)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(PreviewTrackMenu::Audio)
+                                                    };
+                                                    cx.notify();
+                                                }))),
+                                        )
                                     })
                                     .when(self.subtitle_track_count > 0, |row| {
                                         let btn = Button::new("mpv-sub-track")
@@ -4003,16 +4005,22 @@ impl Render for MpvPreviewView {
                                         } else {
                                             btn.ghost()
                                         };
-                                        row.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_track_menu = if this.open_track_menu
-                                                == Some(PreviewTrackMenu::Subtitle)
-                                            {
-                                                None
-                                            } else {
-                                                Some(PreviewTrackMenu::Subtitle)
-                                            };
-                                            cx.notify();
-                                        })))
+                                        row.child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_track_menu = if this.open_track_menu
+                                                        == Some(PreviewTrackMenu::Subtitle)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(PreviewTrackMenu::Subtitle)
+                                                    };
+                                                    cx.notify();
+                                                }))),
+                                        )
                                     }),
                             )
                             .child(
@@ -4118,127 +4126,6 @@ impl Render for MpvPreviewView {
                                             .child(tc),
                                     ),
                             )
-                    })
-                    // Inline Track Picker strip (never overlaps or blanks the Metal video viewport!)
-                    .when(self.open_track_menu == Some(PreviewTrackMenu::Audio), |el| {
-                        let labels = self.audio_track_labels.clone();
-                        let count = self.audio_track_count;
-                        let sel = self.selected_audio_track;
-                        el.child(
-                            div()
-                                .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(design::radius::SM)
-                                .bg(design::surface::SUBSURFACE)
-                                .border(design::HAIRLINE)
-                                .border_color(design::ring::DEFAULT)
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme_muted)
-                                        .mr_1()
-                                        .child("Audio Track:"),
-                                )
-                                .children((1..=count).map(|idx| {
-                                    let is_active =
-                                        sel == Some(idx) || (sel.is_none() && idx == 1);
-                                    let name = labels
-                                        .get(idx - 1)
-                                        .cloned()
-                                        .unwrap_or_else(|| format!("Track #{idx}"));
-                                    let btn = Button::new(SharedString::from(format!(
-                                        "mpv-aud-opt-{idx}"
-                                    )))
-                                    .xsmall()
-                                    .label(name);
-                                    let btn = if is_active {
-                                        btn.primary()
-                                    } else {
-                                        btn.ghost()
-                                    };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_audio_track(Some(idx), cx);
-                                    }))
-                                }))
-                                .child({
-                                    let btn = Button::new("mpv-aud-opt-off")
-                                        .xsmall()
-                                        .label("Off");
-                                    let btn = if sel == Some(0) {
-                                        btn.primary()
-                                    } else {
-                                        btn.ghost()
-                                    };
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.select_audio_track(Some(0), cx);
-                                    }))
-                                }),
-                        )
-                    })
-                    .when(self.open_track_menu == Some(PreviewTrackMenu::Subtitle), |el| {
-                        let labels = self.subtitle_track_labels.clone();
-                        let count = self.subtitle_track_count;
-                        let sel = self.selected_subtitle_track;
-                        el.child(
-                            div()
-                                .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(design::radius::SM)
-                                .bg(design::surface::SUBSURFACE)
-                                .border(design::HAIRLINE)
-                                .border_color(design::ring::DEFAULT)
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme_muted)
-                                        .mr_1()
-                                        .child("Subtitles:"),
-                                )
-                                .child({
-                                    let btn = Button::new("mpv-sub-opt-off")
-                                        .xsmall()
-                                        .label("Off");
-                                    let btn = if sel.is_none() {
-                                        btn.primary()
-                                    } else {
-                                        btn.ghost()
-                                    };
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.select_subtitle_track(None, cx);
-                                    }))
-                                })
-                                .children((1..=count).map(|idx| {
-                                    let name = labels
-                                        .get(idx - 1)
-                                        .cloned()
-                                        .unwrap_or_else(|| format!("Sub #{idx}"));
-                                    let btn = Button::new(SharedString::from(format!(
-                                        "mpv-sub-opt-{idx}"
-                                    )))
-                                    .xsmall()
-                                    .label(name);
-                                    let btn = if sel == Some(idx) {
-                                        btn.primary()
-                                    } else {
-                                        btn.ghost()
-                                    };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_subtitle_track(Some(idx), cx);
-                                    }))
-                                })),
-                        )
                     })
             // Interactive Filmstrip + Multi-Channel Waveform Trim Timeline
             .child(
@@ -5680,7 +5567,7 @@ impl Render for MpvPreviewView {
                                     .children(
                                         [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0]
                                             .into_iter()
-                                            .map(move |fps| {
+                                            .map(|fps| {
                                                 let active = (cur_fps - fps).abs() < 0.05;
                                                 let lbl = if (fps - fps.round()).abs() < 0.01 {
                                                     format!("{:.0}", fps)
@@ -5711,6 +5598,222 @@ impl Render for MpvPreviewView {
                         }),
                 )
             }),
+                    )
+                    // Floating downward dropdown menu for Audio / Subtitle track switching
+                    // (zero layout shift and opens below the HUD so it never overlaps Metal video)
+                    .when(self.open_track_menu == Some(PreviewTrackMenu::Audio), |el| {
+                        let labels = self.audio_track_labels.clone();
+                        let count = self.audio_track_count;
+                        let sel = self.selected_audio_track;
+                        el.child(
+                            div()
+                                .id("mpv-audio-dropdown")
+                                .absolute()
+                                .top(px(28.0))
+                                .left_0()
+                                .min_w(px(210.0))
+                                .max_w(px(340.0))
+                                .max_h(px(150.0))
+                                .overflow_y_scroll()
+                                .occlude()
+                                .p_1()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::popover())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children((1..=count).map(|idx| {
+                                    let is_active =
+                                        sel == Some(idx) || (sel.is_none() && idx == 1);
+                                    let name = labels
+                                        .get(idx - 1)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("Track #{idx}"));
+                                    div()
+                                        .id(SharedString::from(format!("mpv-aud-opt-{idx}")))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(design::radius::SM)
+                                        .bg(if is_active {
+                                            design::chip::BLUE.bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_audio_track(Some(idx), cx);
+                                        }))
+                                        .child(
+                                            div().w(px(12.0)).when(is_active, |c| {
+                                                c.child(icon(AmcIcon::Check, 12.0, rgb(0x60a5fa)))
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_active {
+                                                    rgb(0xf4f4f5)
+                                                } else {
+                                                    rgb(0xd4d4d8)
+                                                })
+                                                .truncate()
+                                                .child(name),
+                                        )
+                                }))
+                                .child({
+                                    let is_off = sel == Some(0);
+                                    div()
+                                        .id("mpv-aud-opt-off")
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(design::radius::SM)
+                                        .bg(if is_off {
+                                            design::chip::BLUE.bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.select_audio_track(Some(0), cx);
+                                        }))
+                                        .child(
+                                            div().w(px(12.0)).when(is_off, |c| {
+                                                c.child(icon(AmcIcon::Check, 12.0, rgb(0x60a5fa)))
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_off {
+                                                    rgb(0xf4f4f5)
+                                                } else {
+                                                    rgb(0xa1a1aa)
+                                                })
+                                                .child("Off (No Audio)"),
+                                        )
+                                }),
+                        )
+                    })
+                    .when(self.open_track_menu == Some(PreviewTrackMenu::Subtitle), |el| {
+                        let labels = self.subtitle_track_labels.clone();
+                        let count = self.subtitle_track_count;
+                        let sel = self.selected_subtitle_track;
+                        el.child(
+                            div()
+                                .id("mpv-sub-dropdown")
+                                .absolute()
+                                .top(px(28.0))
+                                .left(px(88.0))
+                                .min_w(px(190.0))
+                                .max_w(px(320.0))
+                                .max_h(px(150.0))
+                                .overflow_y_scroll()
+                                .occlude()
+                                .p_1()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::popover())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child({
+                                    let is_off = sel.is_none();
+                                    div()
+                                        .id("mpv-sub-opt-off")
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(design::radius::SM)
+                                        .bg(if is_off {
+                                            design::chip::BLUE.bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.select_subtitle_track(None, cx);
+                                        }))
+                                        .child(
+                                            div().w(px(12.0)).when(is_off, |c| {
+                                                c.child(icon(AmcIcon::Check, 12.0, rgb(0x60a5fa)))
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_off {
+                                                    rgb(0xf4f4f5)
+                                                } else {
+                                                    rgb(0xa1a1aa)
+                                                })
+                                                .child("Off"),
+                                        )
+                                })
+                                .children((1..=count).map(|idx| {
+                                    let is_active = sel == Some(idx);
+                                    let name = labels
+                                        .get(idx - 1)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("Sub #{idx}"));
+                                    div()
+                                        .id(SharedString::from(format!("mpv-sub-opt-{idx}")))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(design::radius::SM)
+                                        .bg(if is_active {
+                                            design::chip::BLUE.bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_subtitle_track(Some(idx), cx);
+                                        }))
+                                        .child(
+                                            div().w(px(12.0)).when(is_active, |c| {
+                                                c.child(icon(AmcIcon::Check, 12.0, rgb(0x60a5fa)))
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_active {
+                                                    rgb(0xf4f4f5)
+                                                } else {
+                                                    rgb(0xd4d4d8)
+                                                })
+                                                .truncate()
+                                                .child(name),
+                                        )
+                                })),
+                        )
+                    }),
             )
     }
 }
