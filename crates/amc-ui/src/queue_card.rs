@@ -434,10 +434,17 @@ pub fn render_queue_card(
     } else {
         design::surface::CARD
     };
-    let card_border: Hsla = if is_highlighted {
+    let card_border: Hsla = if is_selected {
+        design::ring::SELECTED_PRIMARY.into()
+    } else if is_multi_selected {
         design::ring::SELECTED.into()
     } else {
         design::ring::DEFAULT.into()
+    };
+    let card_border_width = if is_selected {
+        design::SELECTED_PRIMARY_BORDER
+    } else {
+        design::HAIRLINE
     };
     let card_shadow = if is_highlighted {
         design::shadow::card_selected()
@@ -725,11 +732,11 @@ pub fn render_queue_card(
         return div()
             .id(SharedString::from(format!("queue-card-{id}")))
             .w_full()
-            .px_3()
-            .py(px(7.0))
+            .px(if is_selected { px(10.5) } else { px(12.0) })
+            .py(if is_selected { px(5.5) } else { px(7.0) })
             .rounded(design::radius::MD)
             .bg(card_bg)
-            .border(design::HAIRLINE)
+            .border(card_border_width)
             .border_color(card_border)
             .shadow(card_shadow)
             .when(!is_highlighted, |el| {
@@ -1125,10 +1132,10 @@ pub fn render_queue_card(
     div()
         .id(SharedString::from(format!("queue-card-{id}")))
         .w_full()
-        .p_3()
+        .p(if is_selected { px(10.5) } else { px(12.0) })
         .rounded(design::radius::XL)
         .bg(card_bg)
-        .border(design::HAIRLINE)
+        .border(card_border_width)
         .border_color(card_border)
         .shadow(card_shadow)
         .when(!is_highlighted, |el| {

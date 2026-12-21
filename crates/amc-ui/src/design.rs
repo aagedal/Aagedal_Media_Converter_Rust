@@ -9,6 +9,9 @@ use gpui_kit::*;
 /// Crisp AffectUI hairline stroke width (`0.5px`).
 pub const HAIRLINE: Pixels = px(0.5);
 
+/// Primary active selection border width (`2.0px`, visually distinct from hairline secondary selection).
+pub const SELECTED_PRIMARY_BORDER: Pixels = px(2.0);
+
 /// `const`-friendly opaque RGB color constructor (`0xRRGGBB`).
 #[inline]
 pub const fn c_rgb(hex: u32) -> Rgba {
@@ -110,6 +113,8 @@ pub mod ring {
     pub const ACCENT_SUBTLE: Rgba = c_rgba(0x60a5fa4d);
     /// Crisp accent ring for selected cards and focused controls.
     pub const SELECTED: Rgba = c_rgba(0x60a5fab8);
+    /// Brighter accent ring for the primary (focused) selected card in the queue.
+    pub const SELECTED_PRIMARY: Rgba = c_rgba(0x60a5faf2);
     /// High-visibility ring for active drag targets and keyboard focus.
     pub const DRAG_OVER: Rgba = c_rgb(0x38bdf8);
     /// Recording / active danger ring.

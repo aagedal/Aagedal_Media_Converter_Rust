@@ -200,9 +200,14 @@ pub fn render_group_card(
         design::surface::GROUP_CARD
     };
     let card_border: Hsla = if is_selected {
-        design::ring::SELECTED.into()
+        design::ring::SELECTED_PRIMARY.into()
     } else {
         design::ring::ACCENT_SUBTLE.into()
+    };
+    let card_border_width = if is_selected {
+        design::SELECTED_PRIMARY_BORDER
+    } else {
+        design::HAIRLINE
     };
     let card_shadow = if is_selected {
         design::shadow::card_selected()
@@ -268,11 +273,16 @@ pub fn render_group_card(
             div()
                 .id(SharedString::from(format!("group-card-{gid}")))
                 .w_full()
-                .when(compact, |el| el.px_3().py_2())
-                .when(!compact, |el| el.p_3())
+                .when(compact, |el| {
+                    el.px(if is_selected { px(10.5) } else { px(12.0) })
+                        .py(if is_selected { px(6.5) } else { px(8.0) })
+                })
+                .when(!compact, |el| {
+                    el.p(if is_selected { px(10.5) } else { px(12.0) })
+                })
                 .rounded(design::radius::LG)
                 .bg(card_bg)
-                .border(design::HAIRLINE)
+                .border(card_border_width)
                 .border_color(card_border)
                 .shadow(card_shadow)
                 .when(!is_selected, |el| {

@@ -996,8 +996,19 @@ impl ConverterAppView {
             if !self.selected_item_ids.remove(&id) {
                 self.selected_item_ids.insert(id);
                 self.select_item(id, window, cx);
+            } else if self.selected_item_id == Some(id) {
+                let next_primary = self
+                    .visible_queue_item_ids()
+                    .into_iter()
+                    .find(|vid| self.selected_item_ids.contains(vid))
+                    .or_else(|| self.selected_item_ids.iter().next().copied());
+                if let Some(next_id) = next_primary {
+                    self.select_item(next_id, window, cx);
+                } else {
+                    self.selected_item_id = None;
+                    cx.notify();
+                }
             } else {
-                self.selected_item_id = self.selected_item_ids.iter().next().copied();
                 cx.notify();
             }
             return;
