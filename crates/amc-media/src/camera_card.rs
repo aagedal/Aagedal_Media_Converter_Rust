@@ -4,7 +4,7 @@ use crate::probe::probe_file;
 use crate::watch_folder::is_supported_media_file;
 use amc_core::{
     CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, extract_recording_time_display,
-    extract_recording_timestamp, group_p2_clips_into_shots, is_removable_media_path,
+    extract_recording_timestamp, group_p2_clips_into_shots, is_removable_media_path, natural_cmp,
     parse_iso8601_date, parse_iso8601_time_display, parse_p2_clip_xml, sorted_for_import,
 };
 use std::path::{Path, PathBuf};
@@ -44,6 +44,109 @@ const PROXY_OR_THUMB_DIRS: &[&str] = &[
     "avf_info",
     "cueup",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedCardVolume {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: CameraCardKind,
+    pub is_camera_card: bool,
+}
+
+fn is_system_volume_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || matches!(
+            lower.as_str(),
+            "preboot" | "vm" | "recovery" | "update" | "timemachine"
+        )
+        || lower.starts_with("com.apple.timemachine")
+}
+
+/// Scans the given mount root directories (e.g. `/Volumes`, `/run/media/$USER`) for mounted
+/// memory cards and removable volumes. Recognized camera cards (Sony XAVC/XDCAM, Panasonic P2,
+/// Canon, RED, ARRI, BRAW, DCIM, AVCHD) are sorted first, followed by other mounted volumes.
+pub fn detect_mounted_cards_in_roots(roots: &[PathBuf]) -> Vec<MountedCardVolume> {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if is_system_volume_name(&name) {
+                continue;
+            }
+            // Skip symlinks pointing to the root filesystem (e.g. macOS `/Volumes/Macintosh HD -> /`)
+            if let Ok(target) = std::fs::read_link(&path)
+                && target == Path::new("/")
+            {
+                continue;
+            }
+            if !path.is_dir() {
+                continue;
+            }
+            let dedup_key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if dedup_key == Path::new("/") || !seen.insert(dedup_key) {
+                continue;
+            }
+            let kind = detect_camera_card_kind(&path);
+            let is_camera_card = kind != CameraCardKind::GenericFolder;
+            found.push(MountedCardVolume {
+                path,
+                name,
+                kind,
+                is_camera_card,
+            });
+        }
+    }
+
+    found.sort_by(|a, b| {
+        b.is_camera_card
+            .cmp(&a.is_camera_card)
+            .then_with(|| natural_cmp(&a.name, &b.name))
+    });
+    found
+}
+
+/// Detects mounted removable volumes / camera memory cards on macOS (`/Volumes`) and
+/// Linux (`/run/media/$USER`, `/media/$USER`, `/media`, `/mnt`).
+pub fn detect_mounted_camera_cards() -> Vec<MountedCardVolume> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/Volumes"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(user) = std::env::var("USER")
+            && !user.trim().is_empty()
+        {
+            let run_user = PathBuf::from("/run/media").join(&user);
+            if run_user.is_dir() {
+                roots.push(run_user);
+            }
+            let media_user = PathBuf::from("/media").join(&user);
+            if media_user.is_dir() {
+                roots.push(media_user);
+            }
+        }
+        let media = PathBuf::from("/media");
+        if media.is_dir() && roots.iter().all(|r| !r.starts_with(&media)) {
+            roots.push(media);
+        }
+        let mnt = PathBuf::from("/mnt");
+        if mnt.is_dir() {
+            roots.push(mnt);
+        }
+    }
+    detect_mounted_cards_in_roots(&roots)
+}
 
 #[derive(Debug, Clone)]
 pub struct CameraCardScanResult {
@@ -658,5 +761,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reused, mkv);
+    }
+
+    #[test]
+    fn detects_mounted_camera_cards_before_generic_volumes() {
+        let volumes = tempfile::tempdir().unwrap();
+        let generic = volumes.path().join("BackupDrive");
+        let sony = volumes.path().join("SONY_A7S");
+        let p2 = volumes.path().join("P2_CARD_01");
+        let hidden = volumes.path().join(".Spotlight-V100");
+        let preboot = volumes.path().join("Preboot");
+        std::fs::create_dir_all(&generic).unwrap();
+        std::fs::create_dir_all(sony.join("PRIVATE/M4ROOT/CLIP")).unwrap();
+        std::fs::create_dir_all(p2.join("CONTENTS/CLIP")).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::create_dir_all(&preboot).unwrap();
+
+        let detected = detect_mounted_cards_in_roots(&[volumes.path().to_path_buf()]);
+        assert_eq!(detected.len(), 3);
+        assert_eq!(detected[0].name, "P2_CARD_01");
+        assert_eq!(detected[0].kind, CameraCardKind::PanasonicP2);
+        assert!(detected[0].is_camera_card);
+        assert_eq!(detected[1].name, "SONY_A7S");
+        assert_eq!(detected[1].kind, CameraCardKind::SonyXavc);
+        assert!(detected[1].is_camera_card);
+        assert_eq!(detected[2].name, "BackupDrive");
+        assert_eq!(detected[2].kind, CameraCardKind::GenericFolder);
+        assert!(!detected[2].is_camera_card);
     }
 }

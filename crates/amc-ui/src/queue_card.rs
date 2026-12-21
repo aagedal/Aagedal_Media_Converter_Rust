@@ -2331,9 +2331,23 @@ pub fn render_queue_card(
                                                 on_toggle_date_tag(id, window, cx);
                                             })
                                             .tooltip(design::tooltip(if item.include_date_tag {
-                                                "Date tag enabled (Ctrl/Cmd+D)"
+                                                #[cfg(target_os = "macos")]
+                                                {
+                                                    "Date tag enabled (⌃D / ⌥D)"
+                                                }
+                                                #[cfg(not(target_os = "macos"))]
+                                                {
+                                                    "Date tag enabled (Alt+D)"
+                                                }
                                             } else {
-                                                "Include date tag in comment (Ctrl/Cmd+D)"
+                                                #[cfg(target_os = "macos")]
+                                                {
+                                                    "Include date tag in comment (⌃D / ⌥D)"
+                                                }
+                                                #[cfg(not(target_os = "macos"))]
+                                                {
+                                                    "Include date tag in comment (Alt+D)"
+                                                }
                                             }))
                                             .child(icon(
                                                 AmcIcon::CalendarTag,

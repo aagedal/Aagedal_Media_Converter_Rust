@@ -219,8 +219,9 @@ pub use queue::{
     QueueQuickFileKind, QueueState,
 };
 pub use screenshot::{
-    AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, ScreenshotAlphaHandling, ScreenshotFormat,
-    ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
+    AudioMeterSample, AudioMeterTrack, MAX_METER_CHANNELS, METER_FLOOR_DB, ScreenshotAlphaHandling,
+    ScreenshotFormat, ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
+    meter_channel_labels,
 };
 pub use settings::{
     AnalyticsAutoExportFormat, AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat,

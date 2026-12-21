@@ -1,17 +1,19 @@
 use crate::design;
+use crate::icons::{AmcIcon, icon};
 #[cfg(target_os = "macos")]
 use crate::macos_metal::{LayerPlacement, MacMetalVideoHost};
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
-    KeyframeIndex, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot, QueueItemId,
-    SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, db_to_meter_fraction,
-    format_duration, format_timecode, offset_timecode_by_seconds, parse_timecode_jump,
+    KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot,
+    QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
+    db_to_meter_fraction, format_duration, format_timecode, meter_channel_labels,
+    offset_timecode_by_seconds, parse_timecode_jump,
 };
 use amc_media::{
     MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track_for_stream,
     extract_audio_spectrum_track_for_stream, extract_filmstrip_png,
-    extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_scaled,
+    extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_channels,
     probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -430,15 +432,27 @@ pub enum MpvPreviewEvent {
     },
 }
 
-/// Renders a compact broadcast stereo L/R dBFS VU meter with peak-hold ticks.
-pub(crate) fn render_stereo_audio_meter(
+/// Renders a compact broadcast multi-channel (1–8 ch) dBFS VU meter with peak-hold ticks.
+pub(crate) fn render_audio_meter(
     sample: AudioMeterSample,
-    peak_hold_l_db: f32,
-    peak_hold_r_db: f32,
+    channel_count: usize,
+    peak_hold_db: &[f32; MAX_METER_CHANNELS],
     mono_font: SharedString,
     _border: Hsla,
     muted: Hsla,
 ) -> AnyElement {
+    let ch_n = channel_count.clamp(1, MAX_METER_CHANNELS);
+    let labels = meter_channel_labels(ch_n as u8);
+    let bar_h = if ch_n <= 2 {
+        6.0
+    } else if ch_n <= 4 {
+        5.0
+    } else {
+        4.0
+    };
+    let row_gap = if ch_n <= 4 { 3.0 } else { 2.0 };
+    let label_w = if ch_n == 6 { 24.0 } else { 14.0 };
+
     let meter_bar = |label: &'static str, rms_db: f32, peak_db: f32, hold_db: f32| {
         let rms_frac = db_to_meter_fraction(rms_db);
         let peak_frac = db_to_meter_fraction(peak_db);
@@ -461,7 +475,7 @@ pub(crate) fn render_stereo_audio_meter(
             .gap_1()
             .child(
                 div()
-                    .w(px(12.0))
+                    .w(px(label_w))
                     .text_xs()
                     .font_family(mono_font.clone())
                     .text_color(muted)
@@ -471,7 +485,7 @@ pub(crate) fn render_stereo_audio_meter(
                 div()
                     .relative()
                     .flex_1()
-                    .h(px(6.0))
+                    .h(px(bar_h))
                     .rounded(px(3.0))
                     .overflow_hidden()
                     .bg(design::surface::CANVAS)
@@ -518,7 +532,7 @@ pub(crate) fn render_stereo_audio_meter(
             )
             .child(
                 div()
-                    .w(px(42.0))
+                    .w(px(40.0))
                     .text_right()
                     .text_xs()
                     .font_family(mono_font.clone())
@@ -542,19 +556,181 @@ pub(crate) fn render_stereo_audio_meter(
         .shadow(design::shadow::well_inset())
         .flex()
         .flex_col()
-        .gap(px(3.0))
-        .child(meter_bar(
-            "L",
-            sample.left_rms_db,
-            sample.left_peak_db,
-            peak_hold_l_db,
-        ))
-        .child(meter_bar(
-            "R",
-            sample.right_rms_db,
-            sample.right_peak_db,
-            peak_hold_r_db,
-        ))
+        .gap(px(row_gap))
+        .children((0..ch_n).map(|ch| {
+            let lbl = labels.get(ch).copied().unwrap_or("Ch");
+            meter_bar(lbl, sample.rms_db(ch), sample.peak_db(ch), peak_hold_db[ch])
+        }))
+        .into_any_element()
+}
+
+/// Renders a compact broadcast stereo L/R dBFS VU meter with peak-hold ticks.
+pub(crate) fn render_stereo_audio_meter(
+    sample: AudioMeterSample,
+    peak_hold_l_db: f32,
+    peak_hold_r_db: f32,
+    mono_font: SharedString,
+    border: Hsla,
+    muted: Hsla,
+) -> AnyElement {
+    let mut holds = [METER_FLOOR_DB; MAX_METER_CHANNELS];
+    holds[0] = peak_hold_l_db;
+    holds[1] = peak_hold_r_db;
+    render_audio_meter(sample, 2, &holds, mono_font, border, muted)
+}
+
+/// Renders a studio broadcast vertical multi-channel (1–8 ch) dBFS VU meter designed to sit
+/// beside a widescreen video player (matching the viewport height without consuming vertical space).
+pub(crate) fn render_vertical_audio_meter(
+    sample: AudioMeterSample,
+    channel_count: usize,
+    peak_hold_db: &[f32; MAX_METER_CHANNELS],
+    mono_font: SharedString,
+    muted: Hsla,
+) -> AnyElement {
+    let ch_n = channel_count.clamp(1, MAX_METER_CHANNELS);
+    let labels = meter_channel_labels(ch_n as u8);
+    let bar_w = if ch_n == 1 {
+        14.0
+    } else if ch_n == 2 {
+        12.0
+    } else if ch_n <= 4 {
+        10.0
+    } else {
+        8.0
+    };
+    let max_hold = (0..ch_n)
+        .map(|ch| peak_hold_db[ch])
+        .fold(METER_FLOOR_DB, f32::max);
+    let top_readout = if max_hold <= METER_FLOOR_DB + 0.5 {
+        "-∞".to_string()
+    } else {
+        format!("{max_hold:+.1}")
+    };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1p5()
+        // Top peak dBFS readout
+        .child(
+            div()
+                .text_xs()
+                .font_family(mono_font.clone())
+                .text_color(if max_hold >= -1.0 {
+                    Hsla::from(rgb(0xf87171))
+                } else {
+                    muted
+                })
+                .child(top_readout),
+        )
+        // dB scale + vertical channel bars
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_stretch()
+                .gap_1()
+                // dB scale ticks (0, -6, -12, -24, -48)
+                .child(
+                    div()
+                        .w(px(20.0))
+                        .pb(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .items_end()
+                        .text_size(px(9.0))
+                        .font_family(mono_font.clone())
+                        .text_color(design::c_rgb(0x63636c))
+                        .child("0")
+                        .child("-6")
+                        .child("-12")
+                        .child("-24")
+                        .child("-48"),
+                )
+                .children((0..ch_n).map(|ch| {
+                    let lbl = labels.get(ch).copied().unwrap_or("Ch");
+                    let rms_db = sample.rms_db(ch);
+                    let peak_db = sample.peak_db(ch);
+                    let hold_db = peak_hold_db[ch];
+                    let rms_frac = db_to_meter_fraction(rms_db);
+                    let peak_frac = db_to_meter_fraction(peak_db);
+                    let hold_frac = db_to_meter_fraction(hold_db);
+                    let fill_color = if peak_db >= -1.0 {
+                        rgb(0xef4444)
+                    } else if peak_db >= -9.0 {
+                        rgb(0xf59e0b)
+                    } else {
+                        rgb(0x22c55e)
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .w(px(bar_w))
+                                .rounded(px(3.0))
+                                .overflow_hidden()
+                                .bg(design::surface::CANVAS)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::SUBTLE)
+                                .when(peak_frac > 0.005, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .h(relative(peak_frac))
+                                            .bg(fill_color)
+                                            .opacity(0.42),
+                                    )
+                                })
+                                .when(rms_frac > 0.005, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .h(relative(rms_frac))
+                                            .bg(fill_color),
+                                    )
+                                })
+                                .when(hold_frac > 0.01, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom(relative(hold_frac.min(0.985)))
+                                            .h(px(2.0))
+                                            .bg(if hold_db >= -1.0 {
+                                                rgb(0xf87171)
+                                            } else {
+                                                rgb(0xf8fafc)
+                                            }),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .font_family(mono_font.clone())
+                                .text_color(muted)
+                                .child(lbl),
+                        )
+                })),
+        )
         .into_any_element()
 }
 
@@ -633,11 +809,13 @@ pub struct MpvPreviewView {
     volume_pct: f64,
     audio_track_count: usize,
     audio_track_labels: Vec<String>,
+    audio_track_channels: Vec<u32>,
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
     subtitle_track_labels: Vec<String>,
     selected_subtitle_track: Option<usize>,
     open_track_menu: Option<PreviewTrackMenu>,
+    show_more_controls: bool,
     timeline_drag: TimelineDragMode,
     pending_scrub: Arc<Mutex<PendingScrubState>>,
     last_drag_target: Option<f64>,
@@ -665,8 +843,7 @@ pub struct MpvPreviewView {
     image_sequence_fps: f64,
     playback_source_override: Option<PathBuf>,
     external_audio_path: Option<PathBuf>,
-    peak_hold_l_db: f32,
-    peak_hold_r_db: f32,
+    peak_hold_db: [f32; MAX_METER_CHANNELS],
     timeline_layer: TimelineLayer,
     state: MpvState,
     active_item_id: Option<QueueItemId>,
@@ -754,11 +931,13 @@ impl MpvPreviewView {
             volume_pct: 100.0,
             audio_track_count: 0,
             audio_track_labels: Vec::new(),
+            audio_track_channels: Vec::new(),
             selected_audio_track: None,
             subtitle_track_count: 0,
             subtitle_track_labels: Vec::new(),
             selected_subtitle_track: None,
             open_track_menu: None,
+            show_more_controls: false,
             timeline_drag: TimelineDragMode::None,
             pending_scrub: Arc::new(Mutex::new(PendingScrubState::default())),
             last_drag_target: None,
@@ -786,8 +965,7 @@ impl MpvPreviewView {
             image_sequence_fps: 25.0,
             playback_source_override: None,
             external_audio_path: None,
-            peak_hold_l_db: METER_FLOOR_DB,
-            peak_hold_r_db: METER_FLOOR_DB,
+            peak_hold_db: [METER_FLOOR_DB; MAX_METER_CHANNELS],
             timeline_layer: TimelineLayer::Both,
             state: MpvState::default(),
             active_item_id: None,
@@ -815,7 +993,8 @@ impl MpvPreviewView {
     }
 
     /// Temporarily suppresses the native macOS Metal layer when a higher-z modal/popover opens
-    /// above the preview sheet.
+    /// above the preview sheet. Never unhides prematurely before `sync_bounds` re-applies the
+    /// painted viewport frame, preventing stale `(0, 0)` offsets after close/re-open.
     pub fn set_native_layer_suppressed(&mut self, suppressed: bool, cx: &mut Context<Self>) {
         if self.native_layer_suppressed == suppressed {
             return;
@@ -825,8 +1004,8 @@ impl MpvPreviewView {
         if let Some(host) = &self.metal_host {
             if suppressed {
                 host.set_hidden(true);
-            } else if self.init_error.is_none() {
-                host.set_hidden(false);
+            } else {
+                host.invalidate_bounds();
             }
         }
         cx.notify();
@@ -902,12 +1081,35 @@ impl MpvPreviewView {
         }
     }
 
+    /// Returns the 0-based FFmpeg audio stream index and real channel count for the currently
+    /// selected audio track, or `None` when audio is explicitly set to "Off" (`Some(0)`).
+    fn active_audio_stream_and_channels(&self) -> Option<(Option<usize>, u32)> {
+        if self.selected_audio_track == Some(0) {
+            return None;
+        }
+        let stream_idx = self.selected_audio_track.and_then(|n| n.checked_sub(1));
+        let lookup_idx = stream_idx.unwrap_or(0);
+        let ch = self
+            .audio_track_channels
+            .get(lookup_idx)
+            .copied()
+            .unwrap_or(2)
+            .clamp(1, MAX_METER_CHANNELS as u32);
+        Some((stream_idx, ch))
+    }
+
     fn reextract_waveform(&mut self, cx: &mut Context<Self>) {
         let (Some(ff_wave), Some(clip_wave), Some(item_id)) = (
             self.last_ffmpeg_path.clone(),
             self.loaded_file.clone(),
             self.active_item_id,
         ) else {
+            return;
+        };
+        let Some((audio_stream_index, channels)) = self.active_audio_stream_and_channels() else {
+            self.waveform_generation = self.waveform_generation.wrapping_add(1);
+            self.waveform = None;
+            cx.notify();
             return;
         };
         let log_scale = self.waveform_log_scale;
@@ -918,18 +1120,24 @@ impl MpvPreviewView {
         };
         self.waveform_generation = self.waveform_generation.wrapping_add(1);
         let expected_wave_gen = self.waveform_generation;
-        let audio_stream_index = self.selected_audio_track.map(|n| n.saturating_sub(1));
+        let wave_h = if channels <= 2 {
+            48
+        } else if channels <= 4 {
+            64
+        } else {
+            84
+        };
         cx.spawn(async move |this, cx| {
             let wave = cx
                 .background_executor()
                 .spawn(async move {
-                    extract_waveform_png_for_stream_scaled(
+                    extract_waveform_png_for_stream_channels(
                         &ff_wave,
                         &clip_wave,
                         audio_stream_index,
-                        None,
+                        channels,
                         760,
-                        48,
+                        wave_h,
                         log_scale,
                         gain_scale,
                     )
@@ -951,9 +1159,10 @@ impl MpvPreviewView {
         .detach();
     }
 
-    /// Re-extracts waveform, stereo audio meter, FFT spectrum, and playback LUFS timeline for
-    /// the currently selected audio stream (Swift `PreviewPlayerController` track switching parity).
+    /// Re-extracts multi-channel waveform, multi-channel audio meter, FFT spectrum, and playback
+    /// LUFS timeline for the currently selected audio stream (Swift `PreviewPlayerController` parity).
     fn reextract_audio_assets(&mut self, cx: &mut Context<Self>) {
+        self.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
         self.reextract_waveform(cx);
         let (Some(ffmpeg), Some(clip_path), Some(item_id)) = (
             self.last_ffmpeg_path.clone(),
@@ -964,7 +1173,13 @@ impl MpvPreviewView {
         };
         self.audio_asset_generation = self.audio_asset_generation.wrapping_add(1);
         let expected_audio_gen = self.audio_asset_generation;
-        let audio_stream_index = self.selected_audio_track.map(|n| n.saturating_sub(1));
+        let Some((audio_stream_index, channels)) = self.active_audio_stream_and_channels() else {
+            self.audio_meter = None;
+            self.audio_spectrum = None;
+            self.session_lufs = None;
+            cx.notify();
+            return;
+        };
 
         let ff_meter = ffmpeg.clone();
         let path_meter = clip_path.clone();
@@ -976,7 +1191,7 @@ impl MpvPreviewView {
                         &ff_meter,
                         &path_meter,
                         audio_stream_index,
-                        Some(2),
+                        Some(channels),
                         50,
                     )
                     .ok()
@@ -988,6 +1203,7 @@ impl MpvPreviewView {
                         && view.audio_asset_generation == expected_audio_gen
                     {
                         view.audio_meter = Some(meter);
+                        view.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
                         cx.notify();
                     }
                 });
@@ -1032,7 +1248,7 @@ impl MpvPreviewView {
                         &ffmpeg,
                         &clip_path,
                         audio_stream_index,
-                        Some(2),
+                        Some(channels),
                     )
                     .ok()
                 })
@@ -1060,6 +1276,11 @@ impl MpvPreviewView {
         self.audio_track_labels = audio_labels;
         self.subtitle_track_labels = subtitle_labels;
         self.open_track_menu = None;
+        cx.notify();
+    }
+
+    pub fn set_audio_track_channels(&mut self, channels: Vec<u32>, cx: &mut Context<Self>) {
+        self.audio_track_channels = channels;
         cx.notify();
     }
 
@@ -1287,8 +1508,8 @@ impl MpvPreviewView {
         self.audio_spectrum = None;
         self.session_lufs = None;
         self.keyframes = KeyframeIndex::default();
-        self.peak_hold_l_db = METER_FLOOR_DB;
-        self.peak_hold_r_db = METER_FLOOR_DB;
+        self.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
+        self.open_track_menu = None;
         let start_pos = initial_seek_secs
             .filter(|t| t.is_finite() && *t >= 0.0)
             .or(trim.start);
@@ -1356,17 +1577,30 @@ impl MpvPreviewView {
             self.last_ffmpeg_path = Some(ffmpeg.clone());
             let wave_log_scale = self.waveform_log_scale;
             let wave_zoom = self.waveform_display_zoom;
+            let initial_channels = self
+                .audio_track_channels
+                .first()
+                .copied()
+                .unwrap_or(2)
+                .clamp(1, MAX_METER_CHANNELS as u32);
+            let wave_h = if initial_channels <= 2 {
+                48
+            } else if initial_channels <= 4 {
+                64
+            } else {
+                84
+            };
             cx.spawn(async move |this, cx| {
                 let wave = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_waveform_png_for_stream_scaled(
+                        extract_waveform_png_for_stream_channels(
                             &ff_wave,
                             &clip_wave,
                             None,
-                            None,
+                            initial_channels,
                             760,
-                            48,
+                            wave_h,
                             wave_log_scale,
                             wave_zoom,
                         )
@@ -1399,7 +1633,7 @@ impl MpvPreviewView {
                             &ffmpeg,
                             &clip_meter,
                             None,
-                            Some(2),
+                            Some(initial_channels),
                             50,
                         )
                         .ok()
@@ -1412,6 +1646,7 @@ impl MpvPreviewView {
                             && view.load_generation == generation
                         {
                             view.audio_meter = Some(meter);
+                            view.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
                             cx.notify();
                         }
                     });
@@ -1455,7 +1690,7 @@ impl MpvPreviewView {
                             &ffmpeg_lufs,
                             &clip_lufs,
                             None,
-                            Some(2),
+                            Some(initial_channels),
                         )
                         .ok()
                     })
@@ -1758,11 +1993,18 @@ impl MpvPreviewView {
         self.session_lufs = None;
         self.trim = TrimPlan::default();
         self.crop = None;
+        self.crop_editing = false;
+        self.show_more_controls = false;
+        self.open_track_menu = None;
         self.state = MpvState::default();
         self.audio_track_count = 0;
+        self.audio_track_labels.clear();
+        self.audio_track_channels.clear();
         self.subtitle_track_count = 0;
+        self.subtitle_track_labels.clear();
         self.selected_audio_track = None;
         self.selected_subtitle_track = None;
+        self.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
         cx.notify();
     }
 
@@ -1944,25 +2186,6 @@ impl MpvPreviewView {
             let _ = guard.set_muted(self.muted);
             let _ = guard.set_volume(self.volume_pct);
         }
-        cx.notify();
-    }
-
-    fn nudge_crop(&mut self, dx: f64, dy: f64, cx: &mut Context<Self>) {
-        let Some(item_id) = self.active_item_id else {
-            return;
-        };
-        let Some(mut crop) = self.crop.clone() else {
-            return;
-        };
-        crop.x = (crop.x + dx).clamp(0.0, (1.0 - crop.width).max(0.0));
-        crop.y = (crop.y + dy).clamp(0.0, (1.0 - crop.height).max(0.0));
-        let next = Some(crop);
-        self.crop = next.clone();
-        self.crop_editing = next.is_some();
-        cx.emit(MpvPreviewEvent::CropChanged {
-            item_id,
-            crop: next,
-        });
         cx.notify();
     }
 
@@ -2529,19 +2752,22 @@ impl MpvPreviewView {
                     view.state = state;
                     let mut peak_changed = false;
                     if let Some(meter) = &view.audio_meter {
-                        let prev_l = view.peak_hold_l_db;
-                        let prev_r = view.peak_hold_r_db;
+                        let ch_n = meter.channel_count();
                         let sample = if !view.state.paused {
                             meter.sample_at(view.state.position).unwrap_or_default()
                         } else {
                             AudioMeterSample::default()
                         };
-                        view.peak_hold_l_db =
-                            (view.peak_hold_l_db - 0.6).max(sample.left_peak_db).max(METER_FLOOR_DB);
-                        view.peak_hold_r_db =
-                            (view.peak_hold_r_db - 0.6).max(sample.right_peak_db).max(METER_FLOOR_DB);
-                        peak_changed = (prev_l - view.peak_hold_l_db).abs() > 0.05
-                            || (prev_r - view.peak_hold_r_db).abs() > 0.05;
+                        for ch in 0..ch_n {
+                            let prev = view.peak_hold_db[ch];
+                            let next = (prev - 0.6)
+                                .max(sample.peak_db(ch))
+                                .max(METER_FLOOR_DB);
+                            view.peak_hold_db[ch] = next;
+                            if (prev - next).abs() > 0.05 {
+                                peak_changed = true;
+                            }
+                        }
                     }
                     if let Some(img) = maybe_frame {
                         view.current_frame = Some(img);
@@ -2909,7 +3135,6 @@ impl MpvPreviewView {
 impl Render for MpvPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_mono = cx.theme().mono_font_family.clone();
-        let theme_border = cx.theme().border;
         let theme_muted = cx.theme().muted_foreground;
         let is_focused = self.focus_handle.is_focused(window);
         let dur = self.state.duration.max(0.0);
@@ -2937,7 +3162,6 @@ impl Render for MpvPreviewView {
         );
         let dur_str = format_duration(dur);
         let pos_str = format_duration(self.state.position);
-        let play_label = if self.state.paused { "Play" } else { "Pause" };
 
         let speed_badge = if !self.state.paused && (self.state.reverse || (self.state.speed - 1.0).abs() > 0.05) {
             Some(if self.state.reverse {
@@ -2959,8 +3183,22 @@ impl Render for MpvPreviewView {
             .as_ref()
             .is_some_and(|c| !c.is_full_frame() && c.preset.is_none());
 
-        let viewport_w = 760.0_f32;
-        let viewport_h = 428.0_f32;
+        let has_crop = self.crop.as_ref().is_some_and(|c| !c.is_full_frame());
+        let show_crop_panel = self.crop_editing || has_crop;
+        let meter_channels = if self.show_audio_meter {
+            self.audio_meter
+                .as_ref()
+                .map(|m| m.channel_count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let viewport_h = if show_crop_panel || self.show_more_controls {
+            348.0_f32
+        } else {
+            408.0_f32
+        };
+        let viewport_w = (viewport_h * (16.0 / 9.0)).round();
         let recorded_vp = self.viewport_bounds.get();
         let actual_vp_w = f32::from(recorded_vp.size.width);
         let actual_vp_h = f32::from(recorded_vp.size.height);
@@ -2992,7 +3230,8 @@ impl Render for MpvPreviewView {
 
         let has_spectrum = self.audio_spectrum.is_some();
         let show_spectrum = self.show_spectrum && has_spectrum;
-        let live_meter = if !self.show_audio_meter {
+        let has_lufs = self.session_lufs.is_some();
+        let side_audio_meter: Option<AnyElement> = if !self.show_audio_meter {
             None
         } else if show_spectrum {
             self.audio_spectrum.as_ref().map(|spec| {
@@ -3004,26 +3243,36 @@ impl Render for MpvPreviewView {
                     vec![0.0; spec.band_count]
                 };
                 div()
-                    .w_full()
+                    .h(px(viewport_h))
+                    .w(px(88.0))
                     .px_2()
-                    .py_1()
-                    .rounded(design::radius::SM)
+                    .py_2()
+                    .rounded(design::radius::LG)
                     .bg(design::surface::WELL)
                     .border(design::HAIRLINE)
-                    .border_color(design::ring::SUBTLE)
+                    .border_color(design::ring::DEFAULT)
                     .shadow(design::shadow::well_inset())
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
                     .child(
                         div()
+                            .text_size(px(9.0))
+                            .font_family(theme_mono.clone())
+                            .text_color(theme_muted)
+                            .text_center()
+                            .child("FFT"),
+                    )
+                    .child(
+                        div()
                             .flex_1()
-                            .h(px(28.0))
+                            .min_h_0()
                             .flex()
-                            .items_end()
+                            .flex_col()
+                            .justify_between()
                             .gap(px(2.0))
-                            .children(bands.into_iter().enumerate().map(|(idx, mag)| {
-                                let h_px = (mag.clamp(0.0, 1.0) * 26.0).max(2.0);
+                            .children(bands.into_iter().rev().enumerate().map(|(idx, mag)| {
+                                let w_frac = mag.clamp(0.03, 1.0);
                                 let color = if mag > 0.85 {
                                     rgb(0xf43f5e)
                                 } else if mag > 0.6 {
@@ -3034,21 +3283,38 @@ impl Render for MpvPreviewView {
                                     rgb(0x22d3ee)
                                 };
                                 div()
+                                    .w_full()
                                     .flex_1()
-                                    .h(px(h_px))
-                                    .rounded_t(px(1.5))
-                                    .bg(color)
+                                    .rounded(px(1.5))
+                                    .bg(design::surface::CANVAS)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(w_frac))
+                                            .rounded(px(1.5))
+                                            .bg(color),
+                                    )
                             })),
                     )
                     .child(
-                        Button::new("mpv-viz-to-vu")
-                            .ghost()
-                            .xsmall()
-                            .label("VU")
+                        div()
+                            .id("mpv-viz-to-vu")
+                            .h(px(22.0))
+                            .rounded(design::radius::XS)
+                            .bg(design::surface::CAPSULE)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::DEFAULT)
+                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(design::tooltip("Switch back to vertical VU level meter"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_spectrum = false;
                                 cx.notify();
-                            })),
+                            }))
+                            .child(icon(AmcIcon::MeterBars, 12.0, rgb(0xe4e4e7))),
                     )
                     .into_any_element()
             })
@@ -3059,15 +3325,14 @@ impl Render for MpvPreviewView {
                 } else {
                     AudioMeterSample::default()
                 };
-                let vu = render_stereo_audio_meter(
+                let vu = render_vertical_audio_meter(
                     sample,
-                    self.peak_hold_l_db,
-                    self.peak_hold_r_db,
+                    meter.channel_count(),
+                    &self.peak_hold_db,
                     theme_mono.clone(),
-                    theme_border,
                     theme_muted,
                 );
-                let lufs_badge = if self.show_session_lufs {
+                let lufs_lines = if self.show_session_lufs {
                     self.session_lufs.as_ref().and_then(|tl| {
                         let idx = ((self.state.position.max(0.0) * 10.0).floor() as usize)
                             .min(tl.len().saturating_sub(1));
@@ -3076,74 +3341,129 @@ impl Render for MpvPreviewView {
                                 v.map(|x| format!("{x:.1}"))
                                     .unwrap_or_else(|| "-∞".to_string())
                             };
-                            format!(
-                                "Session LUFS · M {} · S {} · I {}",
-                                fmt_v(snap.momentary_lufs),
-                                fmt_v(snap.short_term_lufs),
-                                fmt_v(snap.integrated_lufs)
+                            (
+                                format!("M {}", fmt_v(snap.momentary_lufs)),
+                                format!("S {}", fmt_v(snap.short_term_lufs)),
+                                format!("I {}", fmt_v(snap.integrated_lufs)),
                             )
                         })
                     })
                 } else {
                     None
                 };
-                let has_lufs = self.session_lufs.is_some();
-                if has_spectrum || has_lufs {
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
+                div()
+                    .h(px(viewport_h))
+                    .px_2()
+                    .py_2()
+                    .rounded(design::radius::LG)
+                    .bg(design::surface::WELL)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::well_inset())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1p5()
+                    .child(vu)
+                    .when_some(lufs_lines, |col, (m_str, s_str, i_str)| {
+                        col.child(
                             div()
                                 .w_full()
+                                .pt_1()
+                                .border_t(design::HAIRLINE)
+                                .border_color(design::ring::SUBTLE)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(1.0))
+                                .text_size(px(9.0))
+                                .font_family(theme_mono.clone())
+                                .text_color(rgb(0x38bdf8))
+                                .child(m_str)
+                                .child(s_str)
+                                .child(i_str),
+                        )
+                    })
+                    .when(has_spectrum || has_lufs, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .pt_1()
+                                .border_t(design::HAIRLINE)
+                                .border_color(design::ring::SUBTLE)
                                 .flex()
                                 .items_center()
+                                .justify_center()
                                 .gap_1()
-                                .child(div().flex_1().min_w_0().child(vu))
-                                .when(has_lufs, |el| {
+                                .when(has_lufs, |row| {
                                     let active = self.show_session_lufs;
-                                    let btn = Button::new("mpv-viz-lufs")
-                                        .xsmall()
-                                        .label("LUFS");
-                                    let btn = if active { btn.primary() } else { btn.ghost() };
-                                    el.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_session_lufs = !this.show_session_lufs;
-                                        cx.notify();
-                                    })))
+                                    row.child(
+                                        div()
+                                            .id("mpv-viz-lufs")
+                                            .h(px(20.0))
+                                            .px_1()
+                                            .rounded(design::radius::XS)
+                                            .bg(if active {
+                                                design::chip::SKY.bg
+                                            } else {
+                                                design::surface::CAPSULE
+                                            })
+                                            .border(design::HAIRLINE)
+                                            .border_color(if active {
+                                                design::chip::SKY.border
+                                            } else {
+                                                design::ring::SUBTLE
+                                            })
+                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.0))
+                                            .font_family(theme_mono.clone())
+                                            .text_color(if active {
+                                                Hsla::from(rgb(0x7dd3fc))
+                                            } else {
+                                                theme_muted
+                                            })
+                                            .tooltip(design::tooltip(
+                                                "Toggle live Momentary / Short-Term / Integrated LUFS",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_session_lufs = !this.show_session_lufs;
+                                                cx.notify();
+                                            }))
+                                            .child("LUFS"),
+                                    )
                                 })
-                                .when(has_spectrum, |el| {
-                                    el.child(
-                                        Button::new("mpv-viz-to-fft")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("FFT")
+                                .when(has_spectrum, |row| {
+                                    row.child(
+                                        div()
+                                            .id("mpv-viz-to-fft")
+                                            .w(px(22.0))
+                                            .h(px(20.0))
+                                            .rounded(design::radius::XS)
+                                            .bg(design::surface::CAPSULE)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(design::tooltip(
+                                                "Switch to 24-band FFT frequency spectrum",
+                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_spectrum = true;
                                                 cx.notify();
-                                            })),
+                                            }))
+                                            .child(icon(AmcIcon::BarChart, 11.0, rgb(0xa1a1aa))),
                                     )
                                 }),
                         )
-                        .when_some(lufs_badge, |el, badge| {
-                            el.child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(design::radius::XS)
-                                    .bg(design::surface::WELL)
-                                    .border(design::HAIRLINE)
-                                    .border_color(design::ring::SUBTLE)
-                                    .text_xs()
-                                    .font_family(theme_mono.clone())
-                                    .text_color(rgb(0x38bdf8))
-                                    .child(badge),
-                            )
-                        })
-                        .into_any_element()
-                } else {
-                    vu
-                }
+                    })
+                    .into_any_element()
             })
         };
 
@@ -3162,13 +3482,15 @@ impl Render for MpvPreviewView {
             .flex_col()
             .gap_2()
             .child(
-                // Centered 16:9 video viewport container (pinned above scrollable controls so
-                // native macOS CAMetalLayer never bleeds over the modal titlebar or footer).
+                // Centered 16:9 video viewport + right-side vertical multi-channel audio meter
+                // (pinned above scrollable controls so native macOS CAMetalLayer never bleeds).
                 div()
                     .flex_none()
                     .w_full()
                     .flex()
+                    .items_stretch()
                     .justify_center()
+                    .gap_3()
                     .child(
                         div()
                             .relative()
@@ -3246,7 +3568,6 @@ impl Render for MpvPreviewView {
                                     || self.init_error.is_some()
                                     || self.capturing_screenshot
                                     || self.native_layer_suppressed
-                                    || self.open_track_menu.is_some()
                                     || is_ivf_paint;
                                 #[cfg(target_os = "macos")]
                                 let pending_scrub_paint = self.pending_scrub.clone();
@@ -3543,7 +3864,8 @@ impl Render for MpvPreviewView {
                                         ),
                                 )
                             }),
-                    ),
+                    )
+                    .when_some(side_audio_meter, |row, meter| row.child(meter)),
             )
             .child(
                 div()
@@ -3554,137 +3876,382 @@ impl Render for MpvPreviewView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    // Compact HUD strip below the Metal viewport (never occluded by CAMetalLayer)
-                    .when(self.native_metal, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.5))
-                                        .rounded(design::radius::XS)
-                                        .bg(design::chip::BLUE.bg)
-                                        .border(design::HAIRLINE)
-                                        .border_color(design::chip::BLUE.border)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0x93c5fd))
-                                        .child("Metal HDR"),
+                    // Clean Studio HUD & Track Switcher strip directly below video
+                    .child({
+                        let audio_pill_label = if self.selected_audio_track == Some(0) {
+                            "Audio: Off ▾".to_string()
+                        } else if self.audio_track_count > 1 {
+                            let cur_idx = self
+                                .selected_audio_track
+                                .and_then(|n| n.checked_sub(1))
+                                .unwrap_or(0);
+                            let ch_tag = self
+                                .audio_track_channels
+                                .get(cur_idx)
+                                .copied()
+                                .map(|ch| match ch {
+                                    1 => "Mono".to_string(),
+                                    2 => "Stereo".to_string(),
+                                    6 => "5.1".to_string(),
+                                    8 => "7.1".to_string(),
+                                    n => format!("{n}ch"),
+                                })
+                                .unwrap_or_default();
+                            if ch_tag.is_empty() {
+                                format!("Track {}/{} ▾", cur_idx + 1, self.audio_track_count)
+                            } else {
+                                format!(
+                                    "Track {}/{} · {ch_tag} ▾",
+                                    cur_idx + 1,
+                                    self.audio_track_count
                                 )
-                                .when_some(speed_badge, |row, badge| {
-                                    row.child(
+                            }
+                        } else {
+                            let ch_tag = self
+                                .audio_track_channels
+                                .first()
+                                .copied()
+                                .map(|ch| match ch {
+                                    1 => "Mono".to_string(),
+                                    2 => "Stereo".to_string(),
+                                    6 => "5.1 (6ch)".to_string(),
+                                    8 => "7.1 (8ch)".to_string(),
+                                    n => format!("{n}ch"),
+                                })
+                                .unwrap_or_else(|| "Audio".to_string());
+                            format!("{ch_tag} ▾")
+                        };
+                        let aud_menu_open = self.open_track_menu == Some(PreviewTrackMenu::Audio);
+                        let sub_menu_open = self.open_track_menu == Some(PreviewTrackMenu::Subtitle);
+                        let sub_pill_label = match self.selected_subtitle_track {
+                            None => format!("Sub: Off/{} ▾", self.subtitle_track_count),
+                            Some(n) => format!("Sub {n}/{} ▾", self.subtitle_track_count),
+                        };
+
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .when(self.native_metal, |row| {
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.5))
+                                                .rounded(design::radius::XS)
+                                                .bg(design::chip::BLUE.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::chip::BLUE.border)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0x93c5fd))
+                                                .child("Metal HDR"),
+                                        )
+                                    })
+                                    .when_some(speed_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0xf59e0bcc))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x111216))
+                                                .child(badge),
+                                        )
+                                    })
+                                    .when(self.audio_track_count >= 1, |row| {
+                                        let btn = Button::new("mpv-audio-track")
+                                            .xsmall()
+                                            .label(audio_pill_label)
+                                            .tooltip(
+                                                "Switch preview audio track (updates waveform & channel meter)",
+                                            );
+                                        let btn = if aud_menu_open {
+                                            btn.primary()
+                                        } else if self.audio_track_count > 1 {
+                                            btn.outline()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        row.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_track_menu = if this.open_track_menu
+                                                == Some(PreviewTrackMenu::Audio)
+                                            {
+                                                None
+                                            } else {
+                                                Some(PreviewTrackMenu::Audio)
+                                            };
+                                            cx.notify();
+                                        })))
+                                    })
+                                    .when(self.subtitle_track_count > 0, |row| {
+                                        let btn = Button::new("mpv-sub-track")
+                                            .xsmall()
+                                            .label(sub_pill_label);
+                                        let btn = if sub_menu_open {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        row.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_track_menu = if this.open_track_menu
+                                                == Some(PreviewTrackMenu::Subtitle)
+                                            {
+                                                None
+                                            } else {
+                                                Some(PreviewTrackMenu::Subtitle)
+                                            };
+                                            cx.notify();
+                                        })))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(self.tc_jump_active, |row| {
+                                        let buf = if self.tc_jump_buffer.is_empty() {
+                                            "Type TC / +10 / f120 (Enter)".to_string()
+                                        } else {
+                                            format!("Jump: {}", self.tc_jump_buffer)
+                                        };
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(design::radius::XS)
+                                                .bg(design::chip::BLUE.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::ring::SELECTED)
+                                                .text_xs()
+                                                .font_family(theme_mono.clone())
+                                                .text_color(rgb(0xdbeafe))
+                                                .child(buf),
+                                        )
+                                    })
+                                    .child(
                                         div()
-                                            .px_2()
-                                            .py(px(1.5))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(0xf59e0bcc))
                                             .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x111216))
-                                            .child(badge),
+                                            .font_family(theme_mono.clone())
+                                            .text_color(theme_muted)
+                                            .child(format!("{pos_str} / {dur_str}")),
                                     )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .when(self.tc_jump_active, |row| {
-                                    let buf = if self.tc_jump_buffer.is_empty() {
-                                        "Type TC / +10 / f120 (Enter)".to_string()
-                                    } else {
-                                        format!("Jump: {}", self.tc_jump_buffer)
-                                    };
-                                    row.child(
+                                    .child(
                                         div()
+                                            .id("mpv-tc-jump-btn")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(design::radius::SM)
+                                            .bg(if self.tc_jump_active {
+                                                design::chip::BLUE.bg
+                                            } else {
+                                                design::surface::CAPSULE
+                                            })
+                                            .border(design::HAIRLINE)
+                                            .border_color(if self.tc_jump_active {
+                                                design::ring::SELECTED
+                                            } else {
+                                                design::ring::DEFAULT
+                                            })
+                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window, cx);
+                                                this.tc_jump_active = !this.tc_jump_active;
+                                                this.tc_jump_buffer.clear();
+                                                cx.notify();
+                                            }))
+                                            .tooltip(design::tooltip(
+                                                "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
+                                            ))
+                                            .child(icon(
+                                                AmcIcon::Clock,
+                                                13.0,
+                                                if self.tc_jump_active {
+                                                    rgb(0x93c5fd)
+                                                } else {
+                                                    rgb(0xb4b4be)
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("mpv-timecode-badge")
                                             .px_2()
                                             .py(px(2.0))
                                             .rounded(design::radius::XS)
-                                            .bg(design::chip::BLUE.bg)
+                                            .bg(design::surface::MEDIA_OVERLAY)
                                             .border(design::HAIRLINE)
-                                            .border_color(design::ring::SELECTED)
+                                            .border_color(design::ring::DEFAULT)
+                                            .hover(|s| s.border_color(design::ring::STRONG))
+                                            .cursor_pointer()
                                             .text_xs()
                                             .font_family(theme_mono.clone())
-                                            .text_color(rgb(0xdbeafe))
-                                            .child(buf),
-                                    )
-                                })
+                                            .text_color(rgb(0xf5f5f5))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.timecode_mode = this.timecode_mode.next();
+                                                cx.notify();
+                                            }))
+                                            .tooltip(design::tooltip(
+                                                "Click or press T to cycle SMPTE / Source TC / Frames",
+                                            ))
+                                            .child(tc),
+                                    ),
+                            )
+                    })
+                    // Inline Track Picker strip (never overlaps or blanks the Metal video viewport!)
+                    .when(self.open_track_menu == Some(PreviewTrackMenu::Audio), |el| {
+                        let labels = self.audio_track_labels.clone();
+                        let count = self.audio_track_count;
+                        let sel = self.selected_audio_track;
+                        el.child(
+                            div()
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(design::radius::SM)
+                                .bg(design::surface::SUBSURFACE)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .id("mpv-tc-jump-btn")
-                                        .px_1p5()
-                                        .py(px(2.0))
-                                        .rounded(design::radius::XS)
-                                        .bg(design::surface::MEDIA_OVERLAY)
-                                        .border(design::HAIRLINE)
-                                        .border_color(if self.tc_jump_active {
-                                            design::ring::SELECTED
-                                        } else {
-                                            design::ring::DEFAULT
-                                        })
-                                        .cursor_pointer()
                                         .text_xs()
-                                        .text_color(rgb(0x93c5fd))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.focus_handle.focus(window, cx);
-                                            this.tc_jump_active = !this.tc_jump_active;
-                                            this.tc_jump_buffer.clear();
-                                            cx.notify();
-                                        }))
-                                        .tooltip(design::tooltip(
-                                            "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
-                                        ))
-                                        .child("Go"),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme_muted)
+                                        .mr_1()
+                                        .child("Audio Track:"),
                                 )
+                                .children((1..=count).map(|idx| {
+                                    let is_active =
+                                        sel == Some(idx) || (sel.is_none() && idx == 1);
+                                    let name = labels
+                                        .get(idx - 1)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("Track #{idx}"));
+                                    let btn = Button::new(SharedString::from(format!(
+                                        "mpv-aud-opt-{idx}"
+                                    )))
+                                    .xsmall()
+                                    .label(name);
+                                    let btn = if is_active {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_audio_track(Some(idx), cx);
+                                    }))
+                                }))
+                                .child({
+                                    let btn = Button::new("mpv-aud-opt-off")
+                                        .xsmall()
+                                        .label("Off");
+                                    let btn = if sel == Some(0) {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    };
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_audio_track(Some(0), cx);
+                                    }))
+                                }),
+                        )
+                    })
+                    .when(self.open_track_menu == Some(PreviewTrackMenu::Subtitle), |el| {
+                        let labels = self.subtitle_track_labels.clone();
+                        let count = self.subtitle_track_count;
+                        let sel = self.selected_subtitle_track;
+                        el.child(
+                            div()
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(design::radius::SM)
+                                .bg(design::surface::SUBSURFACE)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .id("mpv-timecode-badge")
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded(design::radius::XS)
-                                        .bg(design::surface::MEDIA_OVERLAY)
-                                        .border(design::HAIRLINE)
-                                        .border_color(design::ring::DEFAULT)
-                                        .hover(|s| s.border_color(design::ring::STRONG))
-                                        .cursor_pointer()
                                         .text_xs()
-                                        .font_family(theme_mono.clone())
-                                        .text_color(rgb(0xf5f5f5))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.timecode_mode = this.timecode_mode.next();
-                                            cx.notify();
-                                        }))
-                                        .tooltip(design::tooltip(
-                                            "Click or press T to cycle SMPTE / Source TC / Elapsed / Frames",
-                                        ))
-                                        .child(tc),
-                                ),
-                        ),
-                )
-            })
-            // Interactive Filmstrip Trim Timeline (click/drag to scrub or drag In/Out handles)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme_muted)
+                                        .mr_1()
+                                        .child("Subtitles:"),
+                                )
+                                .child({
+                                    let btn = Button::new("mpv-sub-opt-off")
+                                        .xsmall()
+                                        .label("Off");
+                                    let btn = if sel.is_none() {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    };
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_subtitle_track(None, cx);
+                                    }))
+                                })
+                                .children((1..=count).map(|idx| {
+                                    let name = labels
+                                        .get(idx - 1)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("Sub #{idx}"));
+                                    let btn = Button::new(SharedString::from(format!(
+                                        "mpv-sub-opt-{idx}"
+                                    )))
+                                    .xsmall()
+                                    .label(name);
+                                    let btn = if sel == Some(idx) {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_subtitle_track(Some(idx), cx);
+                                    }))
+                                })),
+                        )
+                    })
+            // Interactive Filmstrip + Multi-Channel Waveform Trim Timeline
             .child(
                 div()
                     .relative()
                     .w_full()
-                    .h(px(if self.compact_timeline { 22.0 } else { 52.0 }))
+                    .h(px(if self.compact_timeline {
+                        24.0
+                    } else if meter_channels > 4 {
+                        62.0
+                    } else {
+                        52.0
+                    }))
                     .rounded(design::radius::SM)
                     .overflow_hidden()
                     .bg(design::surface::WELL)
@@ -4130,10 +4697,32 @@ impl Render for MpvPreviewView {
                             .bg(rgb(0xffffff)),
                     ),
             )
-            // Live stereo dBFS VU meter (when clip has audio)
-            .when_some(live_meter, |el, meter| el.child(meter))
-            // Transport controls row (JKL + frame stepping + duration)
-            .child(
+            // Clean Icon-Only Studio Primary Controls Bar (Transport + Trim + Tools)
+            .child({
+                let icon_btn = |id: &'static str, active: bool, tip: &'static str| {
+                    div()
+                        .id(id)
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(design::radius::MD)
+                        .bg(if active {
+                            design::chip::SKY.bg
+                        } else {
+                            design::surface::CAPSULE
+                        })
+                        .border(design::HAIRLINE)
+                        .border_color(if active {
+                            design::chip::SKY.border
+                        } else {
+                            design::ring::DEFAULT
+                        })
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(design::tooltip(tip))
+                };
                 div()
                     .w_full()
                     .flex()
@@ -4141,889 +4730,987 @@ impl Render for MpvPreviewView {
                     .justify_between()
                     .flex_wrap()
                     .gap_2()
+                    // Left: Transport & Trim icon buttons + compact trim summary
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
-                                Button::new("mpv-j")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("J ◀◀")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shuttle_jkl(-1, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("mpv-back-1f")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("-1f")
+                                icon_btn("mpv-back-1f", false, "Step back 1 frame (←)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.step_frame(false, cx);
-                                    })),
+                                    }))
+                                    .child(icon(AmcIcon::StepBack, 14.0, rgb(0xd4d4d8))),
                             )
                             .child(
-                                Button::new("mpv-play-pause")
-                                    .primary()
-                                    .xsmall()
-                                    .label(play_label)
+                                div()
+                                    .id("mpv-play-pause")
+                                    .w(px(32.0))
+                                    .h(px(28.0))
+                                    .rounded(design::radius::MD)
+                                    .bg(rgb(0x2563eb))
+                                    .hover(|s| s.bg(rgb(0x3b82f6)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(design::tooltip(if self.state.paused {
+                                        "Play (Space)"
+                                    } else {
+                                        "Pause (Space)"
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_pause(cx);
-                                    })),
+                                    }))
+                                    .child(icon(
+                                        if self.state.paused {
+                                            AmcIcon::PlaySolid
+                                        } else {
+                                            AmcIcon::PauseSolid
+                                        },
+                                        14.0,
+                                        rgb(0xffffff),
+                                    )),
                             )
                             .child(
-                                Button::new("mpv-fwd-1f")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("+1f")
+                                icon_btn("mpv-fwd-1f", false, "Step forward 1 frame (→)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.step_frame(true, cx);
-                                    })),
+                                    }))
+                                    .child(icon(AmcIcon::StepForward, 14.0, rgb(0xd4d4d8))),
                             )
                             .child(
-                                Button::new("mpv-l")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("▶▶ L")
+                                div()
+                                    .mx_1()
+                                    .h(px(16.0))
+                                    .w(px(1.0))
+                                    .bg(design::ring::DEFAULT),
+                            )
+                            .child(
+                                icon_btn("trim-set-in", self.trim.start.is_some(), "Set Trim In (I)")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shuttle_jkl(1, cx);
-                                    })),
-                            ),
+                                        this.set_trim_in(cx);
+                                    }))
+                                    .child(icon(
+                                        AmcIcon::TrimIn,
+                                        14.0,
+                                        if self.trim.start.is_some() {
+                                            rgb(0xfbbf24)
+                                        } else {
+                                            rgb(0xd4d4d8)
+                                        },
+                                    )),
+                            )
+                            .child(
+                                icon_btn("trim-set-out", self.trim.end.is_some(), "Set Trim Out (O)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_trim_out(cx);
+                                    }))
+                                    .child(icon(
+                                        AmcIcon::TrimOut,
+                                        14.0,
+                                        if self.trim.end.is_some() {
+                                            rgb(0xfbbf24)
+                                        } else {
+                                            rgb(0xd4d4d8)
+                                        },
+                                    )),
+                            )
+                            .when(has_trim, |el| {
+                                el.child(
+                                    icon_btn(
+                                        "trim-clear",
+                                        false,
+                                        "Clear trim points (Alt+X / Shift+X)",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_trim(cx);
+                                    }))
+                                    .child(icon(AmcIcon::Close, 13.0, rgb(0xa1a1aa))),
+                                )
+                                .child(
+                                    div()
+                                        .ml_1()
+                                        .text_xs()
+                                        .font_family(theme_mono.clone())
+                                        .text_color(rgb(0xfbbf24))
+                                        .child(trim_summary.clone()),
+                                )
+                            }),
                     )
+                    // Right: Clean icon-only studio tool buttons
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .flex_wrap()
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_family(theme_mono.clone())
-                                    .text_color(theme_muted)
-                                    .child(format!("{pos_str} / {dur_str}")),
+                                    .id("mpv-crop-toggle")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(design::radius::MD)
+                                    .bg(if self.crop_editing {
+                                        design::chip::AMBER.bg
+                                    } else if has_crop {
+                                        design::chip::SKY.bg
+                                    } else {
+                                        design::surface::CAPSULE
+                                    })
+                                    .border(design::HAIRLINE)
+                                    .border_color(if self.crop_editing {
+                                        design::chip::AMBER.border
+                                    } else if has_crop {
+                                        design::chip::SKY.border
+                                    } else {
+                                        design::ring::DEFAULT
+                                    })
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(design::tooltip(
+                                        "Crop tool (C · R to reset · ⌘1–7 aspect ratios)",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.crop_editing {
+                                            this.crop_editing = false;
+                                        } else {
+                                            this.enter_crop_mode(cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        AmcIcon::Crop,
+                                        14.0,
+                                        if self.crop_editing {
+                                            rgb(0xfbbf24)
+                                        } else if has_crop {
+                                            rgb(0x38bdf8)
+                                        } else {
+                                            rgb(0xd4d4d8)
+                                        },
+                                    )),
                             )
                             .child(
-                                Button::new("mpv-mute")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(if self.muted {
-                                        "🔇"
+                                div()
+                                    .id("mpv-mute")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(design::radius::MD)
+                                    .bg(if self.muted {
+                                        rgba(0xef444424)
                                     } else {
-                                        "🔊"
+                                        design::surface::CAPSULE
                                     })
+                                    .border(design::HAIRLINE)
+                                    .border_color(if self.muted {
+                                        rgba(0xef444466)
+                                    } else {
+                                        design::ring::DEFAULT
+                                    })
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(design::tooltip(if self.muted {
+                                        "Unmute preview audio (M)"
+                                    } else {
+                                        "Mute preview audio (M)"
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_mute(cx);
-                                    })),
+                                    }))
+                                    .child(icon(
+                                        if self.muted {
+                                            AmcIcon::VolumeOff
+                                        } else {
+                                            AmcIcon::VolumeOn
+                                        },
+                                        14.0,
+                                        if self.muted {
+                                            rgb(0xf87171)
+                                        } else {
+                                            rgb(0xd4d4d8)
+                                        },
+                                    )),
                             )
                             .child(
-                                Button::new("mpv-vol-dn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("−")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.adjust_volume(-10.0, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(theme_mono.clone())
-                                    .text_color(theme_muted)
-                                    .child(if self.muted {
-                                        "0%".to_string()
-                                    } else {
-                                        format!("{:.0}%", self.volume_pct)
-                                    }),
-                            )
-                            .child(
-                                Button::new("mpv-vol-up")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("+")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.adjust_volume(10.0, cx);
-                                    })),
-                            )
-                            .when(self.audio_track_count >= 1, |el| {
-                                let label = match self.selected_audio_track {
-                                    None => format!("A:Auto/{} ▾", self.audio_track_count),
-                                    Some(0) => "A:Off ▾".to_string(),
-                                    Some(n) => format!("A:{n}/{} ▾", self.audio_track_count),
-                                };
-                                let menu_open = self.open_track_menu == Some(PreviewTrackMenu::Audio);
-                                let btn = Button::new("mpv-audio-track").xsmall().label(label);
-                                let btn = if menu_open { btn.primary() } else { btn.ghost() };
-                                el.child(
-                                    div()
-                                        .relative()
-                                        .child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_track_menu =
-                                                if this.open_track_menu == Some(PreviewTrackMenu::Audio) {
-                                                    None
-                                                } else {
-                                                    Some(PreviewTrackMenu::Audio)
-                                                };
-                                            cx.notify();
-                                        })))
-                                        .when(menu_open, |wrap| {
-                                            let labels = self.audio_track_labels.clone();
-                                            let count = self.audio_track_count;
-                                            let sel = self.selected_audio_track;
-                                            wrap.child(
-                                                div()
-                                                    .absolute()
-                                                    .bottom(px(28.0))
-                                                    .left_0()
-                                                    .min_w(px(180.0))
-                                                    .p_1()
-                                                    .rounded(design::radius::MD)
-                                                    .bg(design::surface::POPOVER)
-                                                    .border(design::HAIRLINE)
-                                                    .border_color(design::ring::STRONG)
-                                                    .shadow(design::shadow::popover())
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        Button::new("mpv-aud-opt-auto")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(if sel.is_none() { "✓ Auto (Default)" } else { "Auto (Default)" })
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.select_audio_track(None, cx);
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("mpv-aud-opt-off")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(if sel == Some(0) { "✓ Off (No Audio)" } else { "Off (No Audio)" })
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.select_audio_track(Some(0), cx);
-                                                            })),
-                                                    )
-                                                    .children((1..=count).map(|idx| {
-                                                        let name = labels
-                                                            .get(idx - 1)
-                                                            .cloned()
-                                                            .unwrap_or_else(|| format!("Track #{idx}"));
-                                                        let text = if sel == Some(idx) {
-                                                            format!("✓ {name}")
-                                                        } else {
-                                                            name
-                                                        };
-                                                        Button::new(SharedString::from(format!("mpv-aud-opt-{idx}")))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(text)
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.select_audio_track(Some(idx), cx);
-                                                            }))
-                                                    })),
-                                            )
-                                        }),
+                                icon_btn(
+                                    "mpv-loop-toggle",
+                                    self.loop_enabled,
+                                    "Loop trim range (Shift+L)",
                                 )
-                            })
-                            .when(self.subtitle_track_count > 0, |el| {
-                                let label = match self.selected_subtitle_track {
-                                    None => "Sub:Off ▾".to_string(),
-                                    Some(n) => format!("Sub:{n}/{} ▾", self.subtitle_track_count),
-                                };
-                                let menu_open = self.open_track_menu == Some(PreviewTrackMenu::Subtitle);
-                                let btn = Button::new("mpv-sub-track").xsmall().label(label);
-                                let btn = if menu_open { btn.primary() } else { btn.ghost() };
-                                el.child(
-                                    div()
-                                        .relative()
-                                        .child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_track_menu =
-                                                if this.open_track_menu == Some(PreviewTrackMenu::Subtitle) {
-                                                    None
-                                                } else {
-                                                    Some(PreviewTrackMenu::Subtitle)
-                                                };
-                                            cx.notify();
-                                        })))
-                                        .when(menu_open, |wrap| {
-                                            let labels = self.subtitle_track_labels.clone();
-                                            let count = self.subtitle_track_count;
-                                            let sel = self.selected_subtitle_track;
-                                            wrap.child(
-                                                div()
-                                                    .absolute()
-                                                    .bottom(px(28.0))
-                                                    .left_0()
-                                                    .min_w(px(180.0))
-                                                    .p_1()
-                                                    .rounded(design::radius::MD)
-                                                    .bg(design::surface::POPOVER)
-                                                    .border(design::HAIRLINE)
-                                                    .border_color(design::ring::STRONG)
-                                                    .shadow(design::shadow::popover())
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        Button::new("mpv-sub-opt-off")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(if sel.is_none() { "✓ Off" } else { "Off" })
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.select_subtitle_track(None, cx);
-                                                            })),
-                                                    )
-                                                    .children((1..=count).map(|idx| {
-                                                        let name = labels
-                                                            .get(idx - 1)
-                                                            .cloned()
-                                                            .unwrap_or_else(|| format!("Sub #{idx}"));
-                                                        let text = if sel == Some(idx) {
-                                                            format!("✓ {name}")
-                                                        } else {
-                                                            name
-                                                        };
-                                                        Button::new(SharedString::from(format!("mpv-sub-opt-{idx}")))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(text)
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.select_subtitle_track(Some(idx), cx);
-                                                            }))
-                                                    })),
-                                            )
-                                        }),
-                                )
-                            })
-                            .child({
-                                let btn = Button::new("mpv-loop-toggle")
-                                    .xsmall()
-                                    .label(if self.loop_enabled {
-                                        "Loop: On"
-                                    } else {
-                                        "Loop: Off"
-                                    });
-                                let btn = if self.loop_enabled {
-                                    btn.primary()
-                                } else {
-                                    btn.ghost()
-                                };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_loop(cx);
                                 }))
-                            })
-                            .when(self.audio_meter.is_some(), |el| {
-                                let active = self.show_audio_meter;
-                                let btn = Button::new("mpv-meter-toggle").xsmall().label("Meter");
-                                let btn = if active { btn.outline() } else { btn.ghost() };
-                                el.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_audio_meter = !this.show_audio_meter;
-                                    cx.notify();
-                                })))
-                            })
-                            .child(
-                                Button::new("mpv-timeline-layer")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(self.timeline_layer.label())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.timeline_layer = this.timeline_layer.next();
-                                        cx.notify();
-                                    })),
+                                .child(icon(
+                                    AmcIcon::Repeat,
+                                    14.0,
+                                    if self.loop_enabled {
+                                        rgb(0x38bdf8)
+                                    } else {
+                                        rgb(0xa1a1aa)
+                                    },
+                                )),
                             )
-                            .child({
-                                let b = Button::new("mpv-timeline-compact")
-                                    .xsmall()
-                                    .label(if self.compact_timeline { "Full Bar" } else { "Compact" })
-                                    .tooltip("Toggle compact timeline height for extra crop viewport space");
-                                let b = if self.compact_timeline { b.primary() } else { b.ghost() };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.compact_timeline = !this.compact_timeline;
-                                    cx.notify();
-                                }))
+                            .when(self.audio_meter.is_some(), |el| {
+                                el.child(
+                                    icon_btn(
+                                        "mpv-meter-toggle",
+                                        self.show_audio_meter,
+                                        "Show / hide audio level meter (⌘A)",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_audio_meter = !this.show_audio_meter;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        AmcIcon::MeterBars,
+                                        14.0,
+                                        if self.show_audio_meter {
+                                            rgb(0x38bdf8)
+                                        } else {
+                                            rgb(0xa1a1aa)
+                                        },
+                                    )),
+                                )
                             })
                             .when_some(self.active_item_id, |el, id| {
                                 el.child(
-                                    Button::new("mpv-snapshot")
-                                        .outline()
-                                        .xsmall()
-                                        .label(if self.capturing_screenshot {
-                                            "Capturing…"
+                                    icon_btn(
+                                        "mpv-snapshot",
+                                        self.capturing_screenshot,
+                                        "Capture full-resolution still frame (S)",
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let ts = this.state.position.max(0.0);
+                                        this.capturing_screenshot = true;
+                                        cx.emit(MpvPreviewEvent::TakeScreenshot {
+                                            item_id: id,
+                                            timestamp_secs: ts,
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        AmcIcon::Camera,
+                                        14.0,
+                                        if self.capturing_screenshot {
+                                            rgb(0xfbbf24)
                                         } else {
-                                            "Snap"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let ts = this.state.position.max(0.0);
-                                            this.capturing_screenshot = true;
-                                            cx.emit(MpvPreviewEvent::TakeScreenshot {
-                                                item_id: id,
-                                                timestamp_secs: ts,
-                                            });
-                                            cx.notify();
-                                        })),
+                                            rgb(0xd4d4d8)
+                                        },
+                                    )),
                                 )
                                 .when_some(self.last_screenshot_path.clone(), |row, still_path| {
                                     let drag_path = still_path.clone();
                                     row.child(
-                                        Button::new("mpv-reveal-still")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Reveal Still")
-                                            .tooltip("Reveal last captured still frame in file manager")
-                                            .on_click(move |_, _, _| {
-                                                crate::reveal_path_on_disk(&still_path);
-                                            }),
+                                        icon_btn(
+                                            "mpv-reveal-still",
+                                            false,
+                                            "Reveal last captured still frame in file manager",
+                                        )
+                                        .on_click(move |_, _, _| {
+                                            crate::reveal_path_on_disk(&still_path);
+                                        })
+                                        .child(icon(AmcIcon::Folder, 14.0, rgb(0xd4d4d8))),
                                     )
                                     .child(render_draggable_file_chip(
                                         "mpv-drag-still",
                                         drag_path,
-                                        "Drag Still".to_string(),
+                                        "Still".to_string(),
                                         None,
                                     ))
                                 })
                                 .child(
-                                    Button::new("mpv-fullscreen")
-                                        .outline()
-                                        .xsmall()
-                                        .label("⛶")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(MpvPreviewEvent::OpenFullscreen { item_id: id });
-                                        })),
-                                )
-                            }),
-                    ),
-            )
-            // Trim In / Out row
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("trim-set-in")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Set In [I]")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_trim_in(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("trim-set-out")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Set Out [O]")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_trim_out(cx);
-                                    })),
-                            )
-                            .when(has_trim, |el| {
-                                el.child(
-                                    Button::new("trim-jump-in")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("→In")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.seek_absolute(this.trim.start.unwrap_or(0.0), cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("trim-jump-out")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("→Out")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let end = this.trim.end.unwrap_or(this.state.duration);
-                                            this.seek_absolute(end, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("trim-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_trim(cx);
-                                        })),
-                                )
-                            })
-                            .when(!self.chapters.is_empty(), |el| {
-                                let btn = Button::new("mpv-chapters-toggle")
-                                    .xsmall()
-                                    .label(format!("Ch ({})", self.chapters.len()));
-                                let btn = if self.show_chapters {
-                                    btn.primary()
-                                } else {
-                                    btn.ghost()
-                                };
-                                el.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_chapters = !this.show_chapters;
-                                    cx.notify();
-                                })))
-                            })
-                            .when(!self.keyframes.is_empty(), |el| {
-                                el.child(
-                                    Button::new("kf-prev")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("◀ KF")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.jump_prev_keyframe(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("kf-next")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("KF ▶")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.jump_next_keyframe(cx);
-                                        })),
-                                )
-                                .when(has_trim, |b| {
-                                    b.child(
-                                        Button::new("kf-snap-trim")
-                                            .outline()
-                                            .xsmall()
-                                            .label("Snap KF")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.snap_trim_to_keyframes(cx);
-                                            })),
+                                    icon_btn(
+                                        "mpv-fullscreen",
+                                        false,
+                                        "Open Fullscreen Player (F)",
                                     )
-                                })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(MpvPreviewEvent::OpenFullscreen { item_id: id });
+                                    }))
+                                    .child(icon(AmcIcon::Maximize, 14.0, rgb(0xd4d4d8))),
+                                )
                             })
-                            // Waveform Log dB scale toggle (Swift PreviewTrimControls parity)
-                            .child({
-                                let b = Button::new("mpv-wave-log-scale")
-                                    .xsmall()
-                                    .label(if self.waveform_log_scale { "Log dB" } else { "Lin" })
-                                    .tooltip("Toggle logarithmic dB vs linear waveform vertical scale");
-                                let b = if self.waveform_log_scale {
-                                    b.primary()
-                                } else {
-                                    b.ghost()
-                                };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    let next = !this.waveform_log_scale;
-                                    this.waveform_log_scale = next;
-                                    this.reextract_waveform(cx);
-                                    cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(next));
+                            .child(
+                                icon_btn(
+                                    "mpv-more-tools",
+                                    self.show_more_controls,
+                                    "More tools: keyframes, waveform display, gain, volume & chapters",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_more_controls = !this.show_more_controls;
                                     cx.notify();
                                 }))
-                            })
-                            // Apply Export Audio Gain toggle & +/-1 dB controls (Swift PreviewTrimControls parity)
-                            .child({
-                                let gain_on = self.apply_gain_to_export && !self.loudness_active;
-                                let b = Button::new("mpv-export-gain-toggle")
-                                    .xsmall()
-                                    .disabled(self.loudness_active)
-                                    .label(if gain_on {
-                                        format!("Gain {:+.1}dB", self.export_gain_db)
+                                .child(icon(
+                                    AmcIcon::MoreHorizontal,
+                                    14.0,
+                                    if self.show_more_controls {
+                                        rgb(0x38bdf8)
                                     } else {
-                                        "Gain".to_string()
-                                    })
-                                    .tooltip(if self.loudness_active {
-                                        "Disabled while Loudness Normalization is active"
-                                    } else {
-                                        "Apply audio gain line to export & live preview"
-                                    });
-                                let b = if gain_on { b.primary() } else { b.ghost() };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    if this.loudness_active {
-                                        return;
-                                    }
-                                    this.apply_gain_to_export = !this.apply_gain_to_export;
-                                    let emitted = if this.apply_gain_to_export {
-                                        this.export_gain_db
-                                    } else {
-                                        0.0
-                                    };
-                                    this.sync_mpv_export_gain();
-                                    this.reextract_waveform(cx);
-                                    if let Some(id) = this.active_item_id {
-                                        cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                            item_id: id,
-                                            gain_db: emitted,
-                                        });
-                                    }
-                                    cx.notify();
-                                }))
-                            })
-                            .when(!(self.apply_gain_to_export && !self.loudness_active), |el| {
-                                let z = self.waveform_display_zoom;
-                                let btn = Button::new("mpv-wave-zoom")
-                                    .xsmall()
-                                    .label(format!("Wave {z:.0}×"))
-                                    .tooltip("Display-only waveform vertical zoom (1×–16×, does not affect exported audio)");
-                                let btn = if z > 1.01 { btn.outline() } else { btn.ghost() };
-                                el.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.waveform_display_zoom = match this.waveform_display_zoom as u32 {
-                                        1 => 2.0,
-                                        2 => 4.0,
-                                        4 => 8.0,
-                                        8 => 16.0,
-                                        _ => 1.0,
-                                    };
-                                    this.reextract_waveform(cx);
-                                    cx.notify();
-                                })))
-                            })
-                            .when(self.apply_gain_to_export && !self.loudness_active, |el| {
-                                el.child(
-                                    Button::new("mpv-gain-dec")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("−1dB")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_gain_db = (this.export_gain_db - 1.0).clamp(-24.0, 12.0);
-                                            this.sync_mpv_export_gain();
-                                            this.reextract_waveform(cx);
-                                            if let Some(id) = this.active_item_id {
-                                                cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                                    item_id: id,
-                                                    gain_db: this.export_gain_db,
-                                                });
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("mpv-gain-reset")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("0dB")
-                                        .tooltip("Reset export audio gain to 0.0 dB")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_gain_db = 0.0;
-                                            this.sync_mpv_export_gain();
-                                            this.reextract_waveform(cx);
-                                            if let Some(id) = this.active_item_id {
-                                                cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                                    item_id: id,
-                                                    gain_db: 0.0,
-                                                });
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("mpv-gain-inc")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("+1dB")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_gain_db = (this.export_gain_db + 1.0).clamp(-24.0, 12.0);
-                                            this.sync_mpv_export_gain();
-                                            this.reextract_waveform(cx);
-                                            if let Some(id) = this.active_item_id {
-                                                cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                                    item_id: id,
-                                                    gain_db: this.export_gain_db,
-                                                });
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                                        rgb(0xa1a1aa)
+                                    },
+                                )),
+                            ),
                     )
-                    .child({
-                        let kf_suffix = if let Some(gop) = self.keyframes.average_gop_seconds() {
-                            format!(" · {} KF ({gop:.1}s GOP)", self.keyframes.len())
-                        } else if !self.keyframes.is_empty() {
-                            format!(" · {} KF", self.keyframes.len())
+            })
+            // Clean Dedicated Crop Tool Panel (visible whenever Crop tool is active or crop is set)
+            .when(show_crop_panel, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(design::radius::MD)
+                        .bg(design::surface::SUBSURFACE)
+                        .border(design::HAIRLINE)
+                        .border_color(if self.crop_editing {
+                            design::chip::AMBER.border
                         } else {
-                            String::new()
-                        };
-                        div()
-                            .text_xs()
-                            .text_color(if has_trim {
-                                Hsla::from(rgb(0xfbbf24))
-                            } else {
-                                theme_muted
-                            })
-                            .truncate()
-                            .child(format!("{trim_summary}{kf_suffix}"))
-                    }),
-            )
-            // Quick Crop Aspect Ratio strip
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme_muted)
-                            .mr_1()
-                            .child("Crop:"),
-                    )
-                    .children(CropAspectPreset::ALL.iter().copied().map(|aspect| {
-                        let active = active_crop_preset == Some(aspect);
-                        let btn = Button::new(SharedString::from(format!("crop-{:?}", aspect)))
-                            .xsmall()
-                            .label(aspect.label());
-                        let btn = if active { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_crop_aspect(aspect, cx);
-                        }))
-                    }))
-                    .child({
-                        let btn = Button::new("crop-freeform").xsmall().label("Free");
-                        let btn = if is_freeform_crop {
-                            btn.primary()
-                        } else {
-                            btn.ghost()
-                        };
-                        btn.on_click(cx.listener(|this, _, _, cx| {
-                            this.activate_freeform_crop(cx);
-                        }))
-                    })
-                    .when(self.crop.as_ref().is_some_and(|c| !c.is_full_frame()), |el| {
-                        el.child(
-                            Button::new("crop-left")
-                                .ghost()
-                                .xsmall()
-                                .label("◀")
-                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(-0.025, 0.0, cx))),
-                        )
+                            design::ring::DEFAULT
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
                         .child(
-                            Button::new("crop-right")
-                                .ghost()
-                                .xsmall()
-                                .label("▶")
-                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(0.025, 0.0, cx))),
-                        )
-                        .child(
-                            Button::new("crop-up")
-                                .ghost()
-                                .xsmall()
-                                .label("▲")
-                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(0.0, -0.025, cx))),
-                        )
-                        .child(
-                            Button::new("crop-down")
-                                .ghost()
-                                .xsmall()
-                                .label("▼")
-                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(0.0, 0.025, cx))),
-                        )
-                        .child(
-                            Button::new("crop-shrink")
-                                .ghost()
-                                .xsmall()
-                                .label("−")
-                                .on_click(cx.listener(|this, _, _, cx| this.scale_crop(0.92, cx))),
-                        )
-                        .child(
-                            Button::new("crop-grow")
-                                .ghost()
-                                .xsmall()
-                                .label("+")
-                                .on_click(cx.listener(|this, _, _, cx| this.scale_crop(1.08, cx))),
-                        )
-                        .child(
-                            Button::new("crop-center")
-                                .ghost()
-                                .xsmall()
-                                .label("Center")
-                                .on_click(cx.listener(|this, _, _, cx| this.center_crop(cx))),
-                        )
-                        .when_some(
-                            self.crop
-                                .as_ref()
-                                .and_then(|c| self.source_dimensions.map(|d| (c.clone(), d))),
-                            |row, (c, (sw, sh))| {
-                                let px_x = (c.x * sw as f64).round() as i32;
-                                let px_y = (c.y * sh as f64).round() as i32;
-                                let px_w = (c.width * sw as f64).round() as i32;
-                                let px_h = (c.height * sh as f64).round() as i32;
-                                let anamorphic = self.display_aspect_ratio.is_some_and(|dar| {
-                                    let sar = (sw.max(1) as f64) / (sh.max(1) as f64);
-                                    (dar - sar).abs() > 0.03
-                                });
-                                let dims_label = if anamorphic {
-                                    format!("X:{px_x} Y:{px_y} · {px_w}×{px_h} (square px)")
-                                } else {
-                                    format!("X:{px_x} Y:{px_y} · {px_w}×{px_h}")
-                                };
-                                row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
                                     div()
-                                        .ml_2()
-                                        .px_2()
-                                        .py(px(1.0))
-                                        .rounded(design::radius::XS)
-                                        .bg(design::surface::SUBSURFACE)
-                                        .border(design::HAIRLINE)
-                                        .border_color(design::ring::SUBTLE)
-                                        .text_xs()
-                                        .font_family(theme_mono.clone())
-                                        .text_color(rgb(0xfde68a))
-                                        .child(dims_label),
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if self.crop_editing {
+                                                    rgb(0xfde68a)
+                                                } else {
+                                                    rgb(0x7dd3fc)
+                                                })
+                                                .mr_1()
+                                                .child("Crop:"),
+                                        )
+                                        .child({
+                                            let btn = Button::new("crop-freeform")
+                                                .xsmall()
+                                                .label("Free");
+                                            let btn = if is_freeform_crop
+                                                || (self.crop_editing && active_crop_preset.is_none())
+                                            {
+                                                btn.primary()
+                                            } else {
+                                                btn.ghost()
+                                            };
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.activate_freeform_crop(cx);
+                                            }))
+                                        })
+                                        .children(CropAspectPreset::ALL.iter().copied().map(
+                                            |aspect| {
+                                                let active = active_crop_preset == Some(aspect);
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "crop-{:?}",
+                                                    aspect
+                                                )))
+                                                .xsmall()
+                                                .label(aspect.label());
+                                                let btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_crop_aspect(aspect, cx);
+                                                }))
+                                            },
+                                        )),
                                 )
                                 .child(
-                                    Button::new("crop-x-dec")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("X−")
-                                        .tooltip("Nudge X −16px (Shift+Click: −2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(-step, 0, 0, 0, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("crop-x-inc")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("X+")
-                                        .tooltip("Nudge X +16px (Shift+Click: +2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(step, 0, 0, 0, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("crop-y-dec")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Y−")
-                                        .tooltip("Nudge Y −16px (Shift+Click: −2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(0, -step, 0, 0, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("crop-y-inc")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Y+")
-                                        .tooltip("Nudge Y +16px (Shift+Click: +2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(0, step, 0, 0, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("crop-w-dec")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("W−")
-                                        .tooltip("Shrink width −16px (Shift+Click: −2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(0, 0, -step, 0, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("crop-w-inc")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("W+")
-                                        .tooltip("Expand width +16px (Shift+Click: +2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(0, 0, step, 0, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("crop-h-dec")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("H−")
-                                        .tooltip("Shrink height −16px (Shift+Click: −2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(0, 0, 0, -step, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("crop-h-inc")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("H+")
-                                        .tooltip("Expand height +16px (Shift+Click: +2px)")
-                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                            let step = if ev.modifiers().shift { 2 } else { 16 };
-                                            this.adjust_crop_pixels(0, 0, 0, step, cx);
-                                        })),
-                                )
-                            },
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(has_crop, |row| {
+                                            row.child(
+                                                Button::new("crop-center")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Center")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.center_crop(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("crop-reset-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Reset")
+                                                    .tooltip("Reset crop to full frame (R)")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.crop = None;
+                                                        this.crop_editing = false;
+                                                        if let Some(item_id) = this.active_item_id {
+                                                            cx.emit(MpvPreviewEvent::CropChanged {
+                                                                item_id,
+                                                                crop: None,
+                                                            });
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .when(self.crop_editing, |row| {
+                                            row.child(
+                                                Button::new("crop-done-btn")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Done")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.crop_editing = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                ),
                         )
-                    })
-                    .when(
-                        self.is_stream_copy
-                            && self.crop.as_ref().is_some_and(|c| !c.is_full_frame()),
-                        |el| {
-                            el.child(
+                        .when(has_crop, |box_el| {
+                            box_el.child(
                                 div()
-                                    .ml_2()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .when_some(
+                                        self.crop.as_ref().and_then(|c| {
+                                            self.source_dimensions.map(|d| (c.clone(), d))
+                                        }),
+                                        |row, (c, (sw, sh))| {
+                                            let px_x = (c.x * sw as f64).round() as i32;
+                                            let px_y = (c.y * sh as f64).round() as i32;
+                                            let px_w = (c.width * sw as f64).round() as i32;
+                                            let px_h = (c.height * sh as f64).round() as i32;
+                                            let anamorphic =
+                                                self.display_aspect_ratio.is_some_and(|dar| {
+                                                    let sar = (sw.max(1) as f64) / (sh.max(1) as f64);
+                                                    (dar - sar).abs() > 0.03
+                                                });
+                                            let dims_label = if anamorphic {
+                                                format!("X:{px_x} Y:{px_y} · {px_w}×{px_h} (sq px)")
+                                            } else {
+                                                format!("X:{px_x} Y:{px_y} · {px_w}×{px_h}")
+                                            };
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(1.0))
+                                                    .rounded(design::radius::XS)
+                                                    .bg(design::surface::WELL)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::SUBTLE)
+                                                    .text_xs()
+                                                    .font_family(theme_mono.clone())
+                                                    .text_color(rgb(0xfde68a))
+                                                    .child(dims_label),
+                                            )
+                                            .child(
+                                                Button::new("crop-x-dec")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("X−")
+                                                    .tooltip("Nudge X −16px (Shift+Click: −2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(-step, 0, 0, 0, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("crop-x-inc")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("X+")
+                                                    .tooltip("Nudge X +16px (Shift+Click: +2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(step, 0, 0, 0, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("crop-y-dec")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Y−")
+                                                    .tooltip("Nudge Y −16px (Shift+Click: −2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(0, -step, 0, 0, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("crop-y-inc")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Y+")
+                                                    .tooltip("Nudge Y +16px (Shift+Click: +2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(0, step, 0, 0, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("crop-w-dec")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("W−")
+                                                    .tooltip("Shrink width −16px (Shift+Click: −2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(0, 0, -step, 0, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("crop-w-inc")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("W+")
+                                                    .tooltip("Expand width +16px (Shift+Click: +2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(0, 0, step, 0, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("crop-h-dec")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("H−")
+                                                    .tooltip("Shrink height −16px (Shift+Click: −2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(0, 0, 0, -step, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("crop-h-inc")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("H+")
+                                                    .tooltip("Expand height +16px (Shift+Click: +2px)")
+                                                    .on_click(cx.listener(
+                                                        |this, ev: &ClickEvent, _, cx| {
+                                                            let step =
+                                                                if ev.modifiers().shift { 2 } else { 16 };
+                                                            this.adjust_crop_pixels(0, 0, 0, step, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .ml_1()
+                                            .child("Drag corners/edges on video · Shift locks ratio · Alt scales from center"),
+                                    ),
+                            )
+                        })
+                        .when(self.is_stream_copy && has_crop, |box_el| {
+                            box_el.child(
+                                div()
                                     .px_2()
-                                    .py(px(1.0))
+                                    .py(px(2.0))
                                     .rounded(design::radius::XS)
                                     .bg(rgba(0xf59e0b22))
                                     .border(design::HAIRLINE)
                                     .border_color(rgba(0xf59e0b88))
                                     .text_xs()
                                     .text_color(rgb(0xfcd34d))
-                                    .child("⚠ Crop requires re-encoding (ignored in Stream Copy)"),
+                                    .child("⚠ Crop requires re-encoding (ignored in Stream Copy preset)"),
                             )
-                        },
-                    )
-                    .when(self.is_image_sequence, |el| {
-                        let cur_fps = self.image_sequence_fps;
-                        let item_id_opt = self.active_item_id;
-                        el.child(
+                        }),
+                )
+            })
+            // Collapsible Pro / Secondary Controls Drawer (keeps main bar clean like SwiftUI)
+            .when(self.show_more_controls, |el| {
+                let kf_suffix = if let Some(gop) = self.keyframes.average_gop_seconds() {
+                    format!("{} KF ({gop:.1}s GOP)", self.keyframes.len())
+                } else if !self.keyframes.is_empty() {
+                    format!("{} KF", self.keyframes.len())
+                } else {
+                    String::new()
+                };
+                el.child(
+                    div()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(design::radius::SM)
+                        .bg(design::surface::SUBSURFACE)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::SUBTLE)
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("mpv-j")
+                                .ghost()
+                                .xsmall()
+                                .label("J ◀◀")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.shuttle_jkl(-1, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("mpv-l")
+                                .ghost()
+                                .xsmall()
+                                .label("▶▶ L")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.shuttle_jkl(1, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("mpv-vol-dn")
+                                .ghost()
+                                .xsmall()
+                                .label("Vol −")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.adjust_volume(-10.0, cx);
+                                })),
+                        )
+                        .child(
                             div()
-                                .ml_2()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
+                                .text_xs()
+                                .font_family(theme_mono.clone())
+                                .text_color(theme_muted)
+                                .child(if self.muted {
+                                    "0%".to_string()
+                                } else {
+                                    format!("{:.0}%", self.volume_pct)
+                                }),
+                        )
+                        .child(
+                            Button::new("mpv-vol-up")
+                                .ghost()
+                                .xsmall()
+                                .label("Vol +")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.adjust_volume(10.0, cx);
+                                })),
+                        )
+                        .when(has_trim, |row| {
+                            row.child(
+                                Button::new("trim-jump-in")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("→In")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.seek_absolute(this.trim.start.unwrap_or(0.0), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("trim-jump-out")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("→Out")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let end = this.trim.end.unwrap_or(this.state.duration);
+                                        this.seek_absolute(end, cx);
+                                    })),
+                            )
+                        })
+                        .when(!self.keyframes.is_empty(), |row| {
+                            row.child(
+                                Button::new("kf-prev")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("◀ KF")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.jump_prev_keyframe(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("kf-next")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("KF ▶")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.jump_next_keyframe(cx);
+                                    })),
+                            )
+                            .when(has_trim, |b| {
+                                b.child(
+                                    Button::new("kf-snap-trim")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Snap KF")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.snap_trim_to_keyframes(cx);
+                                        })),
+                                )
+                            })
+                            .when(!kf_suffix.is_empty(), |b| {
+                                b.child(
                                     div()
                                         .text_xs()
                                         .text_color(theme_muted)
-                                        .child("Seq FPS:"),
+                                        .child(kf_suffix),
                                 )
-                                .children([23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0].into_iter().map(
-                                    move |fps| {
-                                        let active = (cur_fps - fps).abs() < 0.05;
-                                        let lbl = if (fps - fps.round()).abs() < 0.01 {
-                                            format!("{:.0}", fps)
-                                        } else {
-                                            format!("{fps:.2}")
-                                        };
-                                        let b = Button::new(SharedString::from(format!(
-                                            "mpv-seqfps-{lbl}"
-                                        )))
-                                        .xsmall()
-                                        .label(lbl);
-                                        let b = if active { b.primary() } else { b.ghost() };
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.image_sequence_fps = fps;
-                                            if let Some(iid) = item_id_opt {
-                                                cx.emit(MpvPreviewEvent::ImageSequenceFpsChanged {
-                                                    item_id: iid,
-                                                    fps,
-                                                });
-                                            }
-                                            cx.notify();
-                                        }))
-                                    },
-                                )),
+                            })
+                        })
+                        .when(!self.chapters.is_empty(), |row| {
+                            let btn = Button::new("mpv-chapters-toggle")
+                                .xsmall()
+                                .label(format!("Ch ({})", self.chapters.len()));
+                            let btn = if self.show_chapters {
+                                btn.primary()
+                            } else {
+                                btn.ghost()
+                            };
+                            row.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.show_chapters = !this.show_chapters;
+                                cx.notify();
+                            })))
+                        })
+                        .child(
+                            Button::new("mpv-timeline-layer")
+                                .ghost()
+                                .xsmall()
+                                .label(self.timeline_layer.label())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.timeline_layer = this.timeline_layer.next();
+                                    cx.notify();
+                                })),
                         )
-                    }),
-            ),
+                        .child({
+                            let b = Button::new("mpv-timeline-compact")
+                                .xsmall()
+                                .label(if self.compact_timeline { "Full Bar" } else { "Compact" })
+                                .tooltip("Toggle compact timeline height");
+                            let b = if self.compact_timeline { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.compact_timeline = !this.compact_timeline;
+                                cx.notify();
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("mpv-wave-log-scale")
+                                .xsmall()
+                                .label(if self.waveform_log_scale { "Log dB" } else { "Lin" })
+                                .tooltip("Toggle logarithmic dB vs linear waveform scale");
+                            let b = if self.waveform_log_scale {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.waveform_log_scale;
+                                this.waveform_log_scale = next;
+                                this.reextract_waveform(cx);
+                                cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(next));
+                                cx.notify();
+                            }))
+                        })
+                        .child({
+                            let gain_on = self.apply_gain_to_export && !self.loudness_active;
+                            let b = Button::new("mpv-export-gain-toggle")
+                                .xsmall()
+                                .disabled(self.loudness_active)
+                                .label(if gain_on {
+                                    format!("Gain {:+.1}dB", self.export_gain_db)
+                                } else {
+                                    "Gain".to_string()
+                                })
+                                .tooltip(if self.loudness_active {
+                                    "Disabled while Loudness Normalization is active"
+                                } else {
+                                    "Apply audio gain line to export & live preview"
+                                });
+                            let b = if gain_on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                if this.loudness_active {
+                                    return;
+                                }
+                                this.apply_gain_to_export = !this.apply_gain_to_export;
+                                let emitted = if this.apply_gain_to_export {
+                                    this.export_gain_db
+                                } else {
+                                    0.0
+                                };
+                                this.sync_mpv_export_gain();
+                                this.reextract_waveform(cx);
+                                if let Some(id) = this.active_item_id {
+                                    cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                        item_id: id,
+                                        gain_db: emitted,
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                        })
+                        .when(!(self.apply_gain_to_export && !self.loudness_active), |row| {
+                            let z = self.waveform_display_zoom;
+                            let btn = Button::new("mpv-wave-zoom")
+                                .xsmall()
+                                .label(format!("Wave {z:.0}×"))
+                                .tooltip("Display-only waveform vertical zoom (1×–16×)");
+                            let btn = if z > 1.01 { btn.outline() } else { btn.ghost() };
+                            row.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.waveform_display_zoom =
+                                    match this.waveform_display_zoom as u32 {
+                                        1 => 2.0,
+                                        2 => 4.0,
+                                        4 => 8.0,
+                                        8 => 16.0,
+                                        _ => 1.0,
+                                    };
+                                this.reextract_waveform(cx);
+                                cx.notify();
+                            })))
+                        })
+                        .when(self.apply_gain_to_export && !self.loudness_active, |row| {
+                            row.child(
+                                Button::new("mpv-gain-dec")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("−1dB")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_gain_db =
+                                            (this.export_gain_db - 1.0).clamp(-24.0, 12.0);
+                                        this.sync_mpv_export_gain();
+                                        this.reextract_waveform(cx);
+                                        if let Some(id) = this.active_item_id {
+                                            cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                                item_id: id,
+                                                gain_db: this.export_gain_db,
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-gain-reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("0dB")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_gain_db = 0.0;
+                                        this.sync_mpv_export_gain();
+                                        this.reextract_waveform(cx);
+                                        if let Some(id) = this.active_item_id {
+                                            cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                                item_id: id,
+                                                gain_db: 0.0,
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-gain-inc")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("+1dB")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_gain_db =
+                                            (this.export_gain_db + 1.0).clamp(-24.0, 12.0);
+                                        this.sync_mpv_export_gain();
+                                        this.reextract_waveform(cx);
+                                        if let Some(id) = this.active_item_id {
+                                            cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                                item_id: id,
+                                                gain_db: this.export_gain_db,
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(self.is_image_sequence, |row| {
+                            let cur_fps = self.image_sequence_fps;
+                            let item_id_opt = self.active_item_id;
+                            row.child(
+                                div()
+                                    .ml_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Seq FPS:"),
+                                    )
+                                    .children(
+                                        [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0]
+                                            .into_iter()
+                                            .map(move |fps| {
+                                                let active = (cur_fps - fps).abs() < 0.05;
+                                                let lbl = if (fps - fps.round()).abs() < 0.01 {
+                                                    format!("{:.0}", fps)
+                                                } else {
+                                                    format!("{fps:.2}")
+                                                };
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "mpv-seqfps-{lbl}"
+                                                )))
+                                                .xsmall()
+                                                .label(lbl);
+                                                let b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.image_sequence_fps = fps;
+                                                    if let Some(iid) = item_id_opt {
+                                                        cx.emit(
+                                                            MpvPreviewEvent::ImageSequenceFpsChanged {
+                                                                item_id: iid,
+                                                                fps,
+                                                            },
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                    ),
+                            )
+                        }),
+                )
+            }),
             )
     }
 }

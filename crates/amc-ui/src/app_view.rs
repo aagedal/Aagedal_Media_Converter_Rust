@@ -66,7 +66,7 @@ use std::time::Duration;
 const WORKFLOW_TIPS: &[&str] = &[
     "Tip: Press Ctrl/Cmd+P to open the Preset Quick-Select overlay (1–9, 0 selects instantly).",
     "Tip: Press Ctrl/Cmd+O to add files, and Ctrl/Cmd+Enter to start or cancel conversion.",
-    "Tip: Press Ctrl/Cmd+U to open the Quick Download URL overlay (auto-pastes clipboard URLs).",
+    "Tip: Press Ctrl/Cmd+D to open the Quick Download URL overlay (auto-pastes clipboard URLs).",
     "Tip: Alt+Click Play on the toolbar to pick a one-off output folder and start encoding immediately.",
     "Tip: Alt+Click Reset to invert the 'Reset Clears Edits' setting for a single reset.",
     "Tip: In Preview, use J / K / L for reverse, pause, and fast-forward scrubbing (Alt+J / Alt+L for slow shuttle).",
@@ -79,7 +79,7 @@ const WORKFLOW_TIPS: &[&str] = &[
     "Tip: Toggle VU / FFT in the Preview audio meter to inspect live 24-band frequency spectrum.",
     "Tip: In Fullscreen Player, press A for Auto-Next and Ctrl/Cmd+L for Loop Queue across your playlist.",
     "Tip: Hold Alt while dragging the Fullscreen timeline for 10× precision scrubbing.",
-    "Tip: Press Ctrl/Cmd+D to toggle the automatic Date Tag on the selected clip's metadata comment.",
+    "Tip: Press Alt+D (or Ctrl+D on macOS) to toggle the automatic Date Tag on the selected clip's metadata comment.",
     "Tip: Click a queue card's comment field and press Tab / Shift+Tab to cycle comments across clips.",
     "Tip: Click 'Tags' on any queue card to open the tabbed Metadata Editor with per-field Write/Preserve controls.",
     "Tip: Double-click an output filename on a queue or group card to rename it inline.",
@@ -87,7 +87,7 @@ const WORKFLOW_TIPS: &[&str] = &[
     "Tip: Right-click any queue card or encoding group for quick actions, track pickers, and diagnostics.",
     "Tip: Multi-select queue cards with Shift+Click or Ctrl/Cmd+Click to batch-group, mute, tag, or compare metadata.",
     "Tip: Click Info on a completed queue item to automatically compare Source vs. Encoded metadata side by side.",
-    "Tip: Drop a Sony XAVC, Panasonic P2, or cinema camera folder onto the window to open Memory Card Import.",
+    "Tip: Press Ctrl/Cmd+Shift+I, click the SD Card toolbar icon, or drop a Sony XAVC, Panasonic P2, or cinema camera folder to open Memory Card Import.",
     "Tip: Drop a folder of numbered PNG/TIFF/EXR/DPX/JXL/J2K frames to automatically import it as an Image Sequence.",
     "Tip: Drag finished queue cards directly out into your NLE or file manager.",
     "Tip: In Merge & Timeline, click 'Conform & Merge' to transcode only mismatched clips and keep matching clips lossless.",
@@ -467,6 +467,19 @@ impl ConverterAppView {
             cv.sync_binaries(bins, cx);
             cv.sync_upload_profiles(card_upload_profiles, active_upload_profile_id, cx);
         });
+    }
+
+    fn open_camera_card_import(&mut self, cx: &mut Context<Self>) {
+        self.show_tools_menu = false;
+        self.show_preset_drawer = false;
+        self.show_url_overlay = false;
+        self.close_active_sheet_if_open(cx);
+        self.sync_camera_card_view(cx);
+        self.camera_card_view.update(cx, |cv, cx| {
+            cv.refresh_mounted_cards(cx);
+        });
+        self.active_page = ActivePage::CameraCard;
+        cx.notify();
     }
 
     fn close_active_sheet_if_open(&mut self, cx: &mut Context<Self>) {
@@ -1963,10 +1976,7 @@ impl ConverterAppView {
                 this.sync_merge_clips_from_queue(cx);
             }
             MergeEvent::RequestOpenCameraCard => {
-                this.sync_camera_card_view(cx);
-                this.close_active_sheet_if_open(cx);
-                this.active_page = ActivePage::CameraCard;
-                cx.notify();
+                this.open_camera_card_import(cx);
             }
             MergeEvent::SaveGroupEdits {
                 group_id,
@@ -5620,6 +5630,16 @@ impl ConverterAppView {
                 .is_enabled();
             let wave_log_scale = self.settings.trim_waveform_log_scale;
 
+            let audio_track_channels: Vec<u32> = item
+                .metadata
+                .as_ref()
+                .map(|m| {
+                    m.audio_streams
+                        .iter()
+                        .map(|a| a.channels.unwrap_or(2).clamp(1, 8))
+                        .collect()
+                })
+                .unwrap_or_default();
             let audio_labels: Vec<String> = item
                 .metadata
                 .as_ref()
@@ -5628,12 +5648,27 @@ impl ConverterAppView {
                         .iter()
                         .enumerate()
                         .map(|(i, a)| {
-                            format!(
-                                "#{} · {} · {}",
-                                i + 1,
-                                a.language.as_deref().unwrap_or("und"),
-                                a.codec.as_deref().unwrap_or("audio")
-                            )
+                            let lang = a.language.as_deref().unwrap_or("und");
+                            let codec = a.codec.as_deref().unwrap_or("audio");
+                            let ch = a
+                                .channel_layout
+                                .as_deref()
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    a.channels.map(|c| match c {
+                                        1 => "Mono".to_string(),
+                                        2 => "Stereo".to_string(),
+                                        6 => "5.1".to_string(),
+                                        8 => "7.1".to_string(),
+                                        n => format!("{n}ch"),
+                                    })
+                                })
+                                .unwrap_or_default();
+                            if ch.is_empty() {
+                                format!("#{} · {lang} · {codec}", i + 1)
+                            } else {
+                                format!("#{} · {lang} · {ch} · {codec}", i + 1)
+                            }
                         })
                         .collect()
                 })
@@ -5675,6 +5710,9 @@ impl ConverterAppView {
             self.mpv_preview.update(cx, |preview, cx| {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
                 preview.set_sequence_media(seq_mf_url, is_img_seq.then_some(seq_fps), seq_audio);
+                preview.set_track_counts(audio_tracks, sub_tracks, cx);
+                preview.set_audio_track_channels(audio_track_channels, cx);
+                preview.set_track_labels(audio_labels, sub_labels, cx);
                 preview.load_item_at(
                     id,
                     &path,
@@ -5688,8 +5726,6 @@ impl ConverterAppView {
                     initial_seek_secs,
                     cx,
                 );
-                preview.set_track_counts(audio_tracks, sub_tracks, cx);
-                preview.set_track_labels(audio_labels, sub_labels, cx);
                 preview.set_display_aspect_ratio(display_aspect_ratio, cx);
                 preview.set_media_context(source_tc, chapters, cx);
                 preview.set_preview_flags(has_alpha, is_stream_copy, is_img_seq, seq_fps, cx);
@@ -5767,6 +5803,16 @@ impl ConverterAppView {
         let title = format!("Timecode Player — {}", item.file_name());
         let ffmpeg = self.binaries.ffmpeg.clone();
 
+        let audio_track_channels_fs: Vec<u32> = item
+            .metadata
+            .as_ref()
+            .map(|m| {
+                m.audio_streams
+                    .iter()
+                    .map(|a| a.channels.unwrap_or(2).clamp(1, 8))
+                    .collect()
+            })
+            .unwrap_or_default();
         let audio_track_labels: Vec<String> = item
             .metadata
             .as_ref()
@@ -5840,6 +5886,16 @@ impl ConverterAppView {
                     .as_ref()
                     .map(|m| m.audio_streams.len())
                     .unwrap_or(0),
+                audio_track_channels: q
+                    .metadata
+                    .as_ref()
+                    .map(|m| {
+                        m.audio_streams
+                            .iter()
+                            .map(|a| a.channels.unwrap_or(2).clamp(1, 8))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 subtitle_track_count: q
                     .metadata
                     .as_ref()
@@ -6034,6 +6090,7 @@ impl ConverterAppView {
                     sub_tracks,
                 )
                 .with_track_labels(audio_track_labels, subtitle_track_labels)
+                .with_audio_track_channels(audio_track_channels_fs, cx)
                 .with_initial_position(handoff_pos_secs);
                 if let Some(seq) = seq_fs {
                     fs = fs.with_sequence_playback(
@@ -11312,6 +11369,26 @@ impl ConverterAppView {
         }
 
         if self.show_url_overlay {
+            let overlay_primary = if cfg!(target_os = "macos") {
+                event.keystroke.modifiers.platform
+            } else {
+                cmd_mod
+            };
+            if self.settings.shortcuts.resolve(
+                ShortcutScope::Global,
+                &event.keystroke.key,
+                overlay_primary,
+                alt_mod,
+                shift_mod,
+            ) == Some(ShortcutCommand::OpenQuickUrlOverlay)
+            {
+                self.show_url_overlay = false;
+                self.url_overlay_error = None;
+                self.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let key = event.keystroke.key.as_str();
             let url_input_focused = self
                 .url_overlay_input
@@ -11409,6 +11486,33 @@ impl ConverterAppView {
             return;
         }
 
+        // SwiftUI parity on macOS: Control+D toggles Date Tag while Command+D opens Download URL overlay.
+        #[cfg(target_os = "macos")]
+        if self.active_page == ActivePage::Queue
+            && self.active_sheet.is_none()
+            && event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift
+            && event.keystroke.key.eq_ignore_ascii_case("d")
+        {
+            if self.selected_item_ids.len() > 1 {
+                self.batch_toggle_date_tag_selected(cx);
+            } else if let Some(sel_id) = self.selected_item_id
+                && let Some(item) = self.find_item_mut(sel_id)
+            {
+                item.include_date_tag = !item.include_date_tag;
+                let state = if item.include_date_tag { "On" } else { "Off" };
+                self.status_notice = Some(format!(
+                    "Date tag {state} for {}",
+                    item.file_name()
+                ));
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         let allow_global_shortcut = self.confirm_action.is_none()
             && self.active_sheet.is_none()
             && (cmd_mod
@@ -11426,6 +11530,14 @@ impl ConverterAppView {
             match cmd {
                 ShortcutCommand::OpenFiles => {
                     self.open_add_files_dialog(cx);
+                }
+                ShortcutCommand::ImportCameraCard => {
+                    if self.active_page == ActivePage::CameraCard {
+                        self.active_page = ActivePage::Queue;
+                        cx.notify();
+                    } else {
+                        self.open_camera_card_import(cx);
+                    }
                 }
                 ShortcutCommand::StartOrCancelConversion => {
                     if self.is_converting {
@@ -12796,7 +12908,7 @@ impl ConverterAppView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted)
-                                                    .child("J/K/L: reverse · pause · play  |  I/O: in/out  |  S: screenshot"),
+                                                    .child("J/K/L: scrub  |  I/O: trim  |  C: crop  |  S: snap"),
                                             ),
                                     )
                                     .child(
@@ -15803,7 +15915,8 @@ impl ConverterAppView {
                         ic: AmcIcon,
                         ic_color: Rgba,
                         label: String,
-                        subtitle: &'static str| {
+                        subtitle: &str| {
+            let subtitle_text = subtitle.to_string();
             div()
                 .id(id)
                 .w_full()
@@ -15824,8 +15937,8 @@ impl ConverterAppView {
                         .child(icon(ic, 14.0, ic_color))
                         .child(div().text_xs().text_color(fg).child(label)),
                 )
-                .when(!subtitle.is_empty(), |el| {
-                    el.child(div().text_xs().text_color(muted).child(subtitle))
+                .when(!subtitle_text.is_empty(), |el| {
+                    el.child(div().text_xs().text_color(muted).child(subtitle_text))
                 })
         };
 
@@ -15899,17 +16012,17 @@ impl ConverterAppView {
                     .child(
                         menu_row(
                             "tm-card",
-                            AmcIcon::Camera,
+                            AmcIcon::SdCard,
                             rgb(0x38bdf8),
                             tr(lang, UiKey::HeadingCameraCard).into(),
-                            "XAVC / P2",
+                            &self
+                                .settings
+                                .shortcuts
+                                .binding_for(ShortcutCommand::ImportCameraCard)
+                                .display_label(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_tools_menu = false;
-                            this.close_active_sheet_if_open(cx);
-                            this.sync_camera_card_view(cx);
-                            this.active_page = ActivePage::CameraCard;
-                            cx.notify();
+                            this.open_camera_card_import(cx);
                         })),
                     )
                     .child(div().my_1().child(design::divider_h()))
@@ -18926,7 +19039,7 @@ impl ConverterAppView {
             )
     }
 
-    /// SwiftUI `URLInputOverlay.swift`: fast keyboard-driven URL downloader modal (`Ctrl/Cmd+U`).
+    /// SwiftUI `URLInputOverlay.swift`: fast keyboard-driven URL downloader modal (`Cmd/Ctrl+D`).
     fn render_url_input_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
@@ -21279,6 +21392,23 @@ impl Render for ConverterAppView {
             .on_action(cx.listener(|this, _: &crate::OpenFiles, _, cx| {
                 this.open_add_files_dialog(cx);
             }))
+            .on_action(cx.listener(|this, _: &crate::ImportCameraCard, _, cx| {
+                this.open_camera_card_import(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenDownloadOverlay, window, cx| {
+                this.show_tools_menu = false;
+                if this.active_page == ActivePage::Downloads {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                } else if this.show_url_overlay {
+                    this.show_url_overlay = false;
+                    this.url_overlay_error = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                } else {
+                    this.open_url_overlay(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::OpenSettings, window, cx| {
                 if this.active_page == ActivePage::Settings {
                     this.settings_view
@@ -21370,14 +21500,15 @@ impl Render for ConverterAppView {
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 let list = paths.paths();
-                if list.len() == 1 && is_camera_card_directory(&list[0]) {
+                if list.len() == 1
+                    && (is_camera_card_directory(&list[0])
+                        || (this.active_page == ActivePage::CameraCard && list[0].is_dir()))
+                {
                     let card_dir = list[0].clone();
-                    this.sync_camera_card_view(cx);
+                    this.open_camera_card_import(cx);
                     this.camera_card_view.update(cx, |cv, cx| {
                         cv.scan_folder(card_dir, window, cx);
                     });
-                    this.close_active_sheet_if_open(cx);
-                    this.active_page = ActivePage::CameraCard;
                     cx.notify();
                 } else {
                     this.enqueue_paths(list.to_vec(), cx);
@@ -21571,8 +21702,23 @@ impl Render for ConverterAppView {
                                             )),
                                     ),
                             )
-                            // Capsule 2: Watch Folder (yellow) | Capture (red) | Add Files (blue) | Download URL (teal)
-                            .child(
+                            // Capsule 2: Watch Folder (yellow) | Capture (red) | Add Files (blue) | Memory Card (sky) | Download URL (teal)
+                            .child({
+                                let add_files_sc = self
+                                    .settings
+                                    .shortcuts
+                                    .binding_for(ShortcutCommand::OpenFiles)
+                                    .display_label();
+                                let card_import_sc = self
+                                    .settings
+                                    .shortcuts
+                                    .binding_for(ShortcutCommand::ImportCameraCard)
+                                    .display_label();
+                                let download_sc = self
+                                    .settings
+                                    .shortcuts
+                                    .binding_for(ShortcutCommand::OpenQuickUrlOverlay)
+                                    .display_label();
                                 div()
                                     .px_1()
                                     .py(px(2.0))
@@ -21629,7 +21775,7 @@ impl Render for ConverterAppView {
                                     .child(
                                         capsule_btn("add-files", false)
                                             .tooltip(design::tooltip(format!(
-                                                "{} (Ctrl/Cmd+O)",
+                                                "{} ({add_files_sc})",
                                                 tr(self.settings.app_language, UiKey::ActionAddFiles)
                                             )))
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -21640,14 +21786,33 @@ impl Render for ConverterAppView {
                                     )
                                     .child(
                                         capsule_btn(
+                                            "camera-card-toggle",
+                                            active_page == ActivePage::CameraCard,
+                                        )
+                                        .tooltip(design::tooltip(format!(
+                                            "{} ({card_import_sc})",
+                                            tr(self.settings.app_language, UiKey::HeadingCameraCard)
+                                        )))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.active_page == ActivePage::CameraCard {
+                                                this.active_page = ActivePage::Queue;
+                                                cx.notify();
+                                            } else {
+                                                this.open_camera_card_import(cx);
+                                            }
+                                        }))
+                                        .child(icon(AmcIcon::SdCard, 16.0, rgb(0x38bdf8))),
+                                    )
+                                    .child(
+                                        capsule_btn(
                                             "downloads-toggle",
                                             active_page == ActivePage::Downloads
                                                 || self.show_url_overlay
                                                 || active_downloads > 0,
                                         )
-                                        .tooltip(design::tooltip(
-                                            "Quick download URL overlay (Ctrl/Cmd+U)",
-                                        ))
+                                        .tooltip(design::tooltip(format!(
+                                            "Quick download URL overlay ({download_sc})"
+                                        )))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.show_tools_menu = false;
                                             if this.active_page == ActivePage::Downloads {
@@ -21665,8 +21830,8 @@ impl Render for ConverterAppView {
                                             16.0,
                                             rgb(0x2dd4bf),
                                         )),
-                                    ),
-                            )
+                                    )
+                            })
                             // Capsule 3: Reset All + Clear Queue (matching SwiftUI SCR-20261214-pamr)
                             .child(
                                 div()

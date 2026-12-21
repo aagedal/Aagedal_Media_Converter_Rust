@@ -1,11 +1,13 @@
 use crate::design;
+use crate::icons::{AmcIcon, icon};
 use amc_core::{
     CameraCardKind, CardClipEntry, CardGroupingMode, ExportPreset, MergeClip, MergeCompatibility,
     MergeMode, StreamCopyContainer, TrimPlan, format_duration, preview_card_output_names,
     propose_card_groups, validate_card_name,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, prepare_p2_shot, probe_card_entries, probe_file, scan_camera_card,
+    CancelFlag, MediaBinaries, MountedCardVolume, detect_mounted_camera_cards, prepare_p2_shot,
+    probe_card_entries, probe_file, scan_camera_card,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -92,6 +94,8 @@ pub struct CameraCardImportView {
 
     is_scanning: bool,
     scan_generation: u64,
+    mounted_cards: Vec<MountedCardVolume>,
+    is_refreshing_volumes: bool,
     is_preparing_p2: bool,
     p2_progress: f32,
     p2_status: Option<String>,
@@ -143,6 +147,8 @@ impl CameraCardImportView {
             auto_encode_enabled: false,
             is_scanning: false,
             scan_generation: 0,
+            mounted_cards: Vec::new(),
+            is_refreshing_volumes: false,
             is_preparing_p2: false,
             p2_progress: 0.0,
             p2_status: None,
@@ -157,6 +163,26 @@ impl CameraCardImportView {
     pub fn sync_binaries(&mut self, binaries: MediaBinaries, cx: &mut Context<Self>) {
         self.binaries = binaries;
         cx.notify();
+    }
+
+    pub fn refresh_mounted_cards(&mut self, cx: &mut Context<Self>) {
+        if self.is_refreshing_volumes {
+            return;
+        }
+        self.is_refreshing_volumes = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { detect_mounted_camera_cards() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.mounted_cards = detected;
+                view.is_refreshing_volumes = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn sync_upload_profiles(
@@ -740,6 +766,20 @@ impl Render for CameraCardImportView {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("card-refresh-volumes")
+                                    .ghost()
+                                    .small()
+                                    .disabled(self.is_refreshing_volumes || busy)
+                                    .label(if self.is_refreshing_volumes {
+                                        "Scanning Drives…"
+                                    } else {
+                                        "Refresh Drives"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_mounted_cards(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("card-pick-folder")
                                     .outline()
                                     .small()
@@ -839,6 +879,121 @@ impl Render for CameraCardImportView {
                     .flex()
                     .flex_col()
                     .gap_4()
+                    .when(!self.mounted_cards.is_empty() && !self.is_scanning, |el| {
+                        let cards = self.mounted_cards.clone();
+                        let current_root = self.card_root.clone();
+                        el.child(
+                            div()
+                                .w_full()
+                                .p_3p5()
+                                .rounded(px(12.0))
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme_muted)
+                                                .child(format!(
+                                                    "DETECTED DRIVES & MEMORY CARDS ({})",
+                                                    cards.len()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("Click a card or volume to scan its clips"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .children(cards.into_iter().enumerate().map(|(vidx, vol)| {
+                                            let is_loaded = current_root
+                                                .as_deref()
+                                                .is_some_and(|r| r == vol.path.as_path());
+                                            let vol_path = vol.path.clone();
+                                            let badge = if vol.is_camera_card {
+                                                vol.kind.label()
+                                            } else {
+                                                "Mounted Volume"
+                                            };
+                                            div()
+                                                .id(("mounted-card-vol", vidx))
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(design::radius::MD)
+                                                .bg(if is_loaded {
+                                                    design::chip::BLUE.bg
+                                                } else {
+                                                    design::surface::SUBSURFACE
+                                                })
+                                                .border(design::HAIRLINE)
+                                                .border_color(if is_loaded {
+                                                    design::ring::SELECTED
+                                                } else if vol.is_camera_card {
+                                                    design::chip::SKY.border
+                                                } else {
+                                                    design::ring::SUBTLE
+                                                })
+                                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.scan_folder(vol_path.clone(), window, cx);
+                                                }))
+                                                .child(icon(
+                                                    AmcIcon::SdCard,
+                                                    15.0,
+                                                    if vol.is_camera_card {
+                                                        rgb(0x38bdf8)
+                                                    } else {
+                                                        rgb(0xa1a1aa)
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme_fg)
+                                                                .child(vol.name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(if vol.is_camera_card {
+                                                                    Hsla::from(rgb(0x7dd3fc))
+                                                                } else {
+                                                                    theme_muted
+                                                                })
+                                                                .child(badge),
+                                                        ),
+                                                )
+                                        })),
+                                ),
+                        )
+                    })
                     .when(self.card_root.is_none() && !self.is_scanning, |el| {
                         el.child(
                             div()

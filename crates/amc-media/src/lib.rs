@@ -46,7 +46,8 @@ pub use bmx::{
     rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca, transwrap_mxf, transwrap_mxf_with_mca,
 };
 pub use camera_card::{
-    CameraCardError, CameraCardScanResult, prepare_p2_shot, probe_card_entries, scan_camera_card,
+    CameraCardError, CameraCardScanResult, MountedCardVolume, detect_mounted_camera_cards,
+    detect_mounted_cards_in_roots, prepare_p2_shot, probe_card_entries, scan_camera_card,
 };
 pub use capture::{
     CaptureCapabilities, CaptureCompleted, CaptureError, ScreenCaptureSession, capture_preview_png,
@@ -137,8 +138,9 @@ pub use wav2vec2::{
 };
 pub use waveform::{
     WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
-    extract_waveform_png_for_channel_scaled, extract_waveform_png_for_stream_scaled,
-    extract_waveform_png_with_scale, render_native_waveform_av2, render_native_waveform_video,
+    extract_waveform_png_for_channel_scaled, extract_waveform_png_for_stream_channels,
+    extract_waveform_png_for_stream_scaled, extract_waveform_png_with_scale,
+    render_native_waveform_av2, render_native_waveform_video,
     render_native_waveform_video_with_background,
 };
 pub use ytdlp::{

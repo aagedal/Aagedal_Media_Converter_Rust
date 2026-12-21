@@ -41,6 +41,8 @@ gpui_kit::actions!(
     [
         Quit,
         OpenFiles,
+        ImportCameraCard,
+        OpenDownloadOverlay,
         OpenSettings,
         StartOrCancelConversion,
         ToggleInspector,
@@ -158,6 +160,8 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
                 name: "File".into(),
                 items: vec![
                     MenuItem::action("Add Files…", OpenFiles),
+                    MenuItem::action("Import Memory Card…", ImportCameraCard),
+                    MenuItem::action("Download from URL…", OpenDownloadOverlay),
                     MenuItem::separator(),
                     MenuItem::action("Start / Stop Conversion", StartOrCancelConversion),
                 ],
