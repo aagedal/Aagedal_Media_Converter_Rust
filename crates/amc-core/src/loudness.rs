@@ -79,12 +79,8 @@ pub struct LoudnessConfig {
     pub target_lufs: f64,
     pub target_lra: f64,
     pub target_tp: f64,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub two_pass: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for LoudnessConfig {

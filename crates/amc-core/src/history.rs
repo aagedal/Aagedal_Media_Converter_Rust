@@ -571,15 +571,11 @@ pub struct EncodeHistoryStore {
     #[serde(default)]
     pub in_progress_entries: Vec<EncodeHistoryEntry>,
     /// Whether the previous application session exited cleanly (`true` on clean shutdown).
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub last_session_ended_cleanly: bool,
     /// Number of unexpected/unclean app exits observed across sessions.
     #[serde(default)]
     pub unexpected_exits: usize,
-}
-
-fn default_true_flag() -> bool {
-    true
 }
 
 impl EncodeHistoryStore {

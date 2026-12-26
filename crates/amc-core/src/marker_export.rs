@@ -130,9 +130,7 @@ pub fn export_timeline_markers(
     }
 }
 
-fn is_drop_frame_rate(fps: f64) -> bool {
-    (fps - 29.97).abs() < 0.02 || (fps - 59.94).abs() < 0.04
-}
+use crate::metadata_edit::is_drop_frame_rate;
 
 /// Formats seconds into SMPTE timecode using rounded frame math consistently across both
 /// non-drop-frame (`:`) and drop-frame (`;` for 29.97 / 59.94 fps) rates so EDL source and
@@ -423,12 +421,7 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use crate::xml_escape;
 
 #[cfg(test)]
 mod tests {

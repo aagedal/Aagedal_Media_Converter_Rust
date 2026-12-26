@@ -38,7 +38,7 @@ impl SpecialCharRemovalMode {
 /// (ported from Swift `FileNameSettings.swift` + `FileNameProcessor.swift`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileNameProcessingSettings {
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub replace_spaces_with_underscores: bool,
@@ -48,7 +48,7 @@ pub struct FileNameProcessingSettings {
     pub remove_special_chars: bool,
     #[serde(default)]
     pub special_char_mode: SpecialCharRemovalMode,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub include_preset_suffix: bool,
     #[serde(default = "default_counter_padding")]
     pub counter_padding: u8,
@@ -57,10 +57,6 @@ pub struct FileNameProcessingSettings {
     /// Optional `{date}` token format override (`None` defaults to `YYYY-MM-DD`).
     #[serde(default)]
     pub date_format: Option<crate::settings::CommentDateFormat>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_counter_padding() -> u8 {

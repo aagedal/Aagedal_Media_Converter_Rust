@@ -1,5 +1,6 @@
 use crate::analytics::ffmpeg_supports_filter;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
+use crate::scene_encode::ffmpeg_supports_encoder;
 use amc_core::{
     CropRect, DcpConfig, DcpResolution, FfmpegCommand, FfmpegProgress, ImageSequenceFormat,
     ImfConfig, ImfProfile, MediaAdjustments, Sha1Hasher, SmptePackageAsset, TrimPlan,
@@ -9,22 +10,6 @@ use amc_core::{
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-fn ffmpeg_supports_encoder(ffmpeg_path: &Path, encoder: &str) -> bool {
-    let Ok(out) = std::process::Command::new(ffmpeg_path)
-        .args(["-hide_banner", "-encoders"])
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .any(|line| line.split_whitespace().nth(1) == Some(encoder))
-}
 
 fn mxf_asset_uuid_or_new(path: &Path) -> Uuid {
     amc_core::inspect_mxf_essence(path)

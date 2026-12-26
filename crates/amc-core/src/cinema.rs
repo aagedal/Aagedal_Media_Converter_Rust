@@ -777,12 +777,7 @@ pub struct SmptePackageAsset {
     pub is_packing_list: bool,
 }
 
-fn xml_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use crate::xml_escape;
 
 /// Formats the current UTC wall-clock time as ISO-8601 (`YYYY-MM-DDTHH:MM:SS+00:00`) for SMPTE XML manifests.
 fn current_utc_iso8601() -> String {

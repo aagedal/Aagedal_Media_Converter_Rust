@@ -244,7 +244,7 @@ pub struct WhisperConfig {
     pub translate_to_english: bool,
     pub format: TranscriptFormat,
     /// Enable Silero VAD speech gating to prevent hallucinations during silence/music.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub vad_enabled: bool,
     /// Optional explicit Silero VAD GGML `.bin` model path (falls back to bundled `ggml-silero-v6.2.0.bin`).
     #[serde(default)]
@@ -295,10 +295,6 @@ pub struct WhisperConfig {
 
 fn default_max_line_length() -> usize {
     42
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_vad_threshold() -> f32 {

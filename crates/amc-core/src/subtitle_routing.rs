@@ -160,10 +160,6 @@ fn default_und_language() -> String {
     "und".to_string()
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Origin of a routed output subtitle track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubtitleTrackSource {
@@ -225,10 +221,10 @@ pub struct SubtitleTrackRoute {
     #[serde(default)]
     pub burn_style: SubtitleBurnStyle,
     /// For generated tracks (`TranscribeAudio`/`BitmapOcr`), keep the sidecar `.srt` file next to output.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub keep_sidecar: bool,
     /// For generated tracks (`TranscribeAudio`/`BitmapOcr`), mux the generated track into the encoded output.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub embed_in_output: bool,
 }
 

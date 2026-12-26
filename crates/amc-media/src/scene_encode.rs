@@ -880,16 +880,26 @@ struct VmafChunkScores {
     harmonic: f64,
 }
 
+struct VmafEvalContext<'a> {
+    ffmpeg_path: &'a Path,
+    work_dir: &'a Path,
+    config: &'a SceneEncodeConfig,
+    source_info: &'a SceneSourceInfo,
+    vmaf_threads: usize,
+    cancel: &'a CancelFlag,
+}
+
 fn evaluate_chunk_vmaf(
-    ffmpeg_path: &Path,
+    ctx: &VmafEvalContext<'_>,
     distorted_chunk: &Path,
     ref_chunk: &Path,
-    work_dir: &Path,
-    config: &SceneEncodeConfig,
-    source_info: &SceneSourceInfo,
-    vmaf_threads: usize,
-    cancel: &CancelFlag,
 ) -> Result<VmafChunkScores, SceneEncodeError> {
+    let ffmpeg_path = ctx.ffmpeg_path;
+    let work_dir = ctx.work_dir;
+    let config = ctx.config;
+    let source_info = ctx.source_info;
+    let vmaf_threads = ctx.vmaf_threads;
+    let cancel = ctx.cancel;
     let log_json = work_dir.join("vmaf_probe.json");
     let _ = fs::remove_file(&log_json);
     let args = build_scene_vmaf_args(
@@ -1064,16 +1074,15 @@ fn encode_single_scene(
                 let bitrate_bps = ((encoded_bytes as f64 * 8.0) / dur).round() as u64;
 
                 let vmaf = if config.metric.uses_vmaf() {
-                    Some(evaluate_chunk_vmaf(
+                    let vmaf_ctx = VmafEvalContext {
                         ffmpeg_path,
-                        &probe_out,
-                        &ref_chunk,
-                        work_dir.path(),
+                        work_dir: work_dir.path(),
                         config,
                         source_info,
-                        encoder_threads.clamp(1, 4),
+                        vmaf_threads: encoder_threads.clamp(1, 4),
                         cancel,
-                    )?)
+                    };
+                    Some(evaluate_chunk_vmaf(&vmaf_ctx, &probe_out, &ref_chunk)?)
                 } else {
                     None
                 };
