@@ -115,7 +115,8 @@ pub struct SceneEncodeOutcome {
 // Preflight & Encoder Capability Checks
 // ---------------------------------------------------------------------------
 
-/// Checks whether the FFmpeg binary supports a named video encoder (cached per binary path).
+/// Checks whether the FFmpeg binary supports a named encoder (video, audio, or subtitle),
+/// cached per binary path.
 pub fn ffmpeg_supports_encoder(ffmpeg_path: &Path, encoder_name: &str) -> bool {
     static ENCODER_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, HashSet<String>>>> = OnceLock::new();
     let cache = ENCODER_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -142,7 +143,7 @@ pub fn ffmpeg_supports_encoder(ffmpeg_path: &Path, encoder_name: &str) -> bool {
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let flags = parts.next()?;
-            if flags.len() >= 6 && flags.starts_with('V') {
+            if flags.len() >= 6 && matches!(flags.as_bytes().first(), Some(b'V' | b'A' | b'S')) {
                 parts.next().map(str::to_string)
             } else {
                 None

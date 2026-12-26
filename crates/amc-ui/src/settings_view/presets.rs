@@ -22,37 +22,6 @@ impl SettingsView {
             .filter(|p| p.custom_slot_index().is_some())
             .collect();
 
-        // Compact SwiftUI-style form row: label on left, segmented controls on right
-        let form_row = |label: &'static str, controls: Vec<AnyElement>| {
-            div()
-                .w_full()
-                .py(px(4.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .w(px(164.0))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(controls),
-                )
-        };
-
         // Helper for macOS-style sliding toggle row
         type SettingsToggleFn = Box<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
         let toggle_row = |id: &'static str,
@@ -148,7 +117,8 @@ impl SettingsView {
             "Default (Strip)"
         };
         detail_rows.push(
-            form_row(
+            Self::preset_form_row(
+                fg,
                 "Original Metadata",
                 [
                     (None, global_meta_lbl),
@@ -553,7 +523,8 @@ impl SettingsView {
                                         .flex()
                                         .flex_col()
                                         .gap_2()
-                                        .child(form_row(
+                                        .child(Self::preset_form_row(
+                                            fg,
                                             "Target Standard",
                                             LoudnessTarget::ALL
                                                 .iter()
@@ -603,7 +574,8 @@ impl SettingsView {
                                                 })
                                                 .collect(),
                                         ))
-                                        .child(form_row(
+                                        .child(Self::preset_form_row(
+                                            fg,
                                             "Pass Mode",
                                             vec![
                                                 {

@@ -564,8 +564,9 @@ pub fn validate_timecode(tc: &str) -> bool {
 }
 
 /// Returns `true` for standard NTSC drop-frame rates (`29.97` or `59.94` fps).
+/// Uses tight tolerances (`< 0.015` / `< 0.03`) so integer `30.0` and `60.0` fps remain non-drop-frame.
 pub fn is_drop_frame_rate(fps: f64) -> bool {
-    (fps - 29.97).abs() < 0.05 || (fps - 59.94).abs() < 0.1
+    (fps - 29.97).abs() < 0.015 || (fps - 59.94).abs() < 0.03
 }
 
 /// Nominal integer timebase for SMPTE timecode math (e.g. `29.97 -> 30`, `23.976 -> 24`).
@@ -578,9 +579,9 @@ fn nominal_fps(fps: f64) -> i64 {
 
 /// Drop-frame count skipped at the start of every non-10th minute (`2` for 29.97, `4` for 59.94).
 fn drop_frames_per_minute(fps: f64) -> i64 {
-    if (fps - 59.94).abs() < 0.1 {
+    if (fps - 59.94).abs() < 0.03 {
         4
-    } else if (fps - 29.97).abs() < 0.05 {
+    } else if (fps - 29.97).abs() < 0.015 {
         2
     } else {
         0
@@ -934,5 +935,25 @@ mod tests {
         suppressed.append_ffmpeg_args(&mut sargs);
         assert!(!sargs.iter().any(|a| a.starts_with("title=")));
         assert!(!sargs.iter().any(|a| a.starts_with("comment=")));
+    }
+
+    #[test]
+    fn drop_frame_rate_distinguishes_ntsc_from_integer_rates() {
+        assert!(is_drop_frame_rate(29.97));
+        assert!(is_drop_frame_rate(30000.0 / 1001.0));
+        assert!(is_drop_frame_rate(59.94));
+        assert!(is_drop_frame_rate(60000.0 / 1001.0));
+
+        assert!(!is_drop_frame_rate(23.976));
+        assert!(!is_drop_frame_rate(24.0));
+        assert!(!is_drop_frame_rate(25.0));
+        assert!(!is_drop_frame_rate(30.0));
+        assert!(!is_drop_frame_rate(50.0));
+        assert!(!is_drop_frame_rate(60.0));
+
+        assert_eq!(drop_frames_per_minute(29.97), 2);
+        assert_eq!(drop_frames_per_minute(59.94), 4);
+        assert_eq!(drop_frames_per_minute(30.0), 0);
+        assert_eq!(drop_frames_per_minute(60.0), 0);
     }
 }

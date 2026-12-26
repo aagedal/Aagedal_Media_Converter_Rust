@@ -999,7 +999,7 @@ impl ConverterAppView {
                             "Show Subtitle File in File Manager".into(),
                             false,
                             Box::new(move |_, _, _| {
-                                Self::reveal_path_on_disk(&srt_path);
+                                crate::reveal_path_on_disk(&srt_path);
                             }),
                         ));
                     }
@@ -1019,7 +1019,7 @@ impl ConverterAppView {
                         "Reveal Source in File Manager".into(),
                         false,
                         Box::new(move |_, _, _| {
-                            Self::reveal_path_on_disk(&src_path);
+                            crate::reveal_path_on_disk(&src_path);
                         }),
                     ));
                     if is_done && let Some(out) = out_path {
@@ -1028,7 +1028,7 @@ impl ConverterAppView {
                             "Reveal Output in File Manager".into(),
                             false,
                             Box::new(move |_, _, _| {
-                                Self::reveal_path_on_disk(&out);
+                                crate::reveal_path_on_disk(&out);
                             }),
                         ));
                     }

@@ -337,7 +337,7 @@ impl Render for ConverterAppView {
                                 .find(|g| g.id == gid)
                                 .and_then(|g| g.output_path.as_ref())
                             {
-                                Self::reveal_path_on_disk(path);
+                                crate::reveal_path_on_disk(path);
                             }
                         });
                     }),
@@ -533,7 +533,7 @@ impl Render for ConverterAppView {
                                 .and_then(|g| g.items.iter().find(|i| i.id == cid))
                                 .and_then(|i| i.output_path.as_ref())
                             {
-                                Self::reveal_path_on_disk(path);
+                                crate::reveal_path_on_disk(path);
                             }
                         });
                     }),

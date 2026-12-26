@@ -869,8 +869,14 @@ pub fn execute_conversion_job_with_phase(
         }
         _ => {
             let mute_all = job.audio_routing.as_ref().is_some_and(|r| r.mute_all);
+            let source_known_silent = job
+                .source_metadata
+                .as_ref()
+                .is_some_and(|m| !m.has_audio());
             let measured = if job.loudness.is_enabled()
                 && job.loudness.two_pass
+                && job.image_sequence.is_none()
+                && !source_known_silent
                 && preset_supports_two_pass_loudness(job.preset, mute_all)
             {
                 on_phase(ConversionPhase::LoudnessPass1);
@@ -1243,5 +1249,117 @@ mod tests {
         assert_eq!(job.effective_target(), PathBuf::from("/tmp/out.mp4"));
         let cmd = job.build_ffmpeg_command(None, None).expect("builds h264 command");
         assert!(cmd.args.iter().any(|a| a == "/tmp/out.mp4"));
+    }
+
+    fn sample_job(preset: ExportPreset) -> ConversionJob {
+        ConversionJob {
+            input_path: PathBuf::from("/tmp/in.mov"),
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            preset,
+            options: PresetOptions::default(),
+            trim: TrimPlan::default(),
+            crop: None,
+            adjustments: None,
+            audio_routing: None,
+            subtitle_routing: None,
+            loudness: LoudnessConfig::default(),
+            metadata_edits: None,
+            comment: None,
+            subtitle: None,
+            image_sequence: None,
+            keep_subtitles: false,
+            source_metadata: None,
+            source_url: None,
+            dims: Some((1920, 1080)),
+            duration: Some(10.0),
+            has_audio: true,
+            audio_waveform_av2: false,
+            waveform_background_image: None,
+            dcp_config: None,
+            imf_config: None,
+            recursive_generations: None,
+        }
+    }
+
+    fn sample_tools() -> ConversionExecTools {
+        ConversionExecTools {
+            ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
+            avmenc: None,
+            bmxtranswrap: None,
+            mca_defaults: None,
+        }
+    }
+
+    #[test]
+    fn execute_conversion_job_rejects_image_sequence_for_unsupported_presets() {
+        let seq = ImageSequenceImport {
+            pattern_path: PathBuf::from("/tmp/frames/frame_%04d.png"),
+            start_number: 1,
+            end_number: 24,
+            frame_count: 24,
+            fps: 24,
+            fps_exact: None,
+            has_gaps: false,
+            total_size_bytes: 0,
+            associated_audio_path: None,
+            extension: "png".into(),
+        };
+        let tools = sample_tools();
+        for preset in [
+            ExportPreset::Av2,
+            ExportPreset::Dcp,
+            ExportPreset::Imf,
+            ExportPreset::ImageSequence,
+        ] {
+            let mut job = sample_job(preset);
+            job.image_sequence = Some(seq.clone());
+            let cancel = CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+            let err = execute_conversion_job(&job, &tools, cancel, |_| {})
+                .expect_err("image sequence should be rejected");
+            assert!(
+                matches!(err, ConversionJobError::Failed(ref msg) if msg.contains("Image sequence")),
+                "unexpected error for {preset:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_conversion_job_reports_missing_avmenc_and_precancellation() {
+        let tools = sample_tools();
+
+        // Missing avmenc returns a clear failure before spawning
+        let av2_job = sample_job(ExportPreset::Av2);
+        let err = execute_conversion_job(
+            &av2_job,
+            &tools,
+            CancelFlag::new(std::sync::atomic::AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect_err("missing avmenc must fail");
+        assert!(
+            matches!(err, ConversionJobError::Failed(ref msg) if msg.contains("avmenc")),
+            "unexpected error: {err:?}"
+        );
+
+        // Pre-cancelled job with silent source + 2-pass loudness skips Pass-1 and returns Cancelled
+        let mut silent_meta = MediaMetadata::default();
+        silent_meta.video_streams.push(Default::default());
+        let mut h264_job = sample_job(ExportPreset::H264);
+        h264_job.loudness = LoudnessConfig::for_target(amc_core::LoudnessTarget::EbuR128);
+        h264_job.source_metadata = Some(silent_meta);
+        let mut phases = Vec::new();
+        let err = execute_conversion_job_with_phase(
+            &h264_job,
+            &tools,
+            CancelFlag::new(std::sync::atomic::AtomicBool::new(true)),
+            |ph| phases.push(ph),
+            |_| {},
+        )
+        .expect_err("pre-cancelled job must return Cancelled");
+        assert!(matches!(err, ConversionJobError::Cancelled));
+        assert!(
+            !phases.contains(&ConversionPhase::LoudnessPass1),
+            "silent source must not enter LoudnessPass1"
+        );
     }
 }

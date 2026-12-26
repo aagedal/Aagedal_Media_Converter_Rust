@@ -1897,11 +1897,11 @@ impl ConverterAppView {
                             let _ = tx.send(WorkerUpdate::Progress(prog));
                         },
                     )
-                    .map(|outcome| outcome.output_path)
                 });
 
                 let poll_this = this.clone();
                 let poll_task = cx.spawn(async move |cx| {
+                    let mut current_phase: Option<ConversionPhase> = None;
                     loop {
                         cx.background_executor()
                             .timer(Duration::from_millis(120))
@@ -1915,15 +1915,31 @@ impl ConverterAppView {
                             }
                         }
                         if latest_phase.is_some() || latest_prog.is_some() {
+                            if let Some(ph) = latest_phase {
+                                current_phase = Some(ph);
+                            }
+                            let phase_now = current_phase;
                             let done = latest_prog.as_ref().is_some_and(|p| p.finished);
                             let ok = poll_this.update(cx, |view, cx| {
                                 if let Some(item) = view.find_item_mut(item_id) {
-                                    if matches!(latest_phase, Some(ConversionPhase::LoudnessPass1))
+                                    if let Some(ph) = latest_phase
                                         && latest_prog.is_none()
                                     {
-                                        item.speed_label =
-                                            Some("Pass 1: Measuring LUFS…".to_string());
-                                        item.eta_label = None;
+                                        match ph {
+                                            ConversionPhase::LoudnessPass1 => {
+                                                item.speed_label =
+                                                    Some("Pass 1: Measuring LUFS…".to_string());
+                                                item.eta_label = None;
+                                            }
+                                            ConversionPhase::Encoding => {
+                                                item.speed_label = None;
+                                            }
+                                            ConversionPhase::MxfPostProcess => {
+                                                item.speed_label =
+                                                    Some("Rewrapping MXF…".to_string());
+                                                item.eta_label = None;
+                                            }
+                                        }
                                     }
                                     if let Some(p) = latest_prog {
                                         item.progress = p.fraction;
@@ -1938,7 +1954,10 @@ impl ConverterAppView {
                                             item.recursive_current_generation =
                                                 Some(cur.min(total));
                                         }
-                                        item.speed_label = p.speed_label();
+                                        item.speed_label = p.speed_label().or_else(|| {
+                                            (phase_now == Some(ConversionPhase::MxfPostProcess))
+                                                .then(|| "Rewrapping MXF…".to_string())
+                                        });
                                         item.eta_label = p.eta_label();
                                     }
                                     cx.notify();
@@ -1953,7 +1972,8 @@ impl ConverterAppView {
 
                 let result = worker.await;
                 drop(poll_task);
-                if let Ok(ref final_path) = result {
+                if let Ok(ref job_outcome) = result {
+                    let final_path = &job_outcome.output_path;
                     let reveal_dir = if final_path.is_dir() {
                         Some(final_path.clone())
                     } else {
@@ -1967,8 +1987,8 @@ impl ConverterAppView {
 
                 // Measure output size (potentially recursive for DCP/IMF/ImageSequence dirs) off the UI thread.
                 let measured_output_size = match &result {
-                    Ok(final_path) => {
-                        let p = final_path.clone();
+                    Ok(job_outcome) => {
+                        let p = job_outcome.output_path.clone();
                         cx.background_executor()
                             .spawn(async move { measure_path_bytes(&p) })
                             .await
@@ -1987,7 +2007,19 @@ impl ConverterAppView {
                         .map(|m| m.len())
                         .unwrap_or(0);
                     let (outcome, final_out_opt, err_msg) = match result {
-                        Ok(final_path) => {
+                        Ok(ConversionJobOutcome {
+                            output_path: final_path,
+                            warnings,
+                        }) => {
+                            if !warnings.is_empty() {
+                                for w in &warnings {
+                                    tracing::warn!(
+                                        "Conversion warning for {}: {w}",
+                                        source_path.display()
+                                    );
+                                }
+                                view.status_notice = Some(warnings.join(" · "));
+                            }
                             if let Some(item) = view.find_item_mut(item_id) {
                                 item.status = ConversionStatus::Done;
                                 item.progress = 1.0;
@@ -2229,7 +2261,7 @@ impl ConverterAppView {
                     let reveal = last_completed_output_dir
                         .as_deref()
                         .unwrap_or(&view.settings.output_dir);
-                    Self::reveal_path_on_disk(reveal);
+                    crate::reveal_path_on_disk(reveal);
                 }
                 if !was_cancelled && (any_done || failed_count > 0) {
                     if view.settings.post_conversion.notify_on_complete {
