@@ -1266,8 +1266,10 @@ fn scene_optimize_media_mcp_tool_runs_and_enforces_sandbox() {
         .unwrap();
     assert!(st.success());
 
-    let mut settings = AppSettings::default();
-    settings.mcp_enabled = true;
+    let mut settings = AppSettings {
+        mcp_enabled: true,
+        ..AppSettings::default()
+    };
 
     // 1. Empty approved folders must deny scene_optimize_media
     let denied = handle_request(

@@ -403,17 +403,17 @@ pub struct PostConversionSettings {
     pub generate_metadata_sidecar: bool,
     #[serde(default)]
     pub sidecar_format: MetadataSidecarFormat,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub record_encode_history: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub auto_save_session: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub prevent_sleep_during_conversion: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub notify_on_complete: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub play_sound_on_success: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub play_sound_on_error: bool,
     #[serde(default)]
     pub auto_clear_completed: bool,
@@ -922,7 +922,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub reset_clears_edits: bool,
     /// Show the quick date-tag toggle button on queue cards (Swift 4.8).
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub show_date_tag_button: bool,
     /// New encoding groups default to Merge/Concat mode (mutually exclusive with sequential naming).
     #[serde(default)]
@@ -948,7 +948,7 @@ pub struct AppSettings {
     pub watch_folder_path: Option<PathBuf>,
     #[serde(default)]
     pub watch_folder_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub watch_folder_auto_convert: bool,
     #[serde(default)]
     pub watch_folder_include_subfolders: bool,
@@ -971,7 +971,7 @@ pub struct AppSettings {
     pub ytdlp_cookie_profile: String,
     #[serde(default)]
     pub ytdlp_filename_restriction: YtDlpFilenameRestrictionMode,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub ytdlp_auto_enqueue: bool,
     /// Automatically start encoding queued files after download finishes.
     #[serde(default)]
@@ -980,7 +980,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub ytdlp_auto_upload: bool,
     /// Keep system awake while waiting for scheduled or upcoming live-stream downloads.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub ytdlp_keep_awake_while_waiting: bool,
     /// Record live streams to edit-while-recording growing `.mov` when supported (`yt-dlp-rs`).
     #[serde(default)]
@@ -989,7 +989,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub deno_path_override: Option<PathBuf>,
     /// Prefer native `yt-dlp-rs` for supported sites with automatic fallback to `yt-dlp`.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub prefer_ytdlp_rs: bool,
     /// Preserve source subtitle streams & Matroska font attachments when container supports them.
     #[serde(default)]
@@ -1022,7 +1022,7 @@ pub struct AppSettings {
     pub whisper_format: TranscriptFormat,
     #[serde(default)]
     pub whisper_translate_to_english: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub whisper_vad_enabled: bool,
     #[serde(default)]
     pub silero_vad_model_override: Option<PathBuf>,
@@ -1083,7 +1083,7 @@ pub struct AppSettings {
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: u32,
     /// Ask for confirmation before quitting while an encode is in progress.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub confirm_quit_while_encoding: bool,
     /// Watch-folder file settling time in seconds before auto-importing.
     #[serde(default = "default_watch_settling_secs")]
@@ -1125,7 +1125,7 @@ pub struct AppSettings {
     #[serde(default = "default_vmaf_model")]
     pub analytics_vmaf_model: String,
     /// Master enable toggle for output filename processing rules.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub filename_processing_enabled: bool,
     /// Separate toggle to enable/disable custom filename template without erasing the template string.
     #[serde(default)]
@@ -1137,7 +1137,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub videoloop_mute_by_default: bool,
     /// Show inline metadata comment editor row on queue cards (Swift `showCommentField`).
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub show_comment_field: bool,
     /// Preferred initial timecode display mode in Preview and Fullscreen players.
     #[serde(default)]
@@ -1149,7 +1149,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub ignore_stitch_timecode_trim_offset: bool,
     /// Preserve camera metadata via native trimmed MXF merges (`bmxtranswrap`).
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub native_mxf_trimmed_merge: bool,
     /// Default preset applied to newly created Encoding Groups (`None` = follow queue preset).
     #[serde(default)]
@@ -1167,7 +1167,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub settings_last_synced_utc: Option<u64>,
     /// Automatically check GitHub Releases for newer versions on launch.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub auto_check_updates: bool,
     /// Frequency for automatic update checks.
     #[serde(default)]
@@ -1258,10 +1258,6 @@ fn default_ssimulacra2_max_frames() -> usize {
 
 fn default_vmaf_model() -> String {
     "default".to_string()
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_watch_ledger_retention_days() -> u32 {

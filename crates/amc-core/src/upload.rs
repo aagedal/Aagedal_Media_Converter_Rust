@@ -2,10 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_retry_count() -> u8 {
     2
 }
@@ -565,11 +561,11 @@ impl UploadSidecarKind {
 /// Per-category filter controlling which sibling sidecars are uploaded alongside media files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadSidecarFilter {
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub camera_metadata: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub subtitles: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub clip_markers: bool,
 }
 

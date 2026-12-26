@@ -887,10 +887,6 @@ fn local_utc_offset_secs() -> i64 {
     }
 }
 
-fn reveal_path_in_os(path: &std::path::Path) {
-    crate::reveal_path_on_disk(path);
-}
-
 impl Render for CaptureView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
@@ -1967,7 +1963,7 @@ impl Render for CaptureView {
                                                         let _ = std::fs::create_dir_all(
                                                             &output_dir_for_open,
                                                         );
-                                                        reveal_path_in_os(&output_dir_for_open);
+                                                        crate::reveal_path_on_disk(&output_dir_for_open);
                                                     }),
                                             ),
                                     ),
@@ -2440,7 +2436,7 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .label("Open Folder")
                                                     .on_click(move |_, _, _| {
-                                                        reveal_path_in_os(&path_reveal);
+                                                        crate::reveal_path_on_disk(&path_reveal);
                                                     }),
                                                 ),
                                         )

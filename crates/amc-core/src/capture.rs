@@ -357,7 +357,7 @@ pub struct CaptureSettings {
     pub color_space: CaptureColorSpace,
     #[serde(default)]
     pub audio_codec: CaptureAudioCodec,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub include_system_audio: bool,
     #[serde(default)]
     pub system_audio_device_id: Option<String>,
@@ -371,14 +371,10 @@ pub struct CaptureSettings {
     pub region_mode: bool,
     #[serde(default)]
     pub region: Option<CaptureRegion>,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub auto_enqueue: bool,
     #[serde(default)]
     pub auto_stop_seconds: Option<u64>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for CaptureSettings {

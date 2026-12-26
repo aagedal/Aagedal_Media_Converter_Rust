@@ -267,3 +267,16 @@ pub use ytdlp_router::{
     YtDlpPreviewStream, YtDlpSite, decide_ytdlp_engine, is_private_or_local_url, site_for_url,
     version_is_at_least, ytdlp_leftover_stem,
 };
+
+/// Shared `serde(default = "crate::default_true")` helper used across `amc-core` config structs.
+pub(crate) fn default_true() -> bool {
+    true
+}
+
+/// Shared XML attribute/text escaping helper used by SMPTE package and marker exporters.
+pub(crate) fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}

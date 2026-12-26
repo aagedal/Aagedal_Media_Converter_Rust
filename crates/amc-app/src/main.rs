@@ -1,17 +1,14 @@
 use amc_core::{
-    AppSettings, Av2TrimPlan, CommandExtras, DcpConfig, EncodeHistoryEntry, EncodeHistoryStore,
-    EncodeOutcome, ExportPreset, FfmpegCommandBuilder, ImageSequenceImport, ImfConfig,
-    PresetOptions, QualityMetricTarget, SceneCodec, SceneEncodeConfig, SceneEncodePreset, TrimPlan,
-    detect_image_sequence, format_bytes, local_history_device_identity, now_utc_secs,
-    render_metadata_sidecar, resolve_output_path_with_processing, sidecar_path_for,
+    AppSettings, EncodeOutcome, ExportPreset, ImageSequenceImport, PresetOptions,
+    QualityMetricTarget, SceneCodec, SceneEncodeConfig, SceneEncodePreset, TrimPlan,
+    detect_image_sequence, format_bytes, resolve_output_path_with_processing,
 };
 use amc_media::{
-    CancelFlag, CompletedOutputLedger, MediaBinaries, PowerAssertionGuard, SceneEncodeEvent,
-    analyze_loudness, apply_post_encode_mxf_processing_with_mca_defaults,
-    check_conversion_preflight, is_supported_media_file, preset_supports_two_pass_loudness,
-    probe_with_native_fallback, render_native_waveform_av2, render_native_waveform_video,
-    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export_full,
-    run_imf_package, run_rclone_upload_with_sidecars, run_scene_encode,
+    CancelFlag, CompletedOutputLedger, ConversionExecTools, ConversionJob, ConversionJobError,
+    MediaBinaries, PowerAssertionGuard, SceneEncodeEvent, StandaloneHistoryRecord,
+    build_dcp_config, build_imf_config, check_conversion_preflight, execute_conversion_job,
+    is_supported_media_file, probe_with_native_fallback, record_standalone_encode_outcome,
+    run_rclone_upload_with_sidecars, run_scene_encode, write_metadata_sidecar_if_enabled,
 };
 use amc_ui::CliLaunchOptions;
 use std::ffi::OsString;
@@ -474,65 +471,26 @@ fn record_headless_output(
     elapsed_secs: f64,
 ) {
     let preset_display = preset.resolved_display_name(options);
-    if settings.post_conversion.generate_metadata_sidecar {
-        let sc_path = sidecar_path_for(output, settings.post_conversion.sidecar_format);
-        let content = render_metadata_sidecar(
-            input,
-            output,
-            &preset_display,
-            meta,
-            None,
-            settings.post_conversion.sidecar_format,
-        );
-        let _ = std::fs::write(sc_path, content);
-    }
-    if output.is_file() {
-        CompletedOutputLedger::update_default(|ledger| {
-            ledger.mark_completed(output);
-        });
-    }
-
-    if !settings.post_conversion.record_encode_history {
-        return;
-    }
-    let (device_id, machine_name) = local_history_device_identity();
-    let in_size = if input.is_dir() {
-        amc_media::measure_dir_bytes(input)
-    } else {
-        std::fs::metadata(input).map(|m| m.len()).unwrap_or(0)
-    };
-    let out_size = if output.is_dir() {
-        amc_media::measure_dir_bytes(output)
-    } else {
-        std::fs::metadata(output).map(|m| m.len()).unwrap_or(0)
-    };
-    let mut hist = EncodeHistoryStore::load();
-    hist.record(EncodeHistoryEntry {
-        id: uuid::Uuid::new_v4(),
-        timestamp_utc: now_utc_secs(),
-        source_path: input.to_path_buf(),
-        output_path: Some(output.to_path_buf()),
-        preset_name: preset_display,
+    write_metadata_sidecar_if_enabled(
+        settings.post_conversion.generate_metadata_sidecar,
+        settings.post_conversion.sidecar_format,
+        input,
+        output,
+        &preset_display,
+        meta,
+        None,
+    );
+    record_standalone_encode_outcome(StandaloneHistoryRecord {
+        input_path: input,
+        output_path: Some(output),
+        preset_name: &preset_display,
         outcome: EncodeOutcome::Succeeded,
-        input_size_bytes: in_size,
-        output_size_bytes: out_size,
         media_duration_secs: duration_secs,
         encode_duration_secs: elapsed_secs,
         error_message: None,
-        device_id: Some(device_id),
-        machine_name: Some(machine_name),
-        source_paths: Vec::new(),
-        is_merge: false,
-        package_metadata: None,
-        source_url: None,
-        session_id: None,
-        source_facts: None,
-        recipe: None,
+        record_history: settings.post_conversion.record_encode_history,
+        history_retention_days: settings.history_retention_days,
     });
-    if settings.history_retention_days > 0 {
-        hist.prune_by_retention_days(settings.history_retention_days, now_utc_secs());
-    }
-    let _ = hist.save();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -546,46 +504,22 @@ fn record_headless_failure(
     error_message: String,
     cancelled: bool,
 ) {
-    if !settings.post_conversion.record_encode_history {
-        return;
-    }
-    let (device_id, machine_name) = local_history_device_identity();
-    let in_size = if input.is_dir() {
-        amc_media::measure_dir_bytes(input)
-    } else {
-        std::fs::metadata(input).map(|m| m.len()).unwrap_or(0)
-    };
-    let mut hist = EncodeHistoryStore::load();
-    hist.record(EncodeHistoryEntry {
-        id: uuid::Uuid::new_v4(),
-        timestamp_utc: now_utc_secs(),
-        source_path: input.to_path_buf(),
+    let preset_display = preset.resolved_display_name(options);
+    record_standalone_encode_outcome(StandaloneHistoryRecord {
+        input_path: input,
         output_path: None,
-        preset_name: preset.resolved_display_name(options),
+        preset_name: &preset_display,
         outcome: if cancelled {
             EncodeOutcome::Cancelled
         } else {
             EncodeOutcome::Failed
         },
-        input_size_bytes: in_size,
-        output_size_bytes: 0,
         media_duration_secs: duration_secs,
         encode_duration_secs: elapsed_secs,
         error_message: Some(error_message),
-        device_id: Some(device_id),
-        machine_name: Some(machine_name),
-        source_paths: Vec::new(),
-        is_merge: false,
-        package_metadata: None,
-        source_url: None,
-        session_id: None,
-        source_facts: None,
-        recipe: None,
+        record_history: settings.post_conversion.record_encode_history,
+        history_retention_days: settings.history_retention_days,
     });
-    if settings.history_retention_days > 0 {
-        hist.prune_by_retention_days(settings.history_retention_days, now_utc_secs());
-    }
-    let _ = hist.save();
 }
 
 #[cfg(unix)]
@@ -919,257 +853,52 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             display_target.display()
         );
 
-        let result: Result<PathBuf, String> = match effective_preset {
-            ExportPreset::Av2 => {
-                if image_seq.is_some() {
-                    Err("Image sequence input is not supported directly with headless AV2 preset; encode to a video preset first.".into())
-                } else if let Some(avmenc) = binaries.avmenc.as_deref() {
-                    if is_audio_only && settings.default_waveform_video_enabled {
-                        let wf_cfg = amc_media::native_waveform_config_from_options(&options);
-                        render_native_waveform_av2(
-                            ffmpeg,
-                            avmenc,
-                            input,
-                            &output,
-                            &wf_cfg,
-                            &options.av2,
-                            &TrimPlan::default(),
-                            cancel.clone(),
-                            |_| {},
-                        )
-                        .map(|()| output.clone())
-                        .map_err(|e| e.to_string())
-                    } else {
-                        let geom = amc_media::av2_source_geometry_from_metadata(
-                            meta.as_ref(),
-                            dims,
-                            dur,
-                        );
-                        let av2_meta = meta_edits_opt.as_ref().and_then(|e| {
-                            let tc = e.timecode_override.clone();
-                            (tc.is_some() || e.title.is_some()).then(|| amc_core::MatroskaMetadata {
-                                title: e.title.clone(),
-                                timecode: tc,
-                                ..Default::default()
-                            })
-                        });
-                        run_av2_conversion(
-                            ffmpeg,
-                            avmenc,
-                            input,
-                            &output,
-                            &geom,
-                            Av2TrimPlan { start: 0.0, end: None },
-                            None,
-                            &options.av2,
-                            av2_meta.as_ref(),
-                            cancel.clone(),
-                            |_| {},
-                        )
-                        .map(|()| output.clone())
-                        .map_err(|e| e.to_string())
-                    }
-                } else {
-                    Err("avmenc binary not found (required for AV2 preset)".into())
+        let exec_tools = ConversionExecTools {
+            ffmpeg: ffmpeg.to_path_buf(),
+            avmenc: binaries.avmenc.clone(),
+            bmxtranswrap: binaries.bmxtranswrap.clone(),
+            mca_defaults: Some(settings.avc_intra_mca_defaults.clone()),
+        };
+        let job = ConversionJob {
+            input_path: input.clone(),
+            output_path: output.clone(),
+            preset: effective_preset,
+            options: options.clone(),
+            trim: TrimPlan::default(),
+            crop: None,
+            adjustments: None,
+            audio_routing: audio_routing_opt,
+            subtitle_routing: None,
+            loudness: options.loudness.clone(),
+            metadata_edits: meta_edits_opt,
+            comment: None,
+            subtitle: None,
+            image_sequence: image_seq.clone(),
+            keep_subtitles: settings.keep_subtitles,
+            source_metadata: meta.clone(),
+            source_url: None,
+            dims,
+            duration: dur,
+            has_audio,
+            audio_waveform_av2: is_audio_only && settings.default_waveform_video_enabled,
+            waveform_background_image: None,
+            dcp_config: (effective_preset == ExportPreset::Dcp).then(|| {
+                build_dcp_config(&options, &settings.package_metadata, None, input)
+            }),
+            imf_config: (effective_preset == ExportPreset::Imf).then(|| {
+                build_imf_config(&options, &settings.package_metadata, None, input)
+            }),
+            recursive_generations: None,
+        };
+        let result: Result<PathBuf, String> = match execute_conversion_job(&job, &exec_tools, cancel.clone(), |_| {}) {
+            Ok(outcome) => {
+                for w in outcome.warnings {
+                    eprintln!("Warning: {w}");
                 }
+                Ok(outcome.output_path)
             }
-            ExportPreset::Dcp => {
-                if image_seq.is_some() {
-                    Err("Image sequence input is not supported directly with headless DCP preset; encode to a video preset first.".into())
-                } else {
-                    let resolved = settings.package_metadata.resolve_dcp_metadata(None, input);
-                    run_dcp_package(
-                        ffmpeg,
-                        input,
-                        &display_target,
-                        &DcpConfig {
-                            resolution: options.dcp_resolution,
-                            fps: options.dcp_fps,
-                            max_bitrate_mbps: options.dcp_max_bitrate_mbps,
-                            content_title: resolved.content_title,
-                            content_kind: resolved.content_kind.as_str().to_string(),
-                            issuer: settings.package_metadata.issuer.clone(),
-                            annotation: resolved.annotation,
-                            rating_label: resolved.rating_label,
-                            audio_language: resolved.audio_language,
-                            keep_intermediate_files: options.dcp_keep_intermediate_files,
-                        },
-                        &TrimPlan::default(),
-                        has_audio,
-                        dur,
-                        cancel.clone(),
-                        |_| {},
-                    )
-                    .map_err(|e| e.to_string())
-                }
-            }
-            ExportPreset::Imf => {
-                if image_seq.is_some() {
-                    Err("Image sequence input is not supported directly with headless IMF preset; encode to a video preset first.".into())
-                } else {
-                    let resolved = settings.package_metadata.resolve_imf_metadata(None, input);
-                    run_imf_package(
-                        ffmpeg,
-                        input,
-                        &display_target,
-                        &ImfConfig {
-                            profile: options.imf_profile,
-                            content_title: resolved.content_title,
-                            content_kind: resolved.content_kind.as_str().to_string(),
-                            issuer: settings.package_metadata.issuer.clone(),
-                            annotation: resolved.annotation,
-                            audio_language: resolved.audio_language,
-                            keep_intermediate_files: options.imf_keep_intermediate_files,
-                        },
-                        &TrimPlan::default(),
-                        has_audio,
-                        dur,
-                        cancel.clone(),
-                        |_| {},
-                    )
-                    .map_err(|e| e.to_string())
-                }
-            }
-            ExportPreset::ImageSequence => {
-                if image_seq.is_some() {
-                    Err("Image sequence input is not supported directly with headless Image Sequence preset; encode to a video preset first.".into())
-                } else {
-                    run_image_sequence_export_full(
-                        ffmpeg,
-                        input,
-                        &display_target,
-                        options.image_sequence_format,
-                        options.image_sequence_jpeg_quality,
-                        options.image_sequence_padding,
-                        &TrimPlan::default(),
-                        None,
-                        None,
-                        dur,
-                        cancel.clone(),
-                        |_| {},
-                    )
-                    .map_err(|e| e.to_string())
-                }
-            }
-            ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
-                let wf_cfg = amc_media::native_waveform_config_from_options(&options);
-                render_native_waveform_video(
-                    ffmpeg,
-                    input,
-                    &output,
-                    &wf_cfg,
-                    &TrimPlan::default(),
-                    cancel.clone(),
-                    |_| {},
-                )
-                .map(|()| output.clone())
-                .map_err(|e| e.to_string())
-            }
-            _ => {
-                let measured_res: Result<Option<amc_core::LoudnessMeasurement>, String> =
-                    if options.loudness.is_enabled()
-                        && options.loudness.two_pass
-                        && preset_supports_two_pass_loudness(effective_preset, false)
-                    {
-                        match analyze_loudness(
-                            ffmpeg,
-                            input,
-                            &options.loudness,
-                            None,
-                            cancel.clone(),
-                        ) {
-                            Ok(m) => Ok(Some(m)),
-                            Err(amc_media::AnalyticsError::Cancelled) => {
-                                Err("Conversion cancelled".into())
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "Warning: pass-1 loudness analysis failed ({err}); falling back to single-pass."
-                                );
-                                Ok(None)
-                            }
-                        }
-                    } else {
-                        Ok(None)
-                    };
-
-                measured_res.and_then(|measured| {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err("Conversion cancelled".into());
-                    }
-                    let c = FfmpegCommandBuilder::build_with_extras(
-                        input,
-                        &output,
-                        effective_preset,
-                        &options,
-                        &TrimPlan::default(),
-                        &CommandExtras {
-                            audio_routing: audio_routing_opt.as_ref(),
-                            metadata_edits: meta_edits_opt.as_ref(),
-                            image_sequence: image_seq.as_ref(),
-                            loudness: Some(&options.loudness),
-                            loudness_measurement: measured.as_ref(),
-                            keep_subtitles: settings.keep_subtitles,
-                            source_metadata: meta.as_ref(),
-                            source_subtitle_codecs: meta
-                                .as_ref()
-                                .map(|m| {
-                                    m.subtitle_streams
-                                        .iter()
-                                        .filter_map(|s| s.codec.clone())
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
-                            source_attachment_count: meta
-                                .as_ref()
-                                .map(|m| m.ffmpeg_attachment_stream_count())
-                                .filter(|&n| n > 0),
-                            source_fps,
-                            ..Default::default()
-                        },
-                        dims,
-                        dur,
-                    )
-                    .map_err(|e| e.to_string())?;
-
-                    run_conversion(ffmpeg, &c, cancel.clone(), |_| {})
-                        .map_err(|e| e.to_string())?;
-                    let mut final_out = output.clone();
-                    let tc_override = meta_edits_opt
-                        .as_ref()
-                        .and_then(|e| e.timecode_override.as_deref());
-                    match apply_post_encode_mxf_processing_with_mca_defaults(
-                        Some(ffmpeg),
-                        binaries.bmxtranswrap.as_deref(),
-                        effective_preset,
-                        &options,
-                        &final_out,
-                        meta.as_ref(),
-                        audio_routing_opt.as_ref(),
-                        Some(&settings.avc_intra_mca_defaults),
-                        tc_override,
-                        None,
-                        cancel.clone(),
-                        |_| {},
-                    ) {
-                        Ok(mxf_res) => {
-                            final_out = mxf_res.output_path;
-                        }
-                        Err(amc_media::BmxError::Cancelled) => {
-                            return Err("Conversion cancelled".into());
-                        }
-                        Err(err) if options.mxf_wrapper != amc_core::MxfWrapperMode::AutoBmx => {
-                            return Err(format!("MXF post-processing failed: {err}"));
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "Warning: BMX post-processing failed ({err}); keeping FFmpeg MXF output."
-                            );
-                        }
-                    }
-                    Ok(final_out)
-                })
-            }
+            Err(ConversionJobError::Cancelled) => Err("Conversion cancelled".into()),
+            Err(ConversionJobError::Failed(msg)) => Err(msg),
         };
 
         match result {
@@ -1399,7 +1128,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "amc-app-seq-dedup-test-{}-{}",
             std::process::id(),
-            now_utc_secs()
+            amc_core::now_utc_secs()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

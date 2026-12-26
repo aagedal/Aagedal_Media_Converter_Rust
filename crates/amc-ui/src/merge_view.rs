@@ -1942,10 +1942,6 @@ fn nearest_merge_fps(fps: f64) -> u32 {
         .unwrap_or(25)
 }
 
-fn reveal_path_in_os(path: &std::path::Path) {
-    crate::reveal_path_on_disk(path);
-}
-
 impl Render for MergeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
@@ -2305,7 +2301,7 @@ impl Render for MergeView {
                                         .xsmall()
                                         .label("Open Folder")
                                         .on_click(move |_, _, _| {
-                                            reveal_path_in_os(&path_for_reveal);
+                                            crate::reveal_path_on_disk(&path_for_reveal);
                                         }),
                                 )
                                 .child(

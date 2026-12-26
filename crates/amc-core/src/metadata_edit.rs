@@ -139,10 +139,6 @@ impl TimecodeMode {
     }
 }
 
-fn default_true_meta() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataEdits {
     pub title: Option<String>,
@@ -155,7 +151,7 @@ pub struct MetadataEdits {
     pub genre: Option<String>,
     pub creation_time: Option<String>,
     /// Master toggle for writing edited text tags (Swift `MetadataEditorSettings.writeEditedMetadata`).
-    #[serde(default = "default_true_meta")]
+    #[serde(default = "crate::default_true")]
     pub write_edited_metadata: bool,
     /// Per-field write overrides (`Some(true)` = write even if empty to clear; `Some(false)` = preserve source; `None` = write if non-empty).
     #[serde(default)]
