@@ -15,7 +15,7 @@ use crate::av2::read_system_memory_snapshot;
 use crate::binaries::MediaBinaries;
 use crate::converter::{CancelFlag, spawn_cancel_watchdog, wait_child_cancellable};
 use amc_core::{
-    CrfSearchDecision, CrfSearchState, HdrColorParams, QualityAggregation, QualityMetricTarget,
+    CrfSearchDecision, CrfSearchState, HdrColorParams, QualityAggregation,
     SceneClassification, SceneEncodeConfig, SceneOptimizationStats, SceneProbePoint, SceneResult,
     SceneSegment, SceneSourceInfo, aggregate_frame_scores, build_scene_concat_mux_args,
     build_scene_encode_args, build_scene_extract_args, build_scene_vmaf_args,

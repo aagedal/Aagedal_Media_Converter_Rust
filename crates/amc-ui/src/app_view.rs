@@ -14,6 +14,7 @@ use crate::metadata_view::{
 };
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
 use crate::queue_card::{QueueCardCallbacks, render_queue_card};
+use crate::scene_encode_view::{SceneEncodeView, SceneEncodeViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
 use crate::upload_view::{UploadEvent, UploadView};
@@ -106,6 +107,7 @@ enum ActivePage {
     CameraCard,
     Capture,
     Merge,
+    SceneOptimize,
     Analytics,
     Transcribe,
     Upload,
@@ -354,6 +356,7 @@ pub struct ConverterAppView {
     capture_view: Entity<CaptureView>,
     analytics_view: Entity<AnalyticsView>,
     merge_view: Entity<MergeView>,
+    scene_encode_view: Entity<SceneEncodeView>,
     transcription_view: Entity<TranscriptionView>,
     upload_view: Entity<UploadView>,
     settings_view: Entity<SettingsView>,
@@ -1697,6 +1700,9 @@ impl ConverterAppView {
             );
             mv
         });
+        let scene_encode_view = cx.new(|_| {
+            SceneEncodeView::new(binaries.clone(), Some(settings.output_dir.clone()))
+        });
         let whisper_cfg = WhisperConfig {
             model: settings.whisper_model,
             model_path: settings.whisper_model_path.clone(),
@@ -2096,6 +2102,79 @@ impl ConverterAppView {
                         this.active_page = ActivePage::Queue;
                         cx.notify();
                     }
+                }
+            },
+        );
+
+        let scene_encode_sub = cx.subscribe(
+            &scene_encode_view,
+            |this, _, event: &SceneEncodeViewEvent, cx| match event {
+                SceneEncodeViewEvent::RequestImportFromQueue => {
+                    let paths: Vec<PathBuf> = this
+                        .items
+                        .iter()
+                        .chain(this.groups.iter().flat_map(|g| g.items.iter()))
+                        .map(|i| i.source_path.clone())
+                        .collect();
+                    this.scene_encode_view
+                        .update(cx, |sv, cx| sv.add_paths(paths, cx));
+                }
+                SceneEncodeViewEvent::OpenInAnalytics {
+                    source_path,
+                    output_path,
+                } => {
+                    let src = source_path.clone();
+                    let out = output_path.clone();
+                    this.open_analytics_for_item(None, cx);
+                    this.analytics_view
+                        .update(cx, |av, cx| av.load_quality_pair(src, out, cx));
+                }
+                SceneEncodeViewEvent::RevealPath(path) => {
+                    crate::reveal_path_on_disk(path);
+                }
+                SceneEncodeViewEvent::CompletedMovie {
+                    source_path,
+                    output_path,
+                    codec_label,
+                    media_duration_secs,
+                    encode_duration_secs,
+                } => {
+                    let input_size_bytes = std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
+                    let output_size_bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+                    let (dev_id, host) = local_history_device_identity();
+                    this.encode_history.record(EncodeHistoryEntry {
+                        id: uuid::Uuid::new_v4(),
+                        timestamp_utc: now_utc_secs(),
+                        source_path: source_path.clone(),
+                        output_path: Some(output_path.clone()),
+                        preset_name: codec_label.clone(),
+                        outcome: EncodeOutcome::Succeeded,
+                        input_size_bytes,
+                        output_size_bytes,
+                        media_duration_secs: *media_duration_secs,
+                        encode_duration_secs: *encode_duration_secs,
+                        error_message: None,
+                        device_id: Some(dev_id),
+                        machine_name: Some(host),
+                        source_paths: vec![source_path.clone()],
+                        is_merge: false,
+                        package_metadata: None,
+                        source_url: None,
+                        session_id: Some(this.app_session_id),
+                        source_facts: None,
+                        recipe: None,
+                    });
+                    let _ = this.encode_history.save();
+                    this.sync_history_view(cx);
+                    if output_path.is_file() {
+                        amc_media::CompletedOutputLedger::update_default(|ledger| {
+                            ledger.mark_completed(output_path);
+                        });
+                    }
+                }
+                SceneEncodeViewEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
                 }
             },
         );
@@ -3278,6 +3357,7 @@ impl ConverterAppView {
             capture_view,
             analytics_view,
             merge_view,
+            scene_encode_view,
             transcription_view,
             upload_view,
             settings_view,
@@ -3334,6 +3414,7 @@ impl ConverterAppView {
                 mpv_sub,
                 settings_sub,
                 analytics_sub,
+                scene_encode_sub,
                 merge_sub,
                 camera_card_sub,
                 capture_sub,
@@ -11185,18 +11266,27 @@ impl ConverterAppView {
     /// to kill child processes (`ffmpeg`/`avmenc`/`bmxtranswrap`) and discard partial files before
     /// terminating the application.
     pub fn cancel_and_quit(&mut self, cx: &mut Context<Self>) {
-        if !self.is_converting {
+        let scene_running = self.scene_encode_view.read(cx).is_running();
+        if !self.is_converting && !scene_running {
             cx.quit();
             return;
         }
-        self.cancel_conversion(cx);
+        if self.is_converting {
+            self.cancel_conversion(cx);
+        }
+        if scene_running {
+            self.scene_encode_view
+                .update(cx, |sv, cx| sv.cancel_active(cx));
+        }
         cx.spawn(async move |this, cx| {
             for _ in 0..20 {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
                 let still_running = this
-                    .update(cx, |v, _| v.is_converting)
+                    .update(cx, |v, cx| {
+                        v.is_converting || v.scene_encode_view.read(cx).is_running()
+                    })
                     .unwrap_or(false);
                 if !still_running {
                     break;
@@ -11208,7 +11298,8 @@ impl ConverterAppView {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
-        if self.is_converting && self.settings.confirm_quit_while_encoding {
+        let busy = self.is_converting || self.scene_encode_view.read(cx).is_running();
+        if busy && self.settings.confirm_quit_while_encoding {
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
         } else {
@@ -11219,13 +11310,18 @@ impl ConverterAppView {
     /// Called from GPUI's `on_window_should_close` so clicking the red close button / `X`
     /// honors `confirm_quit_while_encoding` identically to `Cmd/Ctrl+Q`.
     pub fn should_block_window_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.is_converting && self.settings.confirm_quit_while_encoding {
+        let busy = self.is_converting || self.scene_encode_view.read(cx).is_running();
+        if busy && self.settings.confirm_quit_while_encoding {
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
             true
         } else {
             if self.is_converting {
                 self.cancel_conversion(cx);
+            }
+            if self.scene_encode_view.read(cx).is_running() {
+                self.scene_encode_view
+                    .update(cx, |sv, cx| sv.cancel_active(cx));
             }
             false
         }
@@ -16280,6 +16376,25 @@ impl ConverterAppView {
                                 this.sync_merge_clips_from_queue(cx);
                             }
                             this.active_page = ActivePage::Merge;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        menu_row(
+                            "tm-scene-optimize",
+                            AmcIcon::Sparkles,
+                            rgb(0x34d399),
+                            "Scene Optimizer".into(),
+                            "VMAF / SSIM2",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_tools_menu = false;
+                            let bins = this.binaries.clone();
+                            let out_dir = this.settings.output_dir.clone();
+                            this.scene_encode_view.update(cx, |sv, cx| {
+                                sv.sync_config(bins, Some(out_dir), cx);
+                            });
+                            this.active_page = ActivePage::SceneOptimize;
                             cx.notify();
                         })),
                     )
@@ -22250,6 +22365,9 @@ impl Render for ConverterAppView {
                     })
                     .when(active_page == ActivePage::Merge, |el| {
                         el.child(self.merge_view.clone())
+                    })
+                    .when(active_page == ActivePage::SceneOptimize, |el| {
+                        el.child(self.scene_encode_view.clone())
                     })
                     .when(active_page == ActivePage::Analytics, |el| {
                         el.child(self.analytics_view.clone())

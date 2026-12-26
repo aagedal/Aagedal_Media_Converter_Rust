@@ -15,6 +15,7 @@ pub mod metadata_view;
 pub mod mpv_preview;
 pub mod player_core;
 pub mod queue_card;
+pub mod scene_encode_view;
 pub mod settings_view;
 pub mod transcription_view;
 pub mod upload_view;
