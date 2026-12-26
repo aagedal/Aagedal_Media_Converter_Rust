@@ -37,7 +37,7 @@ fn handles_mcp_initialize_tools_list_probe_and_convert() {
     )
     .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 53);
+    assert_eq!(tools.len(), 54);
     // Every array property in every MCP tool schema must declare `items` for strict JSON Schema validators
     for tool in tools {
         if let Some(props) = tool["inputSchema"]["properties"].as_object() {
@@ -1219,4 +1219,104 @@ fn rejects_split_to_mono_filter_injection_and_invalid_ocr_language() {
     assert!(!amc_media::is_valid_tesseract_language("../evil+eng"));
     assert!(!amc_media::is_valid_tesseract_language("eng/../../foo"));
     assert!(!amc_media::is_valid_tesseract_language("-l"));
+}
+
+#[test]
+fn scene_optimize_media_mcp_tool_runs_and_enforces_sandbox() {
+    let bins = MediaBinaries::discover();
+    let Some(ffmpeg) = bins.ffmpeg.as_deref() else {
+        return;
+    };
+    if !amc_media::ffmpeg_supports_filter(ffmpeg, "libvmaf")
+        || !amc_media::ffmpeg_supports_filter(ffmpeg, "scdet")
+        || !amc_media::ffmpeg_supports_encoder(ffmpeg, "libx264")
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("mcp_scene_src.mkv");
+    let st = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:s=160x96:r=24:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x96:r=24:d=2",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[vout]",
+            "-map",
+            "[vout]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let mut settings = AppSettings::default();
+    settings.mcp_enabled = true;
+
+    // 1. Empty approved folders must deny scene_optimize_media
+    let denied = handle_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 90,
+            "method": "tools/call",
+            "params": {
+                "name": "scene_optimize_media",
+                "arguments": { "input_path": src.to_string_lossy() }
+            }
+        }),
+        &settings,
+        &bins,
+    )
+    .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+
+    // 2. Approved folder succeeds and returns stats + scenes
+    settings.mcp_approved_folders = vec![dir.path().to_path_buf()];
+    settings.output_dir = dir.path().to_path_buf();
+    let ok = handle_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "scene_optimize_media",
+                "arguments": {
+                    "input_path": src.to_string_lossy(),
+                    "output_dir": dir.path().to_string_lossy(),
+                    "preset": "h264",
+                    "container": "mkv",
+                    "vmaf_target": 92.0,
+                    "probe_preset": "ultrafast",
+                    "final_preset": "ultrafast",
+                    "max_probes": 3,
+                    "overwrite": true
+                }
+            }
+        }),
+        &settings,
+        &bins,
+    )
+    .unwrap();
+    assert_eq!(ok["result"]["isError"], false, "unexpected error: {ok:?}");
+    let payload: Value =
+        serde_json::from_str(ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["status"], "done");
+    assert!(Path::new(payload["output_path"].as_str().unwrap()).is_file());
+    assert!(payload["stats"]["completed_scenes"].as_u64().unwrap() >= 2);
 }

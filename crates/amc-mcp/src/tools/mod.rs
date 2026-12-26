@@ -84,6 +84,9 @@ pub(crate) fn dispatch_tool(
         "embed_subtitles" => workflows::handle_embed_subtitles(args, binaries, cancel),
         "list_rclone_remotes" => workflows::handle_list_rclone_remotes(binaries),
         "upload_rclone" => workflows::handle_upload_rclone(args, settings, binaries, cancel),
+        "scene_optimize_media" => {
+            workflows::handle_scene_optimize_media(args, settings, binaries, cancel)
+        }
 
         other => Err(format!("Unknown tool: {other}")),
     }

@@ -1608,7 +1608,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use amc_core::{SceneAudioPolicy, SceneCodec, SceneContainer};
+    use amc_core::{QualityMetricTarget, SceneAudioPolicy, SceneCodec, SceneContainer};
     use std::sync::atomic::AtomicBool;
 
     fn count_video_frames(ffprobe: &Path, path: &Path) -> u64 {
