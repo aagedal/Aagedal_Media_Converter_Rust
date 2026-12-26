@@ -50,7 +50,8 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, ConversionError, ConversionExecTools, ConversionJob, ConversionJobError,
-    ConversionPhase, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions, PowerAssertionGuard,
+    ConversionJobOutcome, ConversionPhase, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions,
+    PowerAssertionGuard,
     QualityMetricsSelection, SubtitleEmbedTrack, WatchFolderScanner, WatchPollOptions,
     apply_preview_cache_policy, build_dcp_config, build_imf_config, capture_frame_screenshot,
     check_conversion_preflight, embed_subtitle_into_video, embed_subtitles_into_video,
@@ -727,10 +728,6 @@ impl ConverterAppView {
             format!("Restored {} item(s) from last session.", added_ids.len())
         });
         cx.notify();
-    }
-
-    fn reveal_path_on_disk(path: &std::path::Path) {
-        crate::reveal_path_on_disk(path);
     }
 
     fn open_settings_tab(

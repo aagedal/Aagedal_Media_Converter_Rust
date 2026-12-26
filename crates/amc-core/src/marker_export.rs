@@ -605,4 +605,25 @@ mod tests {
         );
         assert!(dirty_edl.contains("|M:Note / with / pipes and newline |D:1"));
     }
+
+    #[test]
+    fn edl_treats_30fps_and_60fps_as_non_drop_frame() {
+        let clips = sample_clips();
+        for fps in [30.0, 60.0] {
+            let edl = export_timeline_markers(
+                &clips,
+                &[],
+                MergeTransition::Cut,
+                "INT_FPS",
+                fps,
+                MarkerExportFormat::Cmx3600Edl,
+            );
+            assert!(
+                edl.contains("FCM: NON-DROP FRAME\r\n"),
+                "expected NON-DROP FRAME for {fps}fps, got:\n{edl}"
+            );
+            assert_eq!(format_edl_timecode(60.0, fps), "00:01:00:00");
+        }
+        assert_eq!(format_edl_timecode(3600.0 / 59.94, 59.94), "00:01:00;04");
+    }
 }

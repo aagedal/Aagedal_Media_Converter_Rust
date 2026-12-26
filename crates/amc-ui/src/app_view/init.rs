@@ -1599,7 +1599,7 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 HistoryEvent::RevealPath(path) => {
-                    Self::reveal_path_on_disk(path);
+                    crate::reveal_path_on_disk(path);
                 }
                 HistoryEvent::RelinkSourcePaths(pairs) => {
                     let mut total_updated = 0usize;
