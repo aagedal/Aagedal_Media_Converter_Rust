@@ -790,6 +790,36 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "scene_optimize_media",
+            "description": "Per-scene quality-targeted encoding (Netflix Dynamic Optimizer / Av1an style): detects scene cuts, probes each shot against VMAF and/or SSIMULACRA2 to pick the optimal per-shot CRF, encodes scenes in parallel with crash-safe recovery, remuxes audio/subtitles/chapters, and returns detailed per-shot optimization statistics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string", "description": "Absolute path to the source video file." },
+                    "output_dir": { "type": "string", "description": "Optional output directory." },
+                    "output_path": { "type": "string", "description": "Optional explicit output file path." },
+                    "preset": { "type": "string", "description": "Optional preset: archival, balanced, compact, hevc, or h264." },
+                    "codec": { "type": "string", "description": "Optional encoder override: svtav1, x265, or x264." },
+                    "container": { "type": "string", "description": "Optional container override: mkv or mp4." },
+                    "vmaf_target": { "type": "number", "description": "Optional VMAF target score (50..99.5)." },
+                    "ssimulacra2_target": { "type": "number", "description": "Optional SSIMULACRA2 target score (20..95). Specify both vmaf_target and ssimulacra2_target for dual-metric mode." },
+                    "aggregation": { "type": "string", "description": "Score pooling mode: p5 (default), hmean, mean, or min." },
+                    "crf_min": { "type": "integer", "description": "Minimum CRF guardrail." },
+                    "crf_max": { "type": "integer", "description": "Maximum CRF guardrail." },
+                    "reference_crf": { "type": "integer", "description": "Constant-CRF baseline for Probe 1 and A/B savings statistics." },
+                    "probe_preset": { "type": "string", "description": "Fast encoder preset used during probing." },
+                    "final_preset": { "type": "string", "description": "Final quality encoder preset." },
+                    "max_probes": { "type": "integer", "description": "Maximum probes per scene (1..8)." },
+                    "film_grain": { "type": "integer", "description": "SVT-AV1 film-grain synthesis (0..50, applied on final pass only)." },
+                    "preserve_hdr10": { "type": "boolean", "description": "Preserve HDR10 color & mastering display metadata across chunks (default true)." },
+                    "vmaf_model": { "type": "string", "description": "VMAF model mode: auto (default), standard, neg, or 4k." },
+                    "max_workers": { "type": "integer", "description": "Max concurrent scene workers (0 = auto RAM-bounded)." },
+                    "overwrite": { "type": "boolean", "description": "Overwrite output file if it already exists." }
+                },
+                "required": ["input_path"]
+            }
         }
     ])
 }

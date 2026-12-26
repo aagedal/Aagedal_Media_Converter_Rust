@@ -13,6 +13,7 @@ pub mod merge;
 pub mod mpv;
 pub mod pipeline;
 pub mod probe;
+pub mod scene_encode;
 pub mod screenshot;
 pub mod subtitle_ocr;
 pub mod system;
@@ -88,6 +89,11 @@ pub use pipeline::{
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, extract_container_attachment,
     probe_file, probe_file_native, probe_file_with_bmx,
+};
+pub use scene_encode::{
+    SceneEncodeError, SceneEncodeEvent, SceneEncodeOutcome, SceneRecoveryStore,
+    check_scene_encode_preflight, detect_scene_cuts_with_progress, ffmpeg_supports_encoder,
+    probe_source_for_scene_encode, run_scene_encode, run_scene_encode_with_recovery_root,
 };
 pub use screenshot::{
     ScreenshotError, build_pinned_channel_pan_filter, capture_frame_screenshot,

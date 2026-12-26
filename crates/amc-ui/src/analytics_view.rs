@@ -294,6 +294,21 @@ impl AnalyticsView {
         cx.notify();
     }
 
+    pub fn load_quality_pair(
+        &mut self,
+        reference: PathBuf,
+        distorted: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_active_job();
+        self.custom_file_path = Some(reference.clone());
+        self.quality_ref_override = Some(reference);
+        self.quality_dist_override = Some(distorted);
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_results();
+        cx.notify();
+    }
+
     pub fn sync_from_app(
         &mut self,
         binaries: MediaBinaries,

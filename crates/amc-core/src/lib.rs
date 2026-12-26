@@ -28,6 +28,7 @@ pub mod mxf_broadcast;
 pub mod preset;
 pub mod progress;
 pub mod queue;
+pub mod scene_encode;
 pub mod screenshot;
 pub mod settings;
 pub mod shortcuts;
@@ -217,6 +218,16 @@ pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, pars
 pub use queue::{
     ConversionStatus, FollowUpStatus, QueueDownloadState, QueueItem, QueueItemId,
     QueueQuickFileKind, QueueState,
+};
+pub use scene_encode::{
+    CrfHistogramBin, CrfSearchDecision, CrfSearchState, CrfSelection, HdrColorParams,
+    QualityAggregation, QualityMetricTarget, SceneAudioPolicy, SceneBatchItem, SceneBatchStatus,
+    SceneClassification, SceneCodec, SceneContainer, SceneEncodeConfig, SceneEncodePreset,
+    SceneOptimizationStats, SceneProbePoint, SceneResult, SceneSegment, SceneSourceInfo,
+    VmafModelMode, aggregate_frame_scores, build_scene_concat_mux_args, build_scene_encode_args,
+    build_scene_extract_args, build_scene_vmaf_args, compute_scene_optimization_stats,
+    format_scene_stats_csv, format_scene_stats_markdown, plan_scenes_from_cuts,
+    recommended_scene_workers, score_harmonic_mean, score_percentile,
 };
 pub use screenshot::{
     AudioMeterSample, AudioMeterTrack, MAX_METER_CHANNELS, METER_FLOOR_DB, ScreenshotAlphaHandling,

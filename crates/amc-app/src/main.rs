@@ -1,16 +1,17 @@
 use amc_core::{
     AppSettings, Av2TrimPlan, CommandExtras, DcpConfig, EncodeHistoryEntry, EncodeHistoryStore,
     EncodeOutcome, ExportPreset, FfmpegCommandBuilder, ImageSequenceImport, ImfConfig,
-    PresetOptions, TrimPlan, detect_image_sequence, local_history_device_identity, now_utc_secs,
+    PresetOptions, QualityMetricTarget, SceneCodec, SceneEncodeConfig, SceneEncodePreset, TrimPlan,
+    detect_image_sequence, format_bytes, local_history_device_identity, now_utc_secs,
     render_metadata_sidecar, resolve_output_path_with_processing, sidecar_path_for,
 };
 use amc_media::{
-    CancelFlag, CompletedOutputLedger, MediaBinaries, PowerAssertionGuard, analyze_loudness,
-    apply_post_encode_mxf_processing_with_mca_defaults, check_conversion_preflight,
-    is_supported_media_file, preset_supports_two_pass_loudness, probe_with_native_fallback,
-    render_native_waveform_av2, render_native_waveform_video, run_av2_conversion, run_conversion,
-    run_dcp_package, run_image_sequence_export_full, run_imf_package,
-    run_rclone_upload_with_sidecars,
+    CancelFlag, CompletedOutputLedger, MediaBinaries, PowerAssertionGuard, SceneEncodeEvent,
+    analyze_loudness, apply_post_encode_mxf_processing_with_mca_defaults,
+    check_conversion_preflight, is_supported_media_file, preset_supports_two_pass_loudness,
+    probe_with_native_fallback, render_native_waveform_av2, render_native_waveform_video,
+    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export_full,
+    run_imf_package, run_rclone_upload_with_sidecars, run_scene_encode,
 };
 use amc_ui::CliLaunchOptions;
 use std::ffi::OsString;
@@ -18,14 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 use tracing_subscriber::EnvFilter;
 
-#[derive(Debug, PartialEq, Eq)]
-enum CliAction {
-    Help,
-    Version,
-    Launch(LaunchArgs),
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 struct LaunchArgs {
     files: Vec<PathBuf>,
     preset: Option<ExportPreset>,
@@ -35,6 +29,19 @@ struct LaunchArgs {
     headless: bool,
     overwrite: bool,
     log_level: Option<String>,
+    scene_optimize: bool,
+    scene_preset: Option<SceneEncodePreset>,
+    scene_codec: Option<SceneCodec>,
+    vmaf_target: Option<f64>,
+    ssim2_target: Option<f64>,
+    film_grain: Option<u8>,
+}
+
+#[derive(Debug, PartialEq)]
+enum CliAction {
+    Help,
+    Version,
+    Launch(LaunchArgs),
 }
 
 fn parse_preset_name(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
@@ -90,6 +97,72 @@ where
             "--quit-on-complete" => out.quit_on_complete = true,
             "--headless" => out.headless = true,
             "--overwrite" => out.overwrite = true,
+            "--scene-optimize" => out.scene_optimize = true,
+            "--scene-preset" => {
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| "Missing value for --scene-preset".to_string())?;
+                let val = raw_val
+                    .into_string()
+                    .map_err(|_| "Invalid non-UTF-8 value for --scene-preset".to_string())?;
+                out.scene_preset = Some(parse_scene_preset(&val)?);
+                out.scene_optimize = true;
+            }
+            "--scene-codec" => {
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| "Missing value for --scene-codec".to_string())?;
+                let val = raw_val
+                    .into_string()
+                    .map_err(|_| "Invalid non-UTF-8 value for --scene-codec".to_string())?;
+                out.scene_codec = Some(parse_scene_codec(&val)?);
+                out.scene_optimize = true;
+            }
+            "--vmaf-target" => {
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| "Missing value for --vmaf-target".to_string())?;
+                let val = raw_val
+                    .into_string()
+                    .map_err(|_| "Invalid non-UTF-8 value for --vmaf-target".to_string())?;
+                let score = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (50.0..=99.5).contains(v))
+                    .ok_or_else(|| format!("Invalid --vmaf-target '{val}' (expected 50..99.5)"))?;
+                out.vmaf_target = Some(score);
+                out.scene_optimize = true;
+            }
+            "--ssim2-target" => {
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| "Missing value for --ssim2-target".to_string())?;
+                let val = raw_val
+                    .into_string()
+                    .map_err(|_| "Invalid non-UTF-8 value for --ssim2-target".to_string())?;
+                let score = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (20.0..=95.0).contains(v))
+                    .ok_or_else(|| format!("Invalid --ssim2-target '{val}' (expected 20..95)"))?;
+                out.ssim2_target = Some(score);
+                out.scene_optimize = true;
+            }
+            "--film-grain" => {
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| "Missing value for --film-grain".to_string())?;
+                let val = raw_val
+                    .into_string()
+                    .map_err(|_| "Invalid non-UTF-8 value for --film-grain".to_string())?;
+                let g = val
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&v| v <= 50)
+                    .ok_or_else(|| format!("Invalid --film-grain '{val}' (expected 0..50)"))?;
+                out.film_grain = Some(g);
+                out.scene_optimize = true;
+            }
             "--" => positional_only = true,
             // Ignore macOS LaunchServices process serial number (`-psn_0_*`) and known Cocoa
             // defaults key-value flags (`-NSDocumentRevisionsDebugMode`, `-AppleLanguages`, etc.)
@@ -165,6 +238,46 @@ where
                 let val = &other["--log-level=".len()..];
                 out.log_level = Some(validate_log_level(val)?);
             }
+            other if other.starts_with("--scene-preset=") => {
+                let val = &other["--scene-preset=".len()..];
+                out.scene_preset = Some(parse_scene_preset(val)?);
+                out.scene_optimize = true;
+            }
+            other if other.starts_with("--scene-codec=") => {
+                let val = &other["--scene-codec=".len()..];
+                out.scene_codec = Some(parse_scene_codec(val)?);
+                out.scene_optimize = true;
+            }
+            other if other.starts_with("--vmaf-target=") => {
+                let val = &other["--vmaf-target=".len()..];
+                let score = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (50.0..=99.5).contains(v))
+                    .ok_or_else(|| format!("Invalid --vmaf-target '{val}' (expected 50..99.5)"))?;
+                out.vmaf_target = Some(score);
+                out.scene_optimize = true;
+            }
+            other if other.starts_with("--ssim2-target=") => {
+                let val = &other["--ssim2-target=".len()..];
+                let score = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (20.0..=95.0).contains(v))
+                    .ok_or_else(|| format!("Invalid --ssim2-target '{val}' (expected 20..95)"))?;
+                out.ssim2_target = Some(score);
+                out.scene_optimize = true;
+            }
+            other if other.starts_with("--film-grain=") => {
+                let val = &other["--film-grain=".len()..];
+                let g = val
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&v| v <= 50)
+                    .ok_or_else(|| format!("Invalid --film-grain '{val}' (expected 0..50)"))?;
+                out.film_grain = Some(g);
+                out.scene_optimize = true;
+            }
             other if other.starts_with('-') => {
                 return Err(format!(
                     "Unknown option '{other}'. Use --help for usage or -- before filenames starting with '-'."
@@ -179,6 +292,30 @@ where
     }
 
     Ok(CliAction::Launch(out))
+}
+
+fn parse_scene_preset(raw: &str) -> Result<SceneEncodePreset, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "archival" => Ok(SceneEncodePreset::Archival),
+        "balanced" | "balanced_library" => Ok(SceneEncodePreset::BalancedLibrary),
+        "compact" => Ok(SceneEncodePreset::Compact),
+        "hevc" | "x265" => Ok(SceneEncodePreset::HevcBalanced),
+        "h264" | "x264" => Ok(SceneEncodePreset::H264Compatible),
+        other => Err(format!(
+            "Unknown --scene-preset '{other}' (expected archival, balanced, compact, hevc, or h264)"
+        )),
+    }
+}
+
+fn parse_scene_codec(raw: &str) -> Result<SceneCodec, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "svtav1" | "av1" => Ok(SceneCodec::SvtAv1),
+        "x265" | "hevc" | "h265" => Ok(SceneCodec::X265),
+        "x264" | "h264" | "avc" => Ok(SceneCodec::X264),
+        other => Err(format!(
+            "Unknown --scene-codec '{other}' (expected svtav1, x265, or x264)"
+        )),
+    }
 }
 
 fn validate_log_level(raw: &str) -> Result<String, String> {
@@ -225,6 +362,12 @@ fn print_help() {
          \t    --quit-on-complete   Exit automatically after an --auto-start batch finishes\n\
          \t    --headless           Convert input files directly without opening a GUI window\n\
          \t    --overwrite          Overwrite existing outputs in --headless mode\n\
+         \t    --scene-optimize     Use per-scene VMAF/SSIMULACRA2 quality-targeted encoding (with --headless)\n\
+         \t    --scene-preset <P>   Scene Optimizer preset: archival, balanced, compact, hevc, h264\n\
+         \t    --scene-codec <C>    Scene Optimizer codec override: svtav1, x265, x264\n\
+         \t    --vmaf-target <N>    Per-scene VMAF quality floor (50..99.5)\n\
+         \t    --ssim2-target <N>   Per-scene SSIMULACRA2 quality floor (20..95)\n\
+         \t    --film-grain <N>     SVT-AV1 film-grain synthesis on final pass (0..50)\n\
          \t    --log-level <LEVEL>  Set tracing filter level (error, warn, info, debug, trace)\n\
          \t-V, --version            Print version and exit\n\
          \t-h, --help               Print this help text and exit\n\n\
@@ -496,7 +639,147 @@ fn headless_signal_exit_code() -> Option<i32> {
     None
 }
 
+fn run_headless_scene_batch(launch: LaunchArgs) -> i32 {
+    let settings = AppSettings::load();
+    let binaries = MediaBinaries::discover_from_settings(&settings);
+    let (inputs, missing_paths) = collect_headless_inputs(&launch.files);
+    for m in &missing_paths {
+        eprintln!("Error: input path not found or unreadable: {}", m.display());
+    }
+    if inputs.is_empty() {
+        eprintln!("Error: --headless --scene-optimize requires at least one input file or folder.");
+        return 2;
+    }
+
+    let mut cfg = SceneEncodeConfig::from_preset(
+        launch
+            .scene_preset
+            .unwrap_or(SceneEncodePreset::BalancedLibrary),
+    );
+    if let Some(c) = launch.scene_codec {
+        cfg.codec = c;
+        cfg.probe_preset = c.default_probe_preset().into();
+        cfg.final_preset = c.default_final_preset().into();
+        cfg.reference_crf = c.default_reference_crf();
+    }
+    match (launch.vmaf_target, launch.ssim2_target) {
+        (Some(v), Some(s)) => {
+            cfg.metric = QualityMetricTarget::Dual {
+                vmaf_target: v,
+                ssimulacra2_target: s,
+            };
+        }
+        (Some(v), None) => cfg.metric = QualityMetricTarget::Vmaf { target: v },
+        (None, Some(s)) => cfg.metric = QualityMetricTarget::Ssimulacra2 { target: s },
+        (None, None) => {}
+    }
+    if let Some(g) = launch.film_grain {
+        cfg.film_grain = g;
+    }
+
+    let out_dir = launch
+        .output_dir
+        .clone()
+        .or_else(|| Some(settings.output_dir.clone()));
+    if let Some(ref d) = out_dir
+        && let Err(err) = std::fs::create_dir_all(d)
+    {
+        eprintln!("Error: failed to create output directory '{}': {err}", d.display());
+        return 1;
+    }
+    let overwrite = launch.overwrite || settings.overwrite_existing;
+    let _power_guard = settings
+        .post_conversion
+        .prevent_sleep_during_conversion
+        .then(|| PowerAssertionGuard::acquire("Headless Scene Optimizer batch"));
+    let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    install_headless_sigint_handler(Arc::clone(&cancel));
+
+    let mut failed = missing_paths.len();
+    for (idx, (input, _)) in inputs.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            failed += 1;
+            break;
+        }
+        let out_path = cfg.resolve_output_path(input, out_dir.as_deref());
+        if out_path.exists() && !overwrite {
+            eprintln!(
+                "[{}/{}] SKIP {} (exists: {}; pass --overwrite to replace)",
+                idx + 1,
+                inputs.len(),
+                input.display(),
+                out_path.display()
+            );
+            continue;
+        }
+        eprintln!(
+            "[{}/{}] Scene-optimizing {} ({}, {})…",
+            idx + 1,
+            inputs.len(),
+            input.display(),
+            cfg.codec.short_label(),
+            cfg.metric.label()
+        );
+        match run_scene_encode(
+            &binaries,
+            input,
+            &out_path,
+            &cfg,
+            Arc::clone(&cancel),
+            |ev| {
+                if let SceneEncodeEvent::ScenesPlanned {
+                    scenes,
+                    resumed_count,
+                    workers,
+                } = ev
+                {
+                    eprintln!(
+                        "  Planned {} scenes ({resumed_count} resumed, {workers} workers)",
+                        scenes.len()
+                    );
+                }
+            },
+        ) {
+            Ok(outcome) => {
+                let st = &outcome.stats;
+                eprintln!(
+                    "  Done: {} -> {} ({:+.1}% vs source, {:+.1}% vs flat CRF {}, CRF {}-{}, {} dips rescued)",
+                    format_bytes(st.source_bytes),
+                    format_bytes(st.output_bytes),
+                    -st.size_reduction_vs_source_pct,
+                    -st.saved_pct_vs_constant_crf,
+                    st.reference_crf,
+                    st.crf_min_used,
+                    st.crf_max_used,
+                    st.scenes_rescued_from_dip,
+                );
+                CompletedOutputLedger::update_default(|ledger| {
+                    ledger.mark_completed(&outcome.output_path);
+                });
+                println!("{}", outcome.output_path.display());
+            }
+            Err(err) => {
+                eprintln!(
+                    "[{}/{}] FAILED {}: {err}",
+                    idx + 1,
+                    inputs.len(),
+                    input.display()
+                );
+                failed += 1;
+            }
+        }
+    }
+    if let Some(sig_code) = headless_signal_exit_code() {
+        return sig_code;
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
 fn run_headless_batch(launch: LaunchArgs) -> i32 {
+    if launch.scene_optimize {
+        return run_headless_scene_batch(launch);
+    }
     let settings = AppSettings::load();
     let binaries = MediaBinaries::discover_from_settings(&settings);
     let Some(ffmpeg) = binaries.ffmpeg.as_deref() else {
@@ -1028,6 +1311,12 @@ mod tests {
                 headless: false,
                 overwrite: false,
                 log_level: Some("debug".into()),
+                scene_optimize: false,
+                scene_preset: None,
+                scene_codec: None,
+                vmaf_target: None,
+                ssim2_target: None,
+                film_grain: None,
             })
         );
 
@@ -1053,6 +1342,43 @@ mod tests {
                 headless: true,
                 overwrite: true,
                 log_level: None,
+                scene_optimize: false,
+                scene_preset: None,
+                scene_codec: None,
+                vmaf_target: None,
+                ssim2_target: None,
+                film_grain: None,
+            })
+        );
+
+        let scene_parsed = parse_cli_args(os(&[
+            "--headless",
+            "--scene-preset=archival",
+            "--scene-codec",
+            "svtav1",
+            "--vmaf-target=95.5",
+            "--film-grain",
+            "8",
+            "movie.mkv",
+        ]))
+        .unwrap();
+        assert_eq!(
+            scene_parsed,
+            CliAction::Launch(LaunchArgs {
+                files: vec![PathBuf::from("movie.mkv")],
+                preset: None,
+                output_dir: None,
+                auto_start: false,
+                quit_on_complete: false,
+                headless: true,
+                overwrite: false,
+                log_level: None,
+                scene_optimize: true,
+                scene_preset: Some(SceneEncodePreset::Archival),
+                scene_codec: Some(SceneCodec::SvtAv1),
+                vmaf_target: Some(95.5),
+                ssim2_target: None,
+                film_grain: Some(8),
             })
         );
     }

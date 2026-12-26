@@ -734,3 +734,158 @@ pub(crate) fn handle_upload_rclone(
         "sidecars_uploaded": sidecars,
     }))
 }
+
+pub(crate) fn handle_scene_optimize_media(
+    args: &Value,
+    settings: &AppSettings,
+    binaries: &MediaBinaries,
+    cancel: CancelFlag,
+) -> Result<Value, String> {
+    let input_str = args
+        .get("input_path")
+        .and_then(Value::as_str)
+        .ok_or("Missing required argument `input_path`")?;
+    let input_path = Path::new(input_str);
+    if !input_path.is_file() {
+        return Err(format!("Input file does not exist: {}", input_path.display()));
+    }
+
+    let mut cfg = match args
+        .get("preset")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("balanced") | Some("balanced_library") => {
+            amc_core::SceneEncodeConfig::from_preset(amc_core::SceneEncodePreset::BalancedLibrary)
+        }
+        Some("archival") => {
+            amc_core::SceneEncodeConfig::from_preset(amc_core::SceneEncodePreset::Archival)
+        }
+        Some("compact") => {
+            amc_core::SceneEncodeConfig::from_preset(amc_core::SceneEncodePreset::Compact)
+        }
+        Some("hevc") | Some("x265") => {
+            amc_core::SceneEncodeConfig::from_preset(amc_core::SceneEncodePreset::HevcBalanced)
+        }
+        Some("h264") | Some("x264") => {
+            amc_core::SceneEncodeConfig::from_preset(amc_core::SceneEncodePreset::H264Compatible)
+        }
+        Some(other) => {
+            return Err(format!(
+                "Unknown scene preset `{other}` (expected archival, balanced, compact, hevc, or h264)"
+            ));
+        }
+    };
+
+    if let Some(codec_s) = args.get("codec").and_then(Value::as_str) {
+        cfg.codec = match codec_s.to_ascii_lowercase().as_str() {
+            "svtav1" | "av1" => amc_core::SceneCodec::SvtAv1,
+            "x265" | "hevc" | "h265" => amc_core::SceneCodec::X265,
+            "x264" | "h264" | "avc" => amc_core::SceneCodec::X264,
+            other => return Err(format!("Unknown codec `{other}` (expected svtav1, x265, or x264)")),
+        };
+    }
+    if let Some(cont_s) = args.get("container").and_then(Value::as_str) {
+        cfg.container = match cont_s.to_ascii_lowercase().as_str() {
+            "mkv" | "matroska" => amc_core::SceneContainer::Mkv,
+            "mp4" => amc_core::SceneContainer::Mp4,
+            other => return Err(format!("Unknown container `{other}` (expected mkv or mp4)")),
+        };
+    }
+    let vmaf_t = args.get("vmaf_target").and_then(Value::as_f64);
+    let ssim2_t = args.get("ssimulacra2_target").and_then(Value::as_f64);
+    match (vmaf_t, ssim2_t) {
+        (Some(v), Some(s)) => {
+            cfg.metric = amc_core::QualityMetricTarget::Dual {
+                vmaf_target: v,
+                ssimulacra2_target: s,
+            };
+        }
+        (Some(v), None) => {
+            cfg.metric = amc_core::QualityMetricTarget::Vmaf { target: v };
+        }
+        (None, Some(s)) => {
+            cfg.metric = amc_core::QualityMetricTarget::Ssimulacra2 { target: s };
+        }
+        (None, None) => {}
+    }
+    if let Some(agg_s) = args.get("aggregation").and_then(Value::as_str) {
+        cfg.aggregation = match agg_s.to_ascii_lowercase().as_str() {
+            "p5" | "percentile5" => amc_core::QualityAggregation::Percentile5,
+            "mean" => amc_core::QualityAggregation::Mean,
+            "hmean" | "harmonic" => amc_core::QualityAggregation::HarmonicMean,
+            "min" => amc_core::QualityAggregation::Min,
+            other => return Err(format!("Unknown aggregation `{other}` (expected p5, hmean, mean, or min)")),
+        };
+    }
+    if let Some(v) = args.get("crf_min").and_then(Value::as_u64) {
+        cfg.crf_min = v.min(63) as u8;
+    }
+    if let Some(v) = args.get("crf_max").and_then(Value::as_u64) {
+        cfg.crf_max = v.min(63) as u8;
+    }
+    if let Some(v) = args.get("reference_crf").and_then(Value::as_u64) {
+        cfg.reference_crf = v.min(63) as u8;
+    }
+    if let Some(s) = args.get("probe_preset").and_then(Value::as_str) {
+        cfg.probe_preset = s.to_string();
+    }
+    if let Some(s) = args.get("final_preset").and_then(Value::as_str) {
+        cfg.final_preset = s.to_string();
+    }
+    if let Some(v) = args.get("max_probes").and_then(Value::as_u64) {
+        cfg.max_probes = v.clamp(1, 8) as u8;
+    }
+    if let Some(v) = args.get("film_grain").and_then(Value::as_u64) {
+        cfg.film_grain = v.min(50) as u8;
+    }
+    if let Some(b) = args.get("preserve_hdr10").and_then(Value::as_bool) {
+        cfg.preserve_hdr10 = b;
+    }
+    if let Some(s) = args.get("vmaf_model").and_then(Value::as_str) {
+        cfg.vmaf_model = match s.to_ascii_lowercase().as_str() {
+            "auto" => amc_core::VmafModelMode::Auto,
+            "standard" | "1080p" => amc_core::VmafModelMode::Standard,
+            "neg" => amc_core::VmafModelMode::StandardNeg,
+            "4k" | "uhd" => amc_core::VmafModelMode::Uhd4k,
+            other => return Err(format!("Unknown vmaf_model `{other}` (expected auto, standard, neg, or 4k)")),
+        };
+    }
+    if let Some(v) = args.get("max_workers").and_then(Value::as_u64) {
+        cfg.max_workers = v as usize;
+    }
+
+    let output_path = if let Some(explicit) = args.get("output_path").and_then(Value::as_str) {
+        PathBuf::from(explicit)
+    } else {
+        let out_dir = args
+            .get("output_dir")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .or_else(|| Some(settings.output_dir.clone()));
+        cfg.resolve_output_path(input_path, out_dir.as_deref())
+    };
+    ensure_mcp_write_target_allowed(&output_path, settings)?;
+
+    let overwrite = args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.overwrite_existing);
+    if output_path.exists() && !overwrite {
+        return Err(format!(
+            "Output file already exists (pass overwrite=true to replace): {}",
+            output_path.display()
+        ));
+    }
+
+    let outcome = amc_media::run_scene_encode(binaries, input_path, &output_path, &cfg, cancel, |_| {})
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "status": "done",
+        "output_path": outcome.output_path.display().to_string(),
+        "stats": outcome.stats,
+        "scenes": outcome.scenes,
+    }))
+}
