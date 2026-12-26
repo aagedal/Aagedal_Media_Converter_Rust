@@ -1,9 +1,8 @@
 use amc_core::{
-    AppSettings, Av2SourceGeometry, Av2TrimPlan, CommandExtras, DcpConfig, EncodeHistoryEntry,
-    EncodeHistoryStore, EncodeOutcome, ExportPreset, FfmpegCommandBuilder, ImageSequenceImport,
-    ImfConfig, NativeWaveformRenderConfig, PresetOptions, Rgb, TrimPlan, detect_image_sequence,
-    local_history_device_identity, now_utc_secs, render_metadata_sidecar,
-    resolve_output_path_with_processing, sidecar_path_for,
+    AppSettings, Av2TrimPlan, CommandExtras, DcpConfig, EncodeHistoryEntry, EncodeHistoryStore,
+    EncodeOutcome, ExportPreset, FfmpegCommandBuilder, ImageSequenceImport, ImfConfig,
+    PresetOptions, TrimPlan, detect_image_sequence, local_history_device_identity, now_utc_secs,
+    render_metadata_sidecar, resolve_output_path_with_processing, sidecar_path_for,
 };
 use amc_media::{
     CancelFlag, CompletedOutputLedger, MediaBinaries, PowerAssertionGuard, analyze_loudness,
@@ -522,8 +521,8 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         return 1;
     }
     let overwrite = launch.overwrite || settings.overwrite_existing;
-    let mut preflight_checked: std::collections::HashSet<ExportPreset> =
-        std::collections::HashSet::new();
+    let mut preflight_cache: std::collections::HashMap<ExportPreset, Result<(), String>> =
+        std::collections::HashMap::new();
     let _power_guard = settings
         .post_conversion
         .prevent_sleep_during_conversion
@@ -564,9 +563,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         } else {
             preset
         };
-        if preflight_checked.insert(effective_preset)
-            && let Err(err) = check_conversion_preflight(effective_preset, &options, &binaries)
-        {
+        let preflight_res = preflight_cache
+            .entry(effective_preset)
+            .or_insert_with(|| check_conversion_preflight(effective_preset, &options, &binaries));
+        if let Err(err) = preflight_res {
             eprintln!("Preflight error for {:?}: {err}", effective_preset);
             failed += 1;
             continue;
@@ -642,27 +642,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     Err("Image sequence input is not supported directly with headless AV2 preset; encode to a video preset first.".into())
                 } else if let Some(avmenc) = binaries.avmenc.as_deref() {
                     if is_audio_only && settings.default_waveform_video_enabled {
-                        let (w, h) = options.waveform_resolution.dimensions();
-                        let (fr, fg, fb) = options.effective_waveform_fg_rgb();
-                        let (br, bg, bb) = options.effective_waveform_bg_rgb();
-                        let wf_cfg = NativeWaveformRenderConfig {
-                            style: options.waveform_style,
-                            width: w,
-                            height: h,
-                            fps: options.waveform_fps.clamp(15, 60),
-                            foreground: Rgb::new(fr, fg, fb),
-                            foreground_gradient_end: options
-                                .effective_waveform_fg_gradient_rgb()
-                                .map(|(r, g, b)| Rgb::new(r, g, b)),
-                            background: Rgb::new(br, bg, bb),
-                            background_gradient_end: options
-                                .effective_waveform_bg_gradient_rgb()
-                                .map(|(r, g, b)| Rgb::new(r, g, b)),
-                            band_count: options.waveform_bands.clamp(8, 128),
-                            normalize: options.waveform_normalize,
-                            opacity: options.waveform_opacity.clamp(0.1, 1.0),
-                            transparent_background: options.waveform_transparent,
-                        };
+                        let wf_cfg = amc_media::native_waveform_config_from_options(&options);
                         render_native_waveform_av2(
                             ffmpeg,
                             avmenc,
@@ -677,20 +657,11 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                         .map(|()| output.clone())
                         .map_err(|e| e.to_string())
                     } else {
-                        let pv = meta.as_ref().and_then(|m| m.primary_video());
-                        let (w, h) = dims.unwrap_or((1920, 1080));
-                        let (fps_num, fps_den) = pv
-                            .and_then(|v| v.frame_rate.as_ref())
-                            .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
-                            .unwrap_or((30, 1));
-                        let geom = Av2SourceGeometry {
-                            width: w,
-                            height: h,
-                            bit_depth: pv.and_then(|v| v.bit_depth),
-                            fps_numerator: fps_num,
-                            fps_denominator: fps_den,
-                            duration_secs: dur,
-                        };
+                        let geom = amc_media::av2_source_geometry_from_metadata(
+                            meta.as_ref(),
+                            dims,
+                            dur,
+                        );
                         let av2_meta = meta_edits_opt.as_ref().and_then(|e| {
                             let tc = e.timecode_override.clone();
                             (tc.is_some() || e.title.is_some()).then(|| amc_core::MatroskaMetadata {
@@ -723,12 +694,11 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 if image_seq.is_some() {
                     Err("Image sequence input is not supported directly with headless DCP preset; encode to a video preset first.".into())
                 } else {
-                    let pkg_dir = output.with_extension("");
                     let resolved = settings.package_metadata.resolve_dcp_metadata(None, input);
                     run_dcp_package(
                         ffmpeg,
                         input,
-                        &pkg_dir,
+                        &display_target,
                         &DcpConfig {
                             resolution: options.dcp_resolution,
                             fps: options.dcp_fps,
@@ -754,12 +724,11 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 if image_seq.is_some() {
                     Err("Image sequence input is not supported directly with headless IMF preset; encode to a video preset first.".into())
                 } else {
-                    let pkg_dir = output.with_extension("");
                     let resolved = settings.package_metadata.resolve_imf_metadata(None, input);
                     run_imf_package(
                         ffmpeg,
                         input,
-                        &pkg_dir,
+                        &display_target,
                         &ImfConfig {
                             profile: options.imf_profile,
                             content_title: resolved.content_title,
@@ -782,11 +751,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 if image_seq.is_some() {
                     Err("Image sequence input is not supported directly with headless Image Sequence preset; encode to a video preset first.".into())
                 } else {
-                    let seq_dir = output.with_extension("");
                     run_image_sequence_export_full(
                         ffmpeg,
                         input,
-                        &seq_dir,
+                        &display_target,
                         options.image_sequence_format,
                         options.image_sequence_jpeg_quality,
                         options.image_sequence_padding,
@@ -801,27 +769,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 }
             }
             ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
-                let (w, h) = options.waveform_resolution.dimensions();
-                let (fr, fg, fb) = options.effective_waveform_fg_rgb();
-                let (br, bg, bb) = options.effective_waveform_bg_rgb();
-                let wf_cfg = NativeWaveformRenderConfig {
-                    style: options.waveform_style,
-                    width: w,
-                    height: h,
-                    fps: options.waveform_fps.clamp(15, 60),
-                    foreground: Rgb::new(fr, fg, fb),
-                    foreground_gradient_end: options
-                        .effective_waveform_fg_gradient_rgb()
-                        .map(|(r, g, b)| Rgb::new(r, g, b)),
-                    background: Rgb::new(br, bg, bb),
-                    background_gradient_end: options
-                        .effective_waveform_bg_gradient_rgb()
-                        .map(|(r, g, b)| Rgb::new(r, g, b)),
-                    band_count: options.waveform_bands.clamp(8, 128),
-                    normalize: options.waveform_normalize,
-                    opacity: options.waveform_opacity.clamp(0.1, 1.0),
-                    transparent_background: options.waveform_transparent,
-                };
+                let wf_cfg = amc_media::native_waveform_config_from_options(&options);
                 render_native_waveform_video(
                     ffmpeg,
                     input,
@@ -1036,9 +984,8 @@ fn main() {
                 quit_on_complete: launch.quit_on_complete,
                 overwrite: launch.overwrite,
             };
-            if amc_ui::try_forward_to_running_instance(&cli_opts) {
-                return;
-            }
+            // `launch_app_with_options` atomically forwards to a running instance (and returns
+            // immediately) or binds the single-instance socket under a shared lockfile.
             amc_ui::launch_app_with_options(cli_opts);
         }
     }

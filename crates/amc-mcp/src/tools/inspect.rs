@@ -125,6 +125,7 @@ pub(crate) fn handle_inspect_mxf(args: &Value, binaries: &MediaBinaries) -> Resu
 
 pub(crate) fn handle_rewrap_mxf(
     args: &Value,
+    settings: &AppSettings,
     binaries: &MediaBinaries,
     cancel: CancelFlag,
 ) -> Result<Value, String> {
@@ -153,10 +154,15 @@ pub(crate) fn handle_rewrap_mxf(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let out_path = Path::new(out_str);
+        if clip_type == "avid" {
+            let derived = out_path.with_extension("avid_opatom");
+            crate::policy::ensure_mcp_write_target_allowed(&derived, settings)?;
+        }
         transwrap_mxf(
             bmx_exe,
             Path::new(input_str),
-            Path::new(out_str),
+            out_path,
             clip_type,
             tc,
             clip_name,
@@ -164,9 +170,14 @@ pub(crate) fn handle_rewrap_mxf(
             |_| {},
         )
     } else {
+        let in_path = Path::new(input_str);
+        if clip_type == "avid" {
+            let derived = in_path.with_extension("avid_opatom");
+            crate::policy::ensure_mcp_write_target_allowed(&derived, settings)?;
+        }
         rewrap_mxf_in_place(
             bmx_exe,
-            Path::new(input_str),
+            in_path,
             clip_type,
             tc,
             clip_name,
@@ -390,6 +401,7 @@ pub(crate) fn handle_capture_screenshot(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| settings.screenshot.resolve_output_dir(&settings.output_dir));
+    crate::policy::ensure_mcp_write_target_allowed(&output_dir, settings)?;
     let mut shot_settings = settings.screenshot.clone();
     if let Some(fmt_raw) = args.get("format").and_then(Value::as_str) {
         let fmt = match fmt_raw.trim().to_ascii_lowercase().as_str() {

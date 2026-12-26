@@ -1672,7 +1672,7 @@ impl HistoryView {
             .iter()
             .chain(snap.groups.iter().flat_map(|g| g.items.iter()))
             .map(|i| i.source_path.clone())
-            .filter(|p| !self.resolve_path(p).exists())
+            .filter(|p| !crate::cached_path_exists(&self.resolve_path(p)))
             .collect();
 
         // Build filtered snapshot honoring per-item & per-group selection + relinked paths
@@ -1684,7 +1684,7 @@ impl HistoryView {
             .filter_map(|(_, item)| {
                 let mut cloned = item.clone();
                 cloned.source_path = self.resolve_path(&cloned.source_path);
-                cloned.source_path.exists().then_some(cloned)
+                crate::cached_path_exists(&cloned.source_path).then_some(cloned)
             })
             .collect();
         let selected_groups: Vec<SavedEncodingGroup> = snap
@@ -1701,7 +1701,7 @@ impl HistoryView {
                     .filter_map(|(_, it)| {
                         let mut cloned = it.clone();
                         cloned.source_path = self.resolve_path(&cloned.source_path);
-                        cloned.source_path.exists().then_some(cloned)
+                        crate::cached_path_exists(&cloned.source_path).then_some(cloned)
                     })
                     .collect();
                 if items.is_empty() {

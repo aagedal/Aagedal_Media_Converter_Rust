@@ -5,10 +5,11 @@ use crate::bmx::rewrap_mxf_in_place_with_mca;
 use crate::converter::CancelFlag;
 use crate::probe::{probe_file, probe_file_native};
 use amc_core::{
-    AudioRoutingConfig, AudioTrackMcaOverride, ExportPreset, McaChannelDefaults, McaInputStream,
-    McaStandardSoundfield, MediaMetadata, PresetOptions, build_mca_labels_file_with_defaults,
-    compute_mxf_temporal_offsets, parse_framecrc_packets, renumber_mxf_mpeg2_first_gop,
-    validate_timecode, write_mxf_index_temporal_offsets,
+    AudioRoutingConfig, AudioTrackMcaOverride, Av2SourceGeometry, ExportPreset, McaChannelDefaults,
+    McaInputStream, McaStandardSoundfield, MediaMetadata, NativeWaveformRenderConfig,
+    PresetOptions, Rgb, build_mca_labels_file_with_defaults, compute_mxf_temporal_offsets,
+    parse_framecrc_packets, renumber_mxf_mpeg2_first_gop, validate_timecode,
+    write_mxf_index_temporal_offsets,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -49,6 +50,55 @@ pub fn preset_supports_two_pass_loudness(preset: ExportPreset, mute_all: bool) -
                 | ExportPreset::Dcp
                 | ExportPreset::Imf
         )
+}
+
+/// Builds a [`NativeWaveformRenderConfig`] from [`PresetOptions`], shared across UI, headless CLI,
+/// and MCP so native waveform video parameters never drift between surfaces.
+pub fn native_waveform_config_from_options(options: &PresetOptions) -> NativeWaveformRenderConfig {
+    let (w, h) = options.waveform_resolution.dimensions();
+    let (fr, fg, fb) = options.effective_waveform_fg_rgb();
+    let (br, bg, bb) = options.effective_waveform_bg_rgb();
+    NativeWaveformRenderConfig {
+        style: options.waveform_style,
+        width: w,
+        height: h,
+        fps: options.waveform_fps.clamp(15, 60),
+        band_count: options.waveform_bands.clamp(8, 128),
+        normalize: options.waveform_normalize,
+        foreground: Rgb::new(fr, fg, fb),
+        foreground_gradient_end: options
+            .effective_waveform_fg_gradient_rgb()
+            .map(|(r, g, b)| Rgb::new(r, g, b)),
+        background: Rgb::new(br, bg, bb),
+        background_gradient_end: options
+            .effective_waveform_bg_gradient_rgb()
+            .map(|(r, g, b)| Rgb::new(r, g, b)),
+        transparent_background: options.waveform_transparent,
+        opacity: options.waveform_opacity.clamp(0.1, 1.0),
+    }
+}
+
+/// Builds an [`Av2SourceGeometry`] from probed metadata and fallback dimensions/duration,
+/// shared across UI, headless CLI, and MCP.
+pub fn av2_source_geometry_from_metadata(
+    meta: Option<&MediaMetadata>,
+    dims: Option<(u32, u32)>,
+    duration_secs: Option<f64>,
+) -> Av2SourceGeometry {
+    let pv = meta.and_then(|m| m.primary_video());
+    let (w, h) = dims.unwrap_or((1920, 1080));
+    let (fps_num, fps_den) = pv
+        .and_then(|v| v.frame_rate.as_ref())
+        .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
+        .unwrap_or((30, 1));
+    Av2SourceGeometry {
+        width: w,
+        height: h,
+        bit_depth: pv.and_then(|v| v.bit_depth),
+        fps_numerator: fps_num,
+        fps_denominator: fps_den,
+        duration_secs,
+    }
 }
 
 /// Probes `input` using `ffprobe` when available and automatically falls back to the pure-Rust

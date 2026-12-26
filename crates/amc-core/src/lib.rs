@@ -99,7 +99,7 @@ pub use cinema_validate::{
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
     resolve_output_path_with_comment, resolve_output_path_with_processing,
-    resolve_output_path_with_template, shell_quote_arg,
+    resolve_output_path_with_template, sanitize_ffmpeg_channel_layout, shell_quote_arg,
 };
 pub use crop::{CropAspectPreset, CropRect};
 pub use dcp_color::{

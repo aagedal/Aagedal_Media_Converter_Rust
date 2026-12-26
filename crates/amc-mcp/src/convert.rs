@@ -17,15 +17,17 @@ use amc_core::{
     FfmpegCommandBuilder, FfmpegProgress, ImfConfig, LoudnessConfig, LoudnessMeasurement,
     MatroskaMetadata, McaChannelDefaults, MediaAdjustments, MediaMetadata, MetadataEdits,
     MetadataSidecarFormat, MxfWrapperMode, NativeWaveformRenderConfig, PackageMetadataSettings,
-    PresetOptions, Rgb, StreamCopyEndCut, SubtitleAttachment, SubtitleRoutingConfig, TrimPlan,
+    PresetOptions, StreamCopyEndCut, SubtitleAttachment, SubtitleRoutingConfig, TrimPlan,
     local_history_device_identity, now_utc_secs, renumber_mxf_mpeg2_first_gop,
     render_metadata_sidecar, resolve_output_path_with_processing, sidecar_path_for,
 };
 use amc_media::{
     CancelFlag, CompletedOutputLedger, MediaBinaries, analyze_loudness,
-    apply_post_encode_mxf_processing_with_mca_defaults, check_conversion_preflight,
-    probe_stream_copy_clean_end_cut, render_native_waveform_video, run_av2_conversion,
-    run_conversion, run_dcp_package, run_image_sequence_export_full, run_imf_package,
+    apply_post_encode_mxf_processing_with_mca_defaults, av2_source_geometry_from_metadata,
+    check_conversion_preflight, native_waveform_config_from_options,
+    probe_stream_copy_clean_end_cut, render_native_waveform_av2, render_native_waveform_video,
+    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export_full,
+    run_imf_package,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -348,20 +350,7 @@ impl ConversionRequest {
     }
 
     fn av2_geometry(&self) -> Av2SourceGeometry {
-        let pv = self.meta.as_ref().and_then(|m| m.primary_video());
-        let (w, h) = self.dims.unwrap_or((1920, 1080));
-        let (fps_num, fps_den) = pv
-            .and_then(|v| v.frame_rate.as_ref())
-            .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
-            .unwrap_or((30, 1));
-        Av2SourceGeometry {
-            width: w,
-            height: h,
-            bit_depth: pv.and_then(|v| v.bit_depth),
-            fps_numerator: fps_num,
-            fps_denominator: fps_den,
-            duration_secs: self.duration,
-        }
+        av2_source_geometry_from_metadata(self.meta.as_ref(), self.dims, self.duration)
     }
 
     fn av2_trim(&self) -> Av2TrimPlan {
@@ -372,29 +361,7 @@ impl ConversionRequest {
     }
 
     fn native_waveform_config(&self) -> NativeWaveformRenderConfig {
-        let (w, h) = self.options.waveform_resolution.dimensions();
-        let (fr, fg, fb) = self.options.effective_waveform_fg_rgb();
-        let (br, bg, bb) = self.options.effective_waveform_bg_rgb();
-        NativeWaveformRenderConfig {
-            style: self.options.waveform_style,
-            width: w,
-            height: h,
-            fps: self.options.waveform_fps.clamp(15, 60),
-            band_count: self.options.waveform_bands.clamp(8, 128),
-            normalize: self.options.waveform_normalize,
-            foreground: Rgb::new(fr, fg, fb),
-            foreground_gradient_end: self
-                .options
-                .effective_waveform_fg_gradient_rgb()
-                .map(|(r, g, b)| Rgb::new(r, g, b)),
-            background: Rgb::new(br, bg, bb),
-            background_gradient_end: self
-                .options
-                .effective_waveform_bg_gradient_rgb()
-                .map(|(r, g, b)| Rgb::new(r, g, b)),
-            transparent_background: self.options.waveform_transparent,
-            opacity: self.options.waveform_opacity.clamp(0.1, 1.0),
-        }
+        native_waveform_config_from_options(&self.options)
     }
 
     fn build_ffmpeg_command(
@@ -490,6 +457,31 @@ fn execute_conversion(
                         .to_string(),
                 )
             })?;
+            let is_audio_only = req
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
+            if is_audio_only {
+                let wf_cfg = req.native_waveform_config();
+                return match render_native_waveform_av2(
+                    &ctx.ffmpeg,
+                    avmenc,
+                    &req.input_path,
+                    &req.output_path,
+                    &wf_cfg,
+                    &req.options.av2,
+                    &req.trim,
+                    cancel,
+                    on_progress,
+                ) {
+                    Ok(()) => Ok(ConversionExecutionOutcome {
+                        output_path: req.output_path.clone(),
+                        warnings,
+                    }),
+                    Err(amc_media::WaveformError::Cancelled) => Err(ConversionRunError::Cancelled),
+                    Err(e) => Err(ConversionRunError::Failed(e.to_string())),
+                };
+            }
             let geometry = req.av2_geometry();
             let mkv_meta = req.meta_edits.as_ref().map(|m| MatroskaMetadata {
                 comment: m.comment.clone().or_else(|| req.comment.clone()),
@@ -997,7 +989,11 @@ pub(crate) fn handle_submit_conversion(
         if server_shutdown_flag().load(Ordering::Acquire) {
             return Err("Server is shutting down; cannot submit new conversion jobs.".into());
         }
-        let active_count = guard.values().filter(|r| r.state.is_active()).count();
+        let my_pid = std::process::id();
+        let active_count = guard
+            .values()
+            .filter(|r| r.owner_pid == my_pid && r.state.is_active())
+            .count();
         if active_count >= MAX_CONCURRENT_MCP_JOBS {
             return Err(format!(
                 "Too many concurrent jobs ({active_count}/{MAX_CONCURRENT_MCP_JOBS}). Wait for or cancel an active job before submitting another."

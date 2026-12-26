@@ -530,6 +530,26 @@ fn resolve_ocr_output_target(output_srt_path: &Path, input: &Path) -> (PathBuf, 
     }
 }
 
+/// Validates a Tesseract language specification (`"auto"` or `+`-separated alphanumeric/underscore
+/// language pack identifiers such as `"eng"` or `"eng+nor"`), preventing path traversal or
+/// option injection when constructing `<lang>.traineddata` paths or invoking `tesseract -l`.
+pub fn is_valid_tesseract_language(lang: &str) -> bool {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return true;
+    }
+    trimmed.split('+').all(|seg| {
+        let s = seg.trim();
+        !s.is_empty()
+            && s.len() <= 32
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
 /// Resolves `TESSDATA_PREFIX` for single or combined (`eng+nor`) language specs.
 /// If requested languages are split across `user_tesseract_tessdata_dir()` and system/bundled
 /// `tessdata`, stages a merged `tessdata` directory inside `scratch_root` via symlinks/copies
@@ -542,7 +562,12 @@ fn resolve_tessdata_prefix_for_lang(
     let langs: Vec<&str> = lang
         .split('+')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
         .collect();
     let user_dir = user_tesseract_tessdata_dir().filter(|d| d.is_dir());
     let sys_dir = find_tesseract_tessdata_dir(Some(tesseract_path));

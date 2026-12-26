@@ -334,6 +334,12 @@ impl FullscreenPlayerView {
             match created {
                 Ok(mut p) => {
                     self.native_metal = p.is_native_metal();
+                    #[cfg(target_os = "macos")]
+                    if !self.native_metal
+                        && let Some(host) = self.metal_host.take()
+                    {
+                        host.set_hidden(true);
+                    }
                     if let Err(err) = p.load_file_at(&self.path, self.trim.start) {
                         self.init_error = Some(err.to_string());
                     } else {
@@ -628,7 +634,7 @@ impl FullscreenPlayerView {
                 let ok = this.update(cx, |view, cx| {
                     let newly_loaded = state.file_loaded && !view.state.file_loaded;
                     if newly_loaded {
-                        let p_diag = view.player.clone();
+                        let p_diag = view.player.as_ref().map(Arc::downgrade);
                         cx.spawn(async move |this, cx| {
                             cx.background_executor()
                                 .timer(Duration::from_millis(250))
@@ -651,6 +657,7 @@ impl FullscreenPlayerView {
                                 .background_executor()
                                 .spawn(async move {
                                     p_diag
+                                        .and_then(|w| w.upgrade())
                                         .and_then(|p| {
                                             p.lock().ok().map(|g| g.debug_video_color_state())
                                         })
@@ -690,25 +697,14 @@ impl FullscreenPlayerView {
                         || view.state.reverse != state.reverse
                         || (view.state.duration - state.duration).abs() > 0.05;
                     view.state = state;
-                    let mut peak_changed = false;
-                    if let Some(meter) = &view.audio_meter {
-                        let ch_n = meter.channel_count();
-                        let sample = if !view.state.paused {
-                            meter.sample_at(view.state.position).unwrap_or_default()
-                        } else {
-                            AudioMeterSample::default()
-                        };
-                        for ch in 0..ch_n {
-                            let prev = view.peak_hold_db[ch];
-                            let next = (prev - 0.6)
-                                .max(sample.peak_db(ch))
-                                .max(METER_FLOOR_DB);
-                            view.peak_hold_db[ch] = next;
-                            if (prev - next).abs() > 0.05 {
-                                peak_changed = true;
-                            }
-                        }
-                    }
+                    let peak_changed = view.audio_meter.as_ref().is_some_and(|meter| {
+                        crate::player_core::update_peak_hold_bars(
+                            &mut view.peak_hold_db,
+                            meter,
+                            view.state.paused,
+                            view.state.position,
+                        )
+                    });
                     let end_target = view
                         .trim
                         .end
@@ -1911,7 +1907,7 @@ impl Render for FullscreenPlayerView {
                     .child({
                         let canvas_bounds_ref = self.canvas_bounds.clone();
                         #[cfg(target_os = "macos")]
-                        let metal_host_paint = self.metal_host.clone();
+                        let metal_host_paint = self.native_metal.then(|| self.metal_host.clone()).flatten();
                         #[cfg(target_os = "macos")]
                         let player_paint = self.player.clone();
                         #[cfg(target_os = "macos")]
@@ -3198,13 +3194,9 @@ impl Drop for FullscreenPlayerView {
             cb(self.item_id, self.state.position.max(0.0));
         }
         self._poll_task = None;
-        if let Some(player) = &self.player
-            && let Ok(guard) = player.lock()
-        {
-            let _ = guard.set_paused(true);
-            let _ = guard.stop();
+        if let Some(player) = self.player.take() {
+            crate::player_core::dispose_player_async(player);
         }
-        self.player = None;
         #[cfg(target_os = "macos")]
         if let Some(host) = self.metal_host.take() {
             host.set_hidden(true);

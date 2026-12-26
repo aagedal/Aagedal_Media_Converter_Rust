@@ -933,10 +933,15 @@ impl FileZillaServer {
             } else {
                 let scheme = if self.port == 443 { "https" } else { "http" };
                 let default_port = if scheme == "https" { 443 } else { 80 };
-                if self.port == default_port || self.port == 0 {
-                    format!("{scheme}://{host_trimmed}")
+                let (authority, path_tail) = match host_trimmed.find('/') {
+                    Some(idx) => (&host_trimmed[..idx], &host_trimmed[idx..]),
+                    None => (host_trimmed, ""),
+                };
+                let authority_has_port = authority.contains(':') && !authority.ends_with(']');
+                if self.port == default_port || self.port == 0 || authority_has_port {
+                    format!("{scheme}://{authority}{path_tail}")
                 } else {
-                    format!("{scheme}://{host_trimmed}:{}", self.port)
+                    format!("{scheme}://{authority}:{}{path_tail}", self.port)
                 }
             };
             args.push(format!("url={url}"));
@@ -1574,6 +1579,25 @@ mod tests {
         assert_eq!(
             decode_filezilla_remote_dir("8 2 C: 5 Users 6 Render"),
             Some("/Users/Render".to_string())
+        );
+    }
+
+    #[test]
+    fn filezilla_webdav_places_port_before_path() {
+        let srv = FileZillaServer {
+            name: "NAS".into(),
+            protocol: "webdav".into(),
+            host: "cloud.example.com/dav".into(),
+            port: 8443,
+            user: "alice".into(),
+            password: None,
+            remote_dir: None,
+        };
+        let args = srv.rclone_create_args();
+        assert!(
+            args.iter()
+                .any(|a| a == "url=http://cloud.example.com:8443/dav"),
+            "unexpected args: {args:?}"
         );
     }
 }

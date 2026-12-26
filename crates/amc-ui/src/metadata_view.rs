@@ -168,12 +168,12 @@ struct ResolvedTarget<'a> {
 
 fn resolve_target_full<'a>(
     target: Option<CompareTarget>,
-    items: &'a [QueueItem],
+    items: &[&'a QueueItem],
     fallback_role: &str,
 ) -> Option<ResolvedTarget<'a>> {
     match target? {
         CompareTarget::QueueItem(id) => {
-            let item = items.iter().find(|i| i.id == id)?;
+            let item = items.iter().copied().find(|i| i.id == id)?;
             Some(ResolvedTarget {
                 role_label: fallback_role.to_string(),
                 name: item.file_name(),
@@ -182,7 +182,7 @@ fn resolve_target_full<'a>(
             })
         }
         CompareTarget::EncodedOutput(id) => {
-            let item = items.iter().find(|i| i.id == id)?;
+            let item = items.iter().copied().find(|i| i.id == id)?;
             let name = item
                 .output_path
                 .as_ref()
@@ -200,7 +200,7 @@ fn resolve_target_full<'a>(
     }
 }
 
-fn available_targets(items: &[QueueItem]) -> Vec<(CompareTarget, String)> {
+fn available_targets(items: &[&QueueItem]) -> Vec<(CompareTarget, String)> {
     let mut out = Vec::new();
     for item in items {
         out.push((CompareTarget::QueueItem(item.id), item.file_name()));
@@ -221,7 +221,7 @@ fn available_targets(items: &[QueueItem]) -> Vec<(CompareTarget, String)> {
 pub fn render_metadata_viewer(
     state: &MetadataViewState,
     search_input: &Entity<InputState>,
-    items: &[QueueItem],
+    items: &[&QueueItem],
     callbacks: MetadataViewerCallbacks,
     cx: &App,
 ) -> impl IntoElement {

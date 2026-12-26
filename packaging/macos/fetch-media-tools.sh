@@ -38,6 +38,32 @@ RCLONE_VERSION="${RCLONE_VERSION:-1.76.1}"
 BMX_VERSION="${BMX_VERSION:-1.6}"
 AVM_VERSION="${AVM_VERSION:-research-v15.0.0}"
 
+# Optional SHA-256 verification for downloaded binary/model artifacts (set AMC_REQUIRE_CHECKSUMS=1
+# in release CI together with SILERO_VAD_SHA256 / RCLONE_SHA256 / TESSDATA_ENG_SHA256).
+verify_sha256() {
+    local file="$1"
+    local expected="${2:-}"
+    local label="$3"
+    local actual
+    actual="$(shasum -a 256 "${file}" | awk '{print $1}')"
+    if [ -n "${expected}" ]; then
+        if [ "${actual}" != "${expected}" ]; then
+            echo "ERROR: SHA-256 mismatch for ${label}!" >&2
+            echo "  expected: ${expected}" >&2
+            echo "  actual:   ${actual}" >&2
+            rm -f "${file}"
+            exit 1
+        fi
+        echo "Verified SHA-256 for ${label}: ${actual}"
+    elif [ "${AMC_REQUIRE_CHECKSUMS:-0}" = "1" ]; then
+        echo "ERROR: AMC_REQUIRE_CHECKSUMS=1 but no SHA-256 configured for ${label} (got ${actual})" >&2
+        rm -f "${file}"
+        exit 1
+    else
+        echo "SHA-256 (${label}): ${actual}"
+    fi
+}
+
 mkdir -p "${WORK_DIR}" "${BIN_DIR}" "${MODELS_DIR}" "${TESSDATA_DIR}"
 
 # 1. Silero VAD model
@@ -47,6 +73,7 @@ if [ ! -s "${SILERO_FILE}" ]; then
     curl -fsSL --retry 3 \
         "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v${SILERO_VAD_VERSION}.bin" \
         -o "${SILERO_FILE}.part"
+    verify_sha256 "${SILERO_FILE}.part" "${SILERO_VAD_SHA256:-}" "ggml-silero-v${SILERO_VAD_VERSION}.bin"
     mv "${SILERO_FILE}.part" "${SILERO_FILE}"
 fi
 
@@ -57,6 +84,11 @@ if [ ! -x "${BIN_DIR}/rclone" ]; then
     curl -fsSL --retry 3 \
         "https://downloads.rclone.org/v${RCLONE_VERSION}/rclone-v${RCLONE_VERSION}-osx-${RCLONE_ARCH}.zip" \
         -o "${RCLONE_ZIP}"
+    if [ -z "${RCLONE_SHA256:-}" ]; then
+        RCLONE_SHA256="$(curl -fsSL --retry 3 "https://downloads.rclone.org/v${RCLONE_VERSION}/SHA256SUMS" \
+            | awk -v f="rclone-v${RCLONE_VERSION}-osx-${RCLONE_ARCH}.zip" '$2 == f {print $1; exit}' || true)"
+    fi
+    verify_sha256 "${RCLONE_ZIP}" "${RCLONE_SHA256:-}" "rclone-v${RCLONE_VERSION}-osx-${RCLONE_ARCH}.zip"
     rm -rf "${WORK_DIR}/rclone-extract"
     unzip -qo "${RCLONE_ZIP}" -d "${WORK_DIR}/rclone-extract"
     RCLONE_BIN="$(find "${WORK_DIR}/rclone-extract" -maxdepth 2 -type f -name rclone -print -quit)"
@@ -148,6 +180,7 @@ if [ ! -s "${TESSDATA_DIR}/eng.traineddata" ]; then
     curl -fsSL --retry 3 \
         "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata" \
         -o "${TESSDATA_DIR}/eng.traineddata.part"
+    verify_sha256 "${TESSDATA_DIR}/eng.traineddata.part" "${TESSDATA_ENG_SHA256:-}" "eng.traineddata"
     mv "${TESSDATA_DIR}/eng.traineddata.part" "${TESSDATA_DIR}/eng.traineddata"
 fi
 

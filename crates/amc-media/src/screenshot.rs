@@ -180,13 +180,13 @@ pub fn extract_audio_meter_track_for_stream(
     if let Some(idx) = audio_stream_index {
         cmd.args(["-map", &format!("0:a:{idx}")]);
     }
-    let out = cmd
+    let mut child = cmd
         .args([
             "-vn",
             "-sn",
             "-dn",
             "-t",
-            "14400", // Cap at 4 hours to bound memory
+            "14400", // Cap at 4 hours
             "-af",
             &af,
             "-ac",
@@ -198,14 +198,21 @@ pub fn extract_audio_meter_track_for_stream(
             "pipe:1",
         ])
         .stdin(Stdio::null())
-        .output()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
 
-    if !out.status.success() || out.stdout.is_empty() {
-        return Err(ScreenshotError::NoAudio);
-    }
-    let track =
-        AudioMeterTrack::from_multichannel_s16le_pcm(&out.stdout, channels, SAMPLE_RATE, bucket_ms);
-    if track.is_empty() {
+    let mut stdout = child.stdout.take().ok_or(ScreenshotError::NoAudio)?;
+    let track_res = AudioMeterTrack::from_multichannel_s16le_reader(
+        &mut stdout,
+        channels,
+        SAMPLE_RATE,
+        bucket_ms,
+    );
+    drop(stdout);
+    let status = child.wait()?;
+    let track = track_res?;
+    if !status.success() || track.is_empty() {
         return Err(ScreenshotError::NoAudio);
     }
     Ok(track)

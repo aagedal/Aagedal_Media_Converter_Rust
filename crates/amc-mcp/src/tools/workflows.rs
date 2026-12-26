@@ -386,7 +386,31 @@ pub(crate) fn handle_ocr_bitmap_subtitles(
         .get("language")
         .and_then(Value::as_str)
         .unwrap_or(&settings.ocr_language)
+        .trim()
         .to_string();
+    if !amc_media::is_valid_tesseract_language(&language) {
+        return Err(format!(
+            "Invalid `language` `{language}`: expected `auto` or `+`-separated Tesseract language codes (ASCII letters, digits, underscores only)."
+        ));
+    }
+    if input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("idx"))
+    {
+        let sub_lower = input.with_extension("sub");
+        let sub_upper = input.with_extension("SUB");
+        let sub_candidate = if sub_lower.is_file() {
+            Some(sub_lower)
+        } else if sub_upper.is_file() {
+            Some(sub_upper)
+        } else {
+            None
+        };
+        if let Some(sub_path) = sub_candidate {
+            crate::policy::ensure_mcp_read_target_allowed(&sub_path, settings)?;
+        }
+    }
     let track_index = args
         .get("track_index")
         .and_then(Value::as_u64)
@@ -695,8 +719,14 @@ pub(crate) fn handle_upload_rclone(
     if let Some(us) = args.get("upload_sidecars").and_then(Value::as_bool) {
         cfg.upload_sidecars = us;
     }
+    let local_path = Path::new(local_str);
+    if cfg.upload_sidecars && local_path.is_file() {
+        for sidecar in amc_core::discover_sidecar_files_filtered(local_path, &cfg.sidecar_filter) {
+            crate::policy::ensure_mcp_read_target_allowed(&sidecar, settings)?;
+        }
+    }
     let (remote, sidecars) =
-        run_rclone_upload_with_sidecars(rclone, Path::new(local_str), &cfg, cancel, |_| {})
+        run_rclone_upload_with_sidecars(rclone, local_path, &cfg, cancel, |_| {})
             .map_err(|e| e.to_string())?;
     Ok(json!({
         "status": "done",

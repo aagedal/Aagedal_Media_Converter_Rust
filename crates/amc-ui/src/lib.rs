@@ -13,6 +13,7 @@ pub(crate) mod macos_metal;
 pub mod merge_view;
 pub mod metadata_view;
 pub mod mpv_preview;
+pub mod player_core;
 pub mod queue_card;
 pub mod settings_view;
 pub mod transcription_view;
@@ -106,7 +107,9 @@ pub fn launch_app(initial_files: Vec<PathBuf>) {
 }
 
 pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
-    start_single_instance_listener();
+    if !acquire_or_forward_single_instance(&launch_opts) {
+        return;
+    }
     let app_entity: std::rc::Rc<std::cell::RefCell<Option<Entity<ConverterAppView>>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let app_entity_open = app_entity.clone();
@@ -446,18 +449,35 @@ pub fn single_instance_socket_path() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn ensure_private_ipc_dir(sock: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    if let Some(parent) = sock.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+fn ensure_private_ipc_dir(sock: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    unsafe extern "C" {
+        fn geteuid() -> u32;
     }
+    let Some(parent) = sock.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    if meta.uid() != unsafe { geteuid() } {
+        return false;
+    }
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).is_ok()
 }
 
 #[cfg(unix)]
 fn acquire_single_instance_lock(sock: &Path) -> Option<std::fs::File> {
     use std::os::unix::fs::PermissionsExt as _;
-    ensure_private_ipc_dir(sock);
+    if !ensure_private_ipc_dir(sock) {
+        return None;
+    }
     let lock_path = sock.with_extension("lock");
     std::fs::OpenOptions::new()
         .create(true)
@@ -542,74 +562,96 @@ fn absolutize_cli_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
+#[cfg(unix)]
+fn forward_over_socket(sock: &Path, opts: &CliLaunchOptions) -> bool {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return false;
+    };
+    if !peer_matches_current_uid(&stream) {
+        return false;
+    }
+    let timeout = Some(std::time::Duration::from_millis(1200));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let paths: Vec<String> = opts
+        .initial_files
+        .iter()
+        .map(|p| absolutize_cli_path(p).to_string_lossy().into_owned())
+        .collect();
+    let preset_json = opts
+        .preset_override
+        .and_then(|p| serde_json::to_value(p).ok());
+    let out_dir_str = opts
+        .output_dir_override
+        .as_ref()
+        .map(|p| absolutize_cli_path(p).to_string_lossy().into_owned());
+    let payload = serde_json::json!({
+        "files": paths,
+        "preset_override": preset_json,
+        "output_dir_override": out_dir_str,
+        "auto_start": opts.auto_start,
+        "quit_on_complete": opts.quit_on_complete,
+        "overwrite": opts.overwrite,
+    });
+    if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
+        let mut reader = std::io::BufReader::new(stream);
+        let mut ack = String::new();
+        if reader.read_line(&mut ack).is_ok() && ack.trim() == "ok" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Attempts to forward CLI launch options (files + preset/output/auto-start/quit flags) to an
 /// already running GUI instance over Unix IPC. Returns `true` if accepted.
 pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
     #[cfg(unix)]
     {
-        use std::io::{BufRead as _, Write as _};
-        use std::os::unix::net::UnixStream;
         let sock = single_instance_socket_path();
-        // Coordinate with `start_single_instance_listener` via the shared lockfile so
-        // near-simultaneous launches serialize cleanly instead of spawning duplicate windows.
-        let _lock = acquire_single_instance_lock(&sock);
-        if let Ok(mut stream) = UnixStream::connect(&sock) {
-            let timeout = Some(std::time::Duration::from_millis(1200));
-            let _ = stream.set_read_timeout(timeout);
-            let _ = stream.set_write_timeout(timeout);
-            let paths: Vec<String> = opts
-                .initial_files
-                .iter()
-                .map(|p| absolutize_cli_path(p).to_string_lossy().into_owned())
-                .collect();
-            let preset_json = opts
-                .preset_override
-                .and_then(|p| serde_json::to_value(p).ok());
-            let out_dir_str = opts
-                .output_dir_override
-                .as_ref()
-                .map(|p| absolutize_cli_path(p).to_string_lossy().into_owned());
-            let payload = serde_json::json!({
-                "files": paths,
-                "preset_override": preset_json,
-                "output_dir_override": out_dir_str,
-                "auto_start": opts.auto_start,
-                "quit_on_complete": opts.quit_on_complete,
-                "overwrite": opts.overwrite,
-            });
-            if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
-                let mut reader = std::io::BufReader::new(stream);
-                let mut ack = String::new();
-                if reader.read_line(&mut ack).is_ok() && ack.trim() == "ok" {
-                    return true;
-                }
-            }
-        }
+        let Some(_lock) = acquire_single_instance_lock(&sock) else {
+            return false;
+        };
+        forward_over_socket(&sock, opts)
     }
     #[cfg(not(unix))]
-    let _ = opts;
-    false
+    {
+        let _ = opts;
+        false
+    }
 }
 
-fn start_single_instance_listener() {
+/// Atomically coordinates single-instance startup under the shared lockfile:
+/// - If an existing same-UID instance is listening, forwards `opts` and returns `false` (caller should exit).
+/// - Otherwise binds the listener socket, spawns the accept thread, and returns `true` (caller owns the GUI).
+fn acquire_or_forward_single_instance(opts: &CliLaunchOptions) -> bool {
     #[cfg(unix)]
     {
         use std::io::{BufRead as _, Read as _, Write as _};
         use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::os::unix::net::UnixListener;
         const MAX_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
         let sock = single_instance_socket_path();
-        let _lock_file = acquire_single_instance_lock(&sock);
+        let Some(_lock_file) = acquire_single_instance_lock(&sock) else {
+            // Refused to use an untrusted IPC directory (e.g. symlink or foreign owner);
+            // still launch the app without binding a shared socket.
+            return true;
+        };
+
+        if forward_over_socket(&sock, opts) {
+            return false;
+        }
 
         let listener = match UnixListener::bind(&sock) {
             Ok(l) => Some(l),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                if UnixStream::connect(&sock).is_err() {
-                    let _ = std::fs::remove_file(&sock);
-                    UnixListener::bind(&sock).ok()
-                } else {
-                    None
+                if forward_over_socket(&sock, opts) {
+                    return false;
                 }
+                let _ = std::fs::remove_file(&sock);
+                UnixListener::bind(&sock).ok()
             }
             Err(_) => None,
         };
@@ -690,6 +732,12 @@ fn start_single_instance_listener() {
                 }
             });
         }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = opts;
+        true
     }
 }
 

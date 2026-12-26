@@ -1,6 +1,6 @@
 use crate::design;
 use crate::mpv_preview::{
-    TimecodeDisplayMode, mpv_frame_to_render_image, png_bytes_to_render_image,
+    TimecodeDisplayMode, mpv_bgra_frame_to_render_image, png_bytes_to_render_image,
     render_stereo_audio_meter,
 };
 use crate::queue_card::render_draggable_file_chip;
@@ -271,12 +271,9 @@ impl MergeView {
             }
         });
 
-        let (player, player_error) = match MpvPlayer::new() {
-            Ok(p) => (Some(Arc::new(Mutex::new(p))), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
-
-        let mut view = Self {
+        // Initialize `libmpv` lazily on first clip load/seek so cold app startup never pays for
+        // a second player instance or background polling when MergeView is unused.
+        Self {
             focus_handle: cx.focus_handle(),
             binaries,
             output_dir,
@@ -309,8 +306,8 @@ impl MergeView {
             native_mxf_trimmed_merge: true,
             export_stitch_markers: false,
             ignore_stitch_timecode_trim_offset: false,
-            player,
-            player_error,
+            player: None,
+            player_error: None,
             current_frame: None,
             loaded_clip_index: None,
             loaded_clip_path: None,
@@ -339,13 +336,7 @@ impl MergeView {
             conformance_dialog_step: None,
             conformance_dialog_ref_idx: 0,
             _subscriptions: vec![stem_sub, marker_sub],
-        };
-
-        if view.player.is_some() {
-            view.start_render_loop(cx);
         }
-
-        view
     }
 
     pub fn sync_config(
@@ -728,26 +719,52 @@ impl MergeView {
             .unwrap_or(self.fps as f64)
     }
 
+    fn ensure_player(&mut self) {
+        if self.player.is_some() || self.player_error.is_some() {
+            return;
+        }
+        match MpvPlayer::new() {
+            Ok(p) => self.player = Some(Arc::new(Mutex::new(p))),
+            Err(e) => self.player_error = Some(e.to_string()),
+        }
+    }
+
+    fn ensure_render_loop(&mut self, cx: &mut Context<Self>) {
+        if self._poll_task.is_none() && self.player.is_some() {
+            self.start_render_loop(cx);
+        }
+    }
+
     fn start_render_loop(&mut self, cx: &mut Context<Self>) {
         let Some(player) = self.player.clone() else {
             return;
         };
         let task = cx.spawn(async move |this, cx| {
+            let mut idle_ticks = 0u8;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(33))
                     .await;
 
-                let (active, should_tick) = this
+                let (active, should_tick, needs_keep_alive) = this
                     .read_with(cx, |view, _| {
                         let has = !view.clips.is_empty();
                         let loaded = view.loaded_clip_path.is_some();
-                        (has && loaded, view.is_playing || view.current_frame.is_none())
+                        let needs_frame =
+                            view.current_frame.is_none() || view.pending_seek_source_time.is_some();
+                        (
+                            has && loaded,
+                            view.is_playing || needs_frame,
+                            view.is_playing || needs_frame,
+                        )
                     })
-                    .unwrap_or((false, false));
+                    .unwrap_or((false, false, false));
 
                 if !active {
-                    continue;
+                    let _ = this.update(cx, |view, _| {
+                        view._poll_task = None;
+                    });
+                    break;
                 }
 
                 let p_bg = player.clone();
@@ -759,9 +776,9 @@ impl MergeView {
                         };
                         let state = p.state();
                         let frame = if should_tick || p.has_frame_update() {
-                            p.render_rgba(640, 360)
+                            p.render_bgra(640, 360)
                                 .ok()
-                                .and_then(mpv_frame_to_render_image)
+                                .and_then(mpv_bgra_frame_to_render_image)
                         } else {
                             None
                         };
@@ -772,6 +789,20 @@ impl MergeView {
                 let Some((state, frame)) = tick else {
                     continue;
                 };
+
+                if !needs_keep_alive && frame.is_none() {
+                    idle_ticks = idle_ticks.saturating_add(1);
+                    if idle_ticks >= 3 {
+                        // Paused and settled with a rendered frame: stop polling so MergeView
+                        // consumes 0% CPU while idle or hidden. Next seek/play restarts the loop.
+                        let _ = this.update(cx, |view, _| {
+                            view._poll_task = None;
+                        });
+                        break;
+                    }
+                } else {
+                    idle_ticks = 0;
+                }
 
                 let update_ok = this.update(cx, |view, cx| {
                     let mut changed = false;
@@ -881,6 +912,7 @@ impl MergeView {
         self.loaded_clip_path = Some(clip_path.clone());
         self.is_playing = keep_playing;
 
+        self.ensure_player();
         if let Some(player) = &self.player
             && let Ok(mut p) = player.lock()
         {
@@ -896,6 +928,7 @@ impl MergeView {
                 let _ = p.set_speed(self.shuttle_speed);
             }
         }
+        self.ensure_render_loop(cx);
         cx.notify();
     }
 

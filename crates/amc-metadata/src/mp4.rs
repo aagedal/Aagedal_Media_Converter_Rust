@@ -203,16 +203,42 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
         .filter(|b| b.box_type == *b"mfra")
         .map(|b| b.file_offset);
 
-    // Check if the insertion point already ends with an XMP `uuid` box we can cleanly replace,
-    // OR if an earlier XMP `uuid` exists anywhere in the file (we avoid shifting `mdat`;
-    // instead we convert any earlier XMP box to `free` in-place and write the fresh XMP box).
-    let unique_tag = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".amc_tmp.{}.{unique_tag}", std::process::id()));
-    let tmp_path = std::path::PathBuf::from(tmp_os);
+    // Create a non-predictable staging file in the same directory using `create_new(true)`
+    // (`O_CREAT | O_EXCL`) so we never follow a pre-existing symlink or clobber a peer write.
+    let (tmp_path, mut out) = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let mut created = None;
+        for attempt in 0u64..16 {
+            let unique_tag = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_os = path.as_os_str().to_os_string();
+            tmp_os.push(format!(".amc_tmp.{pid}.{unique_tag}.{seq}.{attempt}"));
+            let candidate = std::path::PathBuf::from(tmp_os);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Failed to allocate unique temporary staging file for MP4 XMP write",
+            )
+        })?
+    };
 
     struct TempCleanup(std::path::PathBuf, bool);
     impl Drop for TempCleanup {
@@ -223,7 +249,6 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
         }
     }
     let mut cleanup = TempCleanup(tmp_path.clone(), true);
-    let mut out = File::create(&tmp_path)?;
 
     let box_before_insert = if trailing_mfra_offset.is_some() {
         top_boxes.get(top_boxes.len().saturating_sub(2))
@@ -312,6 +337,7 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
     }
 
     out.flush()?;
+    out.sync_all()?;
     if let Ok(src_meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp_path, src_meta.permissions());
     }

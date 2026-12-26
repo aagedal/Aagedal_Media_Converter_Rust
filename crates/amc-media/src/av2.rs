@@ -933,11 +933,32 @@ where
         .ok_or_else(|| Av2RunError::ProcessFailed("Failed to capture ffmpeg stdout".into()))?;
     let ff_stderr = ff_child.stderr.take();
     let ff_err_handle = thread::spawn(move || {
-        let mut s = String::new();
+        const MAX_STDERR_BYTES: usize = 64 * 1024;
+        let mut ring: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
         if let Some(mut e) = ff_stderr {
-            let _ = e.read_to_string(&mut s);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match e.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if n >= MAX_STDERR_BYTES {
+                            ring.clear();
+                            ring.extend(&chunk[n - MAX_STDERR_BYTES..n]);
+                        } else {
+                            let overflow = (ring.len() + n).saturating_sub(MAX_STDERR_BYTES);
+                            if overflow > 0 {
+                                ring.drain(..overflow);
+                            }
+                            ring.extend(&chunk[..n]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
         }
-        s
+        let bytes: Vec<u8> = ring.into_iter().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     });
 
     let mut avm_child = match Command::new(avmenc_path)
@@ -960,6 +981,7 @@ where
     let latest_frame_bg = Arc::clone(&latest_frame);
     let avm_stderr = avm_child.stderr.take();
     let avm_err_handle = thread::spawn(move || {
+        const MAX_STDERR_BYTES: usize = 64 * 1024;
         let mut full = String::new();
         if let Some(mut e) = avm_stderr {
             let mut buf = [0u8; 1024];
@@ -970,6 +992,13 @@ where
                     Ok(n) => {
                         let chunk = String::from_utf8_lossy(&buf[..n]);
                         full.push_str(&chunk);
+                        if full.len() > MAX_STDERR_BYTES {
+                            let mut trim_to = full.len() - MAX_STDERR_BYTES;
+                            while trim_to < full.len() && !full.is_char_boundary(trim_to) {
+                                trim_to += 1;
+                            }
+                            full.drain(..trim_to);
+                        }
                         tail.push_str(&chunk);
                         if let Some(frame) = parse_avmenc_encoded_frame(&tail) {
                             latest_frame_bg.fetch_max(frame, Ordering::Relaxed);
@@ -982,6 +1011,7 @@ where
                             tail.drain(..keep);
                         }
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }

@@ -1788,8 +1788,9 @@ impl ConverterAppView {
         let metadata_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search fields & values (Ctrl+F)…")
         });
+        let queue_search_placeholder = tr(settings.app_language, UiKey::QueueSearchPlaceholder);
         let queue_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter queue (Ctrl+F)…")
+            InputState::new(window, cx).placeholder(queue_search_placeholder)
         });
         let inline_comment_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Metadata comment (Enter to finish · Tab next)…")
@@ -2180,45 +2181,63 @@ impl ConverterAppView {
                 encode_duration_secs,
             } => {
                 if this.settings.post_conversion.record_encode_history {
-                    let (dev_id, host) = local_history_device_identity();
-                    let input_size_bytes: u64 = source_paths
-                        .iter()
-                        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-                        .sum();
-                    let output_size_bytes = if output_path.is_dir() {
-                        amc_media::measure_dir_bytes(output_path)
-                    } else {
-                        std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0)
-                    };
-                    let primary_src = source_paths
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| output_path.clone());
-                    this.encode_history.record(EncodeHistoryEntry {
-                        id: uuid::Uuid::new_v4(),
-                        timestamp_utc: now_utc_secs(),
-                        source_path: primary_src,
-                        output_path: Some(output_path.clone()),
-                        preset_name: preset_name.clone(),
-                        outcome: EncodeOutcome::Succeeded,
-                        input_size_bytes,
-                        output_size_bytes,
-                        media_duration_secs: *media_duration_secs,
-                        encode_duration_secs: *encode_duration_secs,
-                        error_message: None,
-                        device_id: Some(dev_id),
-                        machine_name: Some(host),
-                        source_paths: source_paths.clone(),
-                        is_merge: true,
-                        package_metadata: None,
-                        source_url: None,
-                        session_id: Some(this.app_session_id),
-                        source_facts: None,
-                        recipe: None,
-                    });
-                    let _ = this.encode_history.save();
-                    this.sync_history_view(cx);
-                    this.sync_encode_history_if_enabled(cx);
+                    let out_bg = output_path.clone();
+                    let srcs_bg = source_paths.clone();
+                    let out_for_rec = output_path.clone();
+                    let srcs_for_rec = source_paths.clone();
+                    let preset_name_bg = preset_name.clone();
+                    let media_dur = *media_duration_secs;
+                    let encode_dur = *encode_duration_secs;
+                    cx.spawn(async move |this, cx| {
+                        let (input_size_bytes, output_size_bytes) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let in_bytes: u64 = srcs_bg
+                                    .iter()
+                                    .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                                    .sum();
+                                let out_bytes = if out_bg.is_dir() {
+                                    amc_media::measure_dir_bytes(&out_bg)
+                                } else {
+                                    std::fs::metadata(&out_bg).map(|m| m.len()).unwrap_or(0)
+                                };
+                                (in_bytes, out_bytes)
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            let (dev_id, host) = local_history_device_identity();
+                            let primary_src = srcs_for_rec
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| out_for_rec.clone());
+                            this.encode_history.record(EncodeHistoryEntry {
+                                id: uuid::Uuid::new_v4(),
+                                timestamp_utc: now_utc_secs(),
+                                source_path: primary_src,
+                                output_path: Some(out_for_rec),
+                                preset_name: preset_name_bg,
+                                outcome: EncodeOutcome::Succeeded,
+                                input_size_bytes,
+                                output_size_bytes,
+                                media_duration_secs: media_dur,
+                                encode_duration_secs: encode_dur,
+                                error_message: None,
+                                device_id: Some(dev_id),
+                                machine_name: Some(host),
+                                source_paths: srcs_for_rec,
+                                is_merge: true,
+                                package_metadata: None,
+                                source_url: None,
+                                session_id: Some(this.app_session_id),
+                                source_facts: None,
+                                recipe: None,
+                            });
+                            let _ = this.encode_history.save();
+                            this.sync_history_view(cx);
+                            this.sync_encode_history_if_enabled(cx);
+                        });
+                    })
+                    .detach();
                 }
                 if output_path.is_file() {
                     amc_media::CompletedOutputLedger::update_default(|ledger| {
@@ -7983,26 +8002,40 @@ impl ConverterAppView {
                                 item.output_path = Some(final_path.clone());
                             }
                             if final_path.is_file() || final_path.is_dir() {
-                                if let Ok(mut guard) = view.watch_scanner.lock() {
-                                    if final_path.is_file() {
+                                if final_path.is_file() {
+                                    if let Ok(mut guard) = view.watch_scanner.lock() {
                                         guard.mark_processed(final_path.clone());
-                                    } else if final_path.is_dir() {
-                                        // Mark all files inside directory outputs (DCP/IMF packages,
-                                        // Image Sequences) so Watch Folder never re-ingests them.
-                                        let mut stack = vec![final_path.clone()];
-                                        while let Some(dir) = stack.pop() {
-                                            if let Ok(entries) = std::fs::read_dir(&dir) {
-                                                for entry in entries.flatten() {
-                                                    let p = entry.path();
-                                                    if p.is_dir() {
-                                                        stack.push(p);
-                                                    } else if p.is_file() {
-                                                        guard.mark_processed(p);
+                                    }
+                                } else if final_path.is_dir() {
+                                    // Mark all files inside directory outputs (DCP/IMF packages,
+                                    // Image Sequences) off the UI thread so Watch Folder never re-ingests them.
+                                    let dir_root = final_path.clone();
+                                    let scanner_bg = view.watch_scanner.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            let mut found = Vec::new();
+                                            let mut stack = vec![dir_root];
+                                            while let Some(dir) = stack.pop() {
+                                                if let Ok(entries) = std::fs::read_dir(&dir) {
+                                                    for entry in entries.flatten() {
+                                                        let p = entry.path();
+                                                        if p.is_dir() {
+                                                            stack.push(p);
+                                                        } else if p.is_file() {
+                                                            found.push(p);
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                    }
+                                            if !found.is_empty()
+                                                && let Ok(mut guard) = scanner_bg.lock()
+                                            {
+                                                for p in found {
+                                                    guard.mark_processed(p);
+                                                }
+                                            }
+                                        })
+                                        .detach();
                                 }
                                 probed_output = Some(final_path.clone());
                             }
@@ -11663,9 +11696,9 @@ impl ConverterAppView {
         }
 
         let allow_global_shortcut = self.confirm_action.is_none()
-            && self.active_sheet.is_none()
             && (cmd_mod
-                || (self.active_page == ActivePage::Queue
+                || (self.active_sheet.is_none()
+                    && self.active_page == ActivePage::Queue
                     && !self.any_inspector_input_focused(window, cx)));
         if allow_global_shortcut
             && let Some(cmd) = self.settings.shortcuts.resolve(
@@ -16059,7 +16092,7 @@ impl ConverterAppView {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(fg)
-                                    .child("Clip Overrides & Inspector"),
+                                    .child(tr(self.settings.app_language, UiKey::InspectorTitle)),
                             )
                             .child(
                                 div()
@@ -20391,14 +20424,15 @@ impl Render for ConverterAppView {
             .map(|g| g.pending_files().len())
             .unwrap_or(self.watch_pending_count);
         let entity = cx.entity().clone();
-        let group_cards: Vec<AnyElement> = self
-            .groups
-            .iter()
-            .filter(|g| {
-                self.queue_filter.matches(g.effective_status())
-                    && self.group_matches_queue_search(g)
-            })
-            .map(|group| {
+        let on_queue_page = self.active_page == ActivePage::Queue;
+        let group_cards: Vec<AnyElement> = if on_queue_page {
+            self.groups
+                .iter()
+                .filter(|g| {
+                    self.queue_filter.matches(g.effective_status())
+                        && self.group_matches_queue_search(g)
+                })
+                .map(|group| {
                 let e_sel = entity.clone();
                 let e_enc_grp = entity.clone();
                 let e_exp = entity.clone();
@@ -20901,16 +20935,20 @@ impl Render for ConverterAppView {
                 )
                 .into_any_element()
             })
-            .collect();
+            .collect()
+        } else {
+            Vec::new()
+        };
 
         let multi_select_active = self.selected_item_ids.len() >= 2;
-        let cards: Vec<AnyElement> = self
-            .items
-            .iter()
-            .filter(|item| {
-                self.queue_filter.matches(item.status) && self.item_matches_queue_search(item)
-            })
-            .map(|item| {
+        let eff_proc = self.settings.effective_filename_processing();
+        let cards: Vec<AnyElement> = if on_queue_page {
+            self.items
+                .iter()
+                .filter(|item| {
+                    self.queue_filter.matches(item.status) && self.item_matches_queue_search(item)
+                })
+                .map(|item| {
                 let e_select = entity.clone();
                 let e_ctx = entity.clone();
                 let e_encode_item = entity.clone();
@@ -21281,7 +21319,6 @@ impl Render for ConverterAppView {
                     .then_some(&self.inline_comment_input);
                 let inline_rename = (self.inline_rename_item_id == Some(item.id))
                     .then_some(&self.inline_rename_input);
-                let eff_proc = self.settings.effective_filename_processing();
                 render_queue_card(
                     item,
                     self.thumbnails.get(&item.id).cloned(),
@@ -21304,7 +21341,10 @@ impl Render for ConverterAppView {
                 )
                 .into_any_element()
             })
-            .collect();
+            .collect()
+        } else {
+            Vec::new()
+        };
 
         let watch_drawer = self
             .show_watch_drawer
@@ -21323,11 +21363,10 @@ impl Render for ConverterAppView {
             let e_copy_txt = entity.clone();
             let e_export = entity.clone();
             let e_clear = entity.clone();
-            let all_meta_items: Vec<QueueItem> = self
+            let all_meta_items: Vec<&QueueItem> = self
                 .items
                 .iter()
                 .chain(self.groups.iter().flat_map(|g| g.items.iter()))
-                .cloned()
                 .collect();
             render_metadata_viewer(
                 &self.metadata_view,
@@ -23149,7 +23188,7 @@ impl Render for ConverterAppView {
                                     Button::new("floating-stop-btn")
                                         .danger()
                                         .xsmall()
-                                        .label("Stop")
+                                        .label(tr(self.settings.app_language, UiKey::ActionStopEncoding))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_conversion(cx);
                                         })),

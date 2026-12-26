@@ -33,7 +33,7 @@ pub(crate) fn dispatch_tool(
         "check_binaries" => inspect::handle_check_binaries(settings, binaries),
         "diagnose_tools" => inspect::handle_diagnose_tools(settings, binaries),
         "inspect_mxf" => inspect::handle_inspect_mxf(args, binaries),
-        "rewrap_mxf" => inspect::handle_rewrap_mxf(args, binaries, cancel),
+        "rewrap_mxf" => inspect::handle_rewrap_mxf(args, settings, binaries, cancel),
         "probe_media" | "inspect_media" => inspect::handle_probe_media(args, binaries),
         "inspect_native_metadata" => inspect::handle_inspect_native_metadata(args),
         "write_mp4_xmp" => inspect::handle_write_mp4_xmp(args),

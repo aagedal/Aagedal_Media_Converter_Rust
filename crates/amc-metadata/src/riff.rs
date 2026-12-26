@@ -77,8 +77,11 @@ pub fn read_wav_metadata(path: &Path) -> Result<WavMetadata> {
     let mut ds64_data_size: Option<u64> = None;
     let mut ixml_fps: Option<f64> = None;
 
+    const MAX_RIFF_CHUNKS: usize = 16_384;
     let mut pos: u64 = 12;
-    while pos + 8 <= file_len {
+    let mut chunks_seen = 0usize;
+    while pos + 8 <= file_len && chunks_seen < MAX_RIFF_CHUNKS {
+        chunks_seen += 1;
         file.seek(SeekFrom::Start(pos))?;
         let mut chdr = [0u8; 8];
         if file.read_exact(&mut chdr).is_err() {
@@ -258,8 +261,11 @@ pub fn read_avi_metadata(path: &Path) -> Result<AviMetadata> {
     let mut avih_width: Option<u32> = None;
     let mut avih_height: Option<u32> = None;
 
+    const MAX_RIFF_CHUNKS: usize = 16_384;
     let mut pos: u64 = 12;
-    while pos + 8 <= file_len {
+    let mut chunks_seen = 0usize;
+    while pos + 8 <= file_len && chunks_seen < MAX_RIFF_CHUNKS {
+        chunks_seen += 1;
         file.seek(SeekFrom::Start(pos))?;
         let mut chdr = [0u8; 8];
         if file.read_exact(&mut chdr).is_err() {

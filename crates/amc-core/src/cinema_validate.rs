@@ -1200,7 +1200,18 @@ fn has_packing_list_marker(xml: &str) -> bool {
     false
 }
 
-/// Extracts text inside the first `<Tag>` or `<prefix:Tag>` element.
+fn unescape_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Extracts text inside the first `<Tag>` or `<prefix:Tag>` element, decoding XML entities.
 fn extract_tag_text(xml: &str, local_name: &str) -> Option<String> {
     let mut cursor = 0usize;
     while let Some(open_rel) = xml[cursor..].find('<') {
@@ -1216,11 +1227,13 @@ fn extract_tag_text(xml: &str, local_name: &str) -> Option<String> {
                 .next()
                 .unwrap_or("");
             let tag_local = tag_token.rsplit(':').next().unwrap_or(tag_token);
-            if tag_local == local_name && !header.ends_with('/') {
+            if tag_local == local_name && !header.trim_end().ends_with('/') {
                 let content_start = open + 1 + gt_rel + 1;
                 let close_full = format!("</{tag_token}>");
                 if let Some(close_rel) = xml[content_start..].find(&close_full) {
-                    return Some(xml[content_start..content_start + close_rel].trim().to_string());
+                    return Some(unescape_xml_entities(
+                        xml[content_start..content_start + close_rel].trim(),
+                    ));
                 }
             }
         }
@@ -1244,7 +1257,7 @@ fn extract_tag_blocks(xml: &str, local_name: &str) -> Vec<String> {
         if !header.starts_with('/')
             && !header.starts_with('?')
             && !header.starts_with('!')
-            && !header.ends_with('/')
+            && !header.trim_end().ends_with('/')
         {
             let tag_token = header
                 .split(|c: char| c.is_whitespace())
@@ -1608,5 +1621,15 @@ mod tests {
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let partial = validate_dcp_directory_with_progress(dir.path(), true, &cancel, |_, _| {});
         assert!(partial.issues.iter().any(|i| i.code == "VALIDATION_CANCELLED"));
+    }
+
+    #[test]
+    fn extract_tag_text_unescapes_xml_entities_and_handles_spaced_self_closing() {
+        let xml = "<Root><Empty /><Path>Film &amp; &quot;Trailer&quot; &apos;Cut&apos;.mxf</Path></Root>";
+        assert_eq!(extract_tag_text(xml, "Empty"), None);
+        assert_eq!(
+            extract_tag_text(xml, "Path").as_deref(),
+            Some("Film & \"Trailer\" 'Cut'.mxf")
+        );
     }
 }

@@ -33,10 +33,13 @@ pub fn read_flac_metadata(path: &Path) -> Result<FlacMetadata> {
         return Err(MetadataError::InvalidContainer("Not a FLAC stream".into()));
     }
 
+    const MAX_FLAC_BLOCKS: usize = 16_384;
     let mut meta = FlacMetadata::default();
     let mut pos: u64 = 4;
+    let mut blocks_seen = 0usize;
 
-    loop {
+    while blocks_seen < MAX_FLAC_BLOCKS {
+        blocks_seen += 1;
         if pos + 4 > file_len {
             break;
         }

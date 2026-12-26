@@ -1,23 +1,27 @@
 //! Build script for `amc-app`.
 //!
-//! On Apple Silicon macOS, ensures a self-contained `libmpv.2.dylib` (from `MPVKit-GPL`) is built
-//! and cached automatically when running `cargo run` / `cargo build` if no `libmpv` is already
-//! installed in the repo, user Application Support directory, or Homebrew.
+//! On Apple Silicon macOS, can optionally build and cache a self-contained `libmpv.2.dylib`
+//! (from `MPVKit-GPL`) when `AMC_AUTO_BUILD_LIBMPV=1` (or `AMC_FORCE_BUILD_LIBMPV=1`) is set.
+//! By default, `cargo build`/`cargo check` never performs network downloads or writes outside
+//! `OUT_DIR` — if `libmpv.2.dylib` is not installed yet, a concise warning points to the setup script.
 //!
 //! Controls:
-//! - `AMC_SKIP_LIBMPV_BUILD=1`: skip automatic macOS `libmpv` bootstrap
+//! - `AMC_AUTO_BUILD_LIBMPV=1`: opt-in automatic macOS `libmpv` bootstrap during build
 //! - `AMC_FORCE_BUILD_LIBMPV=1`: force rebuilding `libmpv.2.dylib` from MPVKit even if installed
-//! - `AMC_LIBMPV_PATH=/path/to/libmpv.2.dylib`: use a custom `libmpv` path (skips auto-build)
+//! - `AMC_SKIP_LIBMPV_BUILD=1`: explicitly suppress automatic macOS `libmpv` bootstrap
+//! - `AMC_LIBMPV_PATH=/path/to/libmpv.2.dylib`: use a custom `libmpv` path
 
 fn ensure_macos_libmpv() {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
 
     println!("cargo:rerun-if-env-changed=AMC_LIBMPV_PATH");
+    println!("cargo:rerun-if-env-changed=AMC_AUTO_BUILD_LIBMPV");
     println!("cargo:rerun-if-env-changed=AMC_SKIP_LIBMPV_BUILD");
     println!("cargo:rerun-if-env-changed=AMC_FORCE_BUILD_LIBMPV");
     println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
@@ -47,6 +51,10 @@ fn ensure_macos_libmpv() {
     let force = std::env::var("AMC_FORCE_BUILD_LIBMPV")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false);
+    let auto_build = force
+        || std::env::var("AMC_AUTO_BUILD_LIBMPV")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+            .unwrap_or(false);
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let user_dylib = home.as_ref().map(|h| {
@@ -71,6 +79,13 @@ fn ensure_macos_libmpv() {
         {
             return;
         }
+    }
+
+    if !auto_build {
+        println!(
+            "cargo:warning=libmpv.2.dylib not found; run `packaging/macos/build-libmpv-from-mpvkit.sh --install-user` (or set AMC_AUTO_BUILD_LIBMPV=1 / `brew install mpv`) for embedded preview playback."
+        );
+        return;
     }
 
     // Respect Cargo's offline mode (e.g. `cargo check --offline` or sandboxed CI).

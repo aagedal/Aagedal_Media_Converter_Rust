@@ -110,7 +110,7 @@ fn mcp_jobs_path() -> Option<PathBuf> {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
     if pid == std::process::id() {
@@ -216,13 +216,9 @@ pub(crate) fn save_persisted_mcp_jobs(jobs: &HashMap<Uuid, McpJobRecord>) {
         .map(|item| (item.id, item))
         .collect();
     for r in jobs.values() {
-        // Keep fresher records written by another live process intact unless this process owns `r`.
-        if r.owner_pid != my_pid
-            && merged
-                .get(&r.id)
-                .and_then(|existing| existing.owner_pid)
-                .is_some_and(is_pid_alive)
-        {
+        // Only write records owned by this process; foreign-PID records loaded at startup must
+        // never clobber fresher state (e.g. `Done`) written on disk by their owning process.
+        if r.owner_pid != my_pid {
             continue;
         }
         merged.insert(
@@ -342,11 +338,24 @@ pub(crate) fn handle_cancel_job(args: &Value) -> Result<Value, String> {
     let rec = guard
         .get_mut(&id)
         .ok_or_else(|| format!("Unknown job_id `{raw_id}`"))?;
-    if matches!(rec.state, McpJobState::Queued | McpJobState::Running) {
+    if rec.owner_pid != std::process::id() {
+        return Err(format!(
+            "Cannot cancel job `{raw_id}` owned by another MCP server process (pid {})",
+            rec.owner_pid
+        ));
+    }
+    let transitioned = if matches!(rec.state, McpJobState::Queued | McpJobState::Running) {
         rec.cancel_flag.store(true, Ordering::Release);
         rec.state = McpJobState::Cancelling;
+        true
+    } else {
+        false
+    };
+    let out = rec.to_json();
+    if transitioned {
+        save_persisted_mcp_jobs(&guard);
     }
-    Ok(rec.to_json())
+    Ok(out)
 }
 
 pub(crate) fn handle_wait_for_job(args: &Value, cancel: CancelFlag) -> Result<Value, String> {
