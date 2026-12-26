@@ -672,8 +672,9 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let search_placeholder = tr(settings.app_language, UiKey::SettingsSearchPlaceholder);
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder));
         let filename_template_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("{name}{suffix}");
             s.set_value(settings.filename_template.clone(), window, cx);

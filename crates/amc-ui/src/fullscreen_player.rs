@@ -697,25 +697,14 @@ impl FullscreenPlayerView {
                         || view.state.reverse != state.reverse
                         || (view.state.duration - state.duration).abs() > 0.05;
                     view.state = state;
-                    let mut peak_changed = false;
-                    if let Some(meter) = &view.audio_meter {
-                        let ch_n = meter.channel_count();
-                        let sample = if !view.state.paused {
-                            meter.sample_at(view.state.position).unwrap_or_default()
-                        } else {
-                            AudioMeterSample::default()
-                        };
-                        for (ch, slot) in view.peak_hold_db.iter_mut().enumerate().take(ch_n) {
-                            let prev = *slot;
-                            let next = (prev - 0.6)
-                                .max(sample.peak_db(ch))
-                                .max(METER_FLOOR_DB);
-                            *slot = next;
-                            if (prev - next).abs() > 0.05 {
-                                peak_changed = true;
-                            }
-                        }
-                    }
+                    let peak_changed = view.audio_meter.as_ref().is_some_and(|meter| {
+                        crate::player_core::update_peak_hold_bars(
+                            &mut view.peak_hold_db,
+                            meter,
+                            view.state.paused,
+                            view.state.position,
+                        )
+                    });
                     let end_target = view
                         .trim
                         .end
@@ -3206,19 +3195,7 @@ impl Drop for FullscreenPlayerView {
         }
         self._poll_task = None;
         if let Some(player) = self.player.take() {
-            if let Ok(guard) = player.try_lock() {
-                let _ = guard.set_paused(true);
-                let _ = guard.stop();
-            }
-            // Drop `MpvPlayer` off the UI thread so `mpv_terminate_destroy` + MoltenVK teardown
-            // never stall AppKit/GPUI (`MetalLayerKeepalive` dispatches `objc_release` to main).
-            std::thread::spawn(move || {
-                if let Ok(guard) = player.lock() {
-                    let _ = guard.set_paused(true);
-                    let _ = guard.stop();
-                }
-                drop(player);
-            });
+            crate::player_core::dispose_player_async(player);
         }
         #[cfg(target_os = "macos")]
         if let Some(host) = self.metal_host.take() {

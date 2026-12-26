@@ -80,9 +80,10 @@ pub use mpv::{
 };
 pub use pipeline::{
     MxfPostProcessResult, apply_post_encode_mxf_processing,
-    apply_post_encode_mxf_processing_with_mca_defaults, build_mxf_mca_labels_for_output,
-    build_mxf_mca_labels_for_output_with_defaults, effective_output_target,
-    preset_is_directory_output, preset_supports_two_pass_loudness, probe_with_native_fallback,
+    apply_post_encode_mxf_processing_with_mca_defaults, av2_source_geometry_from_metadata,
+    build_mxf_mca_labels_for_output, build_mxf_mca_labels_for_output_with_defaults,
+    effective_output_target, native_waveform_config_from_options, preset_is_directory_output,
+    preset_supports_two_pass_loudness, probe_with_native_fallback,
 };
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, extract_container_attachment,

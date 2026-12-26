@@ -11,7 +11,7 @@ use amc_core::{
     offset_timecode_by_seconds, parse_timecode_jump,
 };
 use amc_media::{
-    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track_for_stream,
+    MpvPlayer, MpvState, extract_audio_meter_track_for_stream,
     extract_audio_spectrum_track_for_stream, extract_filmstrip_png,
     extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_channels,
     probe_keyframes,
@@ -734,49 +734,10 @@ pub(crate) fn render_vertical_audio_meter(
         .into_any_element()
 }
 
-/// Converts a native BGRA8 `MpvFrame` (from `MpvPlayer::render_bgra`) directly into a
-/// GPUI `RenderImage` with zero per-pixel channel swapping.
-pub fn mpv_bgra_frame_to_render_image(frame: MpvFrame) -> Option<Arc<RenderImage>> {
-    if frame.width == 0 || frame.height == 0 {
-        return None;
-    }
-    let buf = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
-    Some(Arc::new(RenderImage::new(smallvec![Frame::new(buf)])))
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct PendingScrubState {
-    /// Latest coalesced seek target `(seconds, exact)`.
-    pub(crate) seek: Option<(f64, bool)>,
-    /// Deferred pause/resume command applied on the background render thread (never blocks UI).
-    pub(crate) set_paused: Option<bool>,
-    /// `true` while the user is actively dragging the timeline scrubber or trim handles.
-    pub(crate) dragging: bool,
-    /// Deferred native macOS `CAMetalLayer` drawable size applied on the render thread when `try_lock()` misses.
-    #[cfg(target_os = "macos")]
-    pub(crate) surface_size: Option<(u32, u32)>,
-}
-
-/// Converts an RGBA8 `MpvFrame` into a GPUI `RenderImage` ready to paint via `img(...)`.
-pub fn mpv_frame_to_render_image(mut frame: MpvFrame) -> Option<Arc<RenderImage>> {
-    if frame.width == 0 || frame.height == 0 {
-        return None;
-    }
-    for px in frame.rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // RGBA -> BGRA for GPUI RenderImage
-    }
-    let buf = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
-    Some(Arc::new(RenderImage::new(smallvec![Frame::new(buf)])))
-}
-
-/// Converts PNG bytes into a GPUI `RenderImage`.
-pub fn png_bytes_to_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
-    let mut rgba = image::load_from_memory(png).ok()?.into_rgba8();
-    for px in rgba.as_flat_samples_mut().samples.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // RGBA -> BGRA for GPUI RenderImage
-    }
-    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba)])))
-}
+pub(crate) use crate::player_core::PendingScrubState;
+pub use crate::player_core::{
+    mpv_bgra_frame_to_render_image, mpv_frame_to_render_image, png_bytes_to_render_image,
+};
 
 pub struct MpvPreviewView {
     focus_handle: FocusHandle,
@@ -2757,25 +2718,14 @@ impl MpvPreviewView {
                         || view.state.reverse != state.reverse
                         || (view.state.duration - state.duration).abs() > 0.05;
                     view.state = state;
-                    let mut peak_changed = false;
-                    if let Some(meter) = &view.audio_meter {
-                        let ch_n = meter.channel_count();
-                        let sample = if !view.state.paused {
-                            meter.sample_at(view.state.position).unwrap_or_default()
-                        } else {
-                            AudioMeterSample::default()
-                        };
-                        for (ch, slot) in view.peak_hold_db.iter_mut().enumerate().take(ch_n) {
-                            let prev = *slot;
-                            let next = (prev - 0.6)
-                                .max(sample.peak_db(ch))
-                                .max(METER_FLOOR_DB);
-                            *slot = next;
-                            if (prev - next).abs() > 0.05 {
-                                peak_changed = true;
-                            }
-                        }
-                    }
+                    let peak_changed = view.audio_meter.as_ref().is_some_and(|meter| {
+                        crate::player_core::update_peak_hold_bars(
+                            &mut view.peak_hold_db,
+                            meter,
+                            view.state.paused,
+                            view.state.position,
+                        )
+                    });
                     if let Some(img) = maybe_frame {
                         view.current_frame = Some(img);
                     }
@@ -5829,19 +5779,7 @@ impl Drop for MpvPreviewView {
     fn drop(&mut self) {
         self._poll_task = None;
         if let Some(player) = self.player.take() {
-            if let Ok(guard) = player.try_lock() {
-                let _ = guard.set_paused(true);
-                let _ = guard.stop();
-            }
-            // Drop `MpvPlayer` off the UI thread so `mpv_terminate_destroy` + MoltenVK teardown
-            // never stall AppKit/GPUI (`MetalLayerKeepalive` dispatches `objc_release` to main).
-            std::thread::spawn(move || {
-                if let Ok(guard) = player.lock() {
-                    let _ = guard.set_paused(true);
-                    let _ = guard.stop();
-                }
-                drop(player);
-            });
+            crate::player_core::dispose_player_async(player);
         }
         #[cfg(target_os = "macos")]
         if let Some(host) = self.metal_host.take() {
@@ -5866,6 +5804,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn mpv_frame_to_render_image_rejects_empty_and_accepts_valid_rgba() {
+        use amc_media::MpvFrame;
         let bad = MpvFrame {
             width: 0,
             height: 0,

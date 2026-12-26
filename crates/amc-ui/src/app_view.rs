@@ -1788,8 +1788,9 @@ impl ConverterAppView {
         let metadata_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search fields & values (Ctrl+F)…")
         });
+        let queue_search_placeholder = tr(settings.app_language, UiKey::QueueSearchPlaceholder);
         let queue_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter queue (Ctrl+F)…")
+            InputState::new(window, cx).placeholder(queue_search_placeholder)
         });
         let inline_comment_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Metadata comment (Enter to finish · Tab next)…")
@@ -16091,7 +16092,7 @@ impl ConverterAppView {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(fg)
-                                    .child("Clip Overrides & Inspector"),
+                                    .child(tr(self.settings.app_language, UiKey::InspectorTitle)),
                             )
                             .child(
                                 div()
@@ -23187,7 +23188,7 @@ impl Render for ConverterAppView {
                                     Button::new("floating-stop-btn")
                                         .danger()
                                         .xsmall()
-                                        .label("Stop")
+                                        .label(tr(self.settings.app_language, UiKey::ActionStopEncoding))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_conversion(cx);
                                         })),

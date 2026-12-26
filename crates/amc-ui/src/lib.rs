@@ -13,6 +13,7 @@ pub(crate) mod macos_metal;
 pub mod merge_view;
 pub mod metadata_view;
 pub mod mpv_preview;
+pub mod player_core;
 pub mod queue_card;
 pub mod settings_view;
 pub mod transcription_view;
