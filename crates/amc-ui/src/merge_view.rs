@@ -1375,6 +1375,72 @@ impl MergeView {
         cx.notify();
     }
 
+    fn export_nle_project(&mut self, fmt: amc_nle::NleExportFormat, cx: &mut Context<Self>) {
+        if self.clips.is_empty() && self.markers.is_empty() {
+            self.notice = Some("Add clips or markers before exporting.".into());
+            cx.notify();
+            return;
+        }
+        let stem = self.resolved_stem(cx);
+        let fps = self.sequence_fps();
+        let first_dims = self.clips.first().and_then(|c| c.dimensions);
+        let (width, height) = self.resolution.dimensions(first_dims);
+        let clips = self.clips.clone();
+        let markers = self.markers.clone();
+        let transition = self.transition;
+        let ext = fmt.extension();
+        let default_name = if clips.is_empty() {
+            format!("{stem}_markers.{ext}")
+        } else {
+            format!("{stem}.{ext}")
+        };
+        let default_dir = self.output_dir.clone();
+        let label = fmt.label();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter(label, &[ext])
+                        .set_directory(&default_dir)
+                        .set_file_name(&default_name)
+                        .save_file()
+                })
+                .await;
+            if let Some(out) = picked {
+                let out_bg = out.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let input = amc_nle::NleTimelineInput {
+                            title: &stem,
+                            fps,
+                            width,
+                            height,
+                            clips: &clips,
+                            markers: &markers,
+                            transition,
+                        };
+                        amc_nle::export_nle_timeline(&input, fmt, &out_bg)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(match res {
+                        Ok(rep) => format!(
+                            "Exported {label} ({} clip(s), {} marker(s)) → {}",
+                            rep.video_clips.max(rep.audio_clips),
+                            rep.markers,
+                            out.display()
+                        ),
+                        Err(e) => format!("Failed to export {label}: {e}"),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn export_markers(&mut self, fmt: amc_core::MarkerExportFormat, cx: &mut Context<Self>) {
         if self.clips.is_empty() && self.markers.is_empty() {
             self.notice = Some("Add clips or markers before exporting.".into());
@@ -2770,10 +2836,50 @@ impl Render for MergeView {
                                                     )
                                                     .when(!self.clips.is_empty() || !self.markers.is_empty(), |el| {
                                                         el.child(
+                                                            Button::new("tl-exp-drp")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("DRP")
+                                                                .tooltip("Export DaVinci Resolve Project (.drp) with clips, trims, transitions & markers")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.export_nle_project(
+                                                                        amc_nle::NleExportFormat::DaVinciResolveDrp,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("tl-exp-prproj")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("PRPROJ")
+                                                                .tooltip("Export Adobe Premiere Pro Project (.prproj) with clips, trims, transitions & markers")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.export_nle_project(
+                                                                        amc_nle::NleExportFormat::PremiereProPrproj,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("tl-exp-fcpxml")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("FCPXML")
+                                                                .tooltip("Export Final Cut Pro XML (.fcpxml) with clips, trims, transitions & markers")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.export_nle_project(
+                                                                        amc_nle::NleExportFormat::FinalCutProXml,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
                                                             Button::new("tl-exp-edl")
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .label("EDL")
+                                                                .tooltip("Export CMX 3600 EDL (.edl)")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.export_markers(
                                                                         amc_core::MarkerExportFormat::Cmx3600Edl,
@@ -2786,21 +2892,10 @@ impl Render for MergeView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .label("CSV")
+                                                                .tooltip("Export DaVinci Resolve Marker CSV (.csv)")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.export_markers(
                                                                         amc_core::MarkerExportFormat::ResolveCsv,
-                                                                        cx,
-                                                                    );
-                                                                })),
-                                                        )
-                                                        .child(
-                                                            Button::new("tl-exp-fcpxml")
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .label("FCPXML")
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.export_markers(
-                                                                        amc_core::MarkerExportFormat::Fcpxml,
                                                                         cx,
                                                                     );
                                                                 })),
@@ -2810,6 +2905,7 @@ impl Render for MergeView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .label("Chapters")
+                                                                .tooltip("Export FFmpeg Chapters metadata (.ffmeta)")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.export_markers(
                                                                         amc_core::MarkerExportFormat::FfmpegChapters,
