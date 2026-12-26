@@ -6,22 +6,22 @@ impl ConverterAppView {
         self.show_preset_drawer = false;
         self.show_watch_pending_popover = false;
         self.preset_override_target = None;
-        self.show_url_overlay = true;
-        self.url_overlay_error = None;
-        self.url_overlay_history_idx = None;
-        self.url_overlay_auto_enqueue = self.settings.ytdlp_auto_enqueue;
-        self.url_overlay_auto_encode = self.settings.ytdlp_auto_encode;
-        self.url_overlay_auto_upload = self.settings.ytdlp_auto_upload;
-        self.url_overlay_pasted_from_clipboard = false;
-        self.url_overlay_schedule_delay_secs = None;
-        self.url_overlay_inspect = None;
-        self.url_overlay_inspecting = false;
-        self.url_overlay_thumbnail = None;
-        self.url_overlay_preview_pos = 0.0;
+        self.url_overlay.visible = true;
+        self.url_overlay.error = None;
+        self.url_overlay.history_idx = None;
+        self.url_overlay.auto_enqueue = self.settings.ytdlp_auto_enqueue;
+        self.url_overlay.auto_encode = self.settings.ytdlp_auto_encode;
+        self.url_overlay.auto_upload = self.settings.ytdlp_auto_upload;
+        self.url_overlay.pasted_from_clipboard = false;
+        self.url_overlay.schedule_delay_secs = None;
+        self.url_overlay.inspect = None;
+        self.url_overlay.inspecting = false;
+        self.url_overlay.thumbnail = None;
+        self.url_overlay.preview_pos = 0.0;
 
         // Auto-prefill from clipboard if input is currently empty and clipboard holds an HTTP(S) URL.
         let mut auto_probe_url: Option<String> = None;
-        let current_val = self.url_overlay_input.read(cx).value().trim().to_string();
+        let current_val = self.url_overlay.input.read(cx).value().trim().to_string();
         if current_val.is_empty()
             && let Some(clip) = cx.read_from_clipboard()
             && let Some(text) = clip.text()
@@ -31,10 +31,10 @@ impl ConverterAppView {
             if (lower.starts_with("http://") || lower.starts_with("https://"))
                 && !trimmed.contains('\n')
             {
-                self.url_overlay_input.update(cx, |inp, cx| {
+                self.url_overlay.input.update(cx, |inp, cx| {
                     inp.set_value(trimmed.to_string(), window, cx);
                 });
-                self.url_overlay_pasted_from_clipboard = true;
+                self.url_overlay.pasted_from_clipboard = true;
                 auto_probe_url = Some(trimmed.to_string());
             }
         } else if !current_val.is_empty() {
@@ -43,7 +43,7 @@ impl ConverterAppView {
                 auto_probe_url = Some(current_val);
             }
         }
-        self.url_overlay_input.update(cx, |inp, cx| {
+        self.url_overlay.input.update(cx, |inp, cx| {
             inp.focus(window, cx);
         });
         if let Some(probe_url) = auto_probe_url {
@@ -61,10 +61,10 @@ impl ConverterAppView {
         {
             return;
         }
-        self.url_overlay_inspecting = true;
-        self.url_overlay_inspect = None;
-        self.url_overlay_thumbnail = None;
-        self.url_overlay_preview_pos = 0.0;
+        self.url_overlay.inspecting = true;
+        self.url_overlay.inspect = None;
+        self.url_overlay.thumbnail = None;
+        self.url_overlay.preview_pos = 0.0;
         let yt_dlp = self.binaries.yt_dlp.clone();
         let yt_dlp_rs = self.binaries.yt_dlp_rs.clone();
         let prefer_rs = self.settings.prefer_ytdlp_rs;
@@ -87,14 +87,14 @@ impl ConverterAppView {
                 .await;
             let mut thumb_to_fetch: Option<String> = None;
             let _ = this.update(cx, |view, cx| {
-                let current = view.url_overlay_input.read(cx).value().trim().to_string();
+                let current = view.url_overlay.input.read(cx).value().trim().to_string();
                 if current != expected_url {
                     return;
                 }
-                view.url_overlay_inspecting = false;
+                view.url_overlay.inspecting = false;
                 if let Ok((info, _engine)) = res {
                     thumb_to_fetch = info.thumbnail.clone();
-                    view.url_overlay_inspect = Some(info);
+                    view.url_overlay.inspect = Some(info);
                 }
                 cx.notify();
             });
@@ -108,9 +108,9 @@ impl ConverterAppView {
                     .await;
                 if let Some(render_img) = img {
                     let _ = this.update(cx, |view, cx| {
-                        let current = view.url_overlay_input.read(cx).value().trim().to_string();
+                        let current = view.url_overlay.input.read(cx).value().trim().to_string();
                         if current == expected_url {
-                            view.url_overlay_thumbnail = Some(render_img);
+                            view.url_overlay.thumbnail = Some(render_img);
                             cx.notify();
                         }
                     });
@@ -137,46 +137,46 @@ impl ConverterAppView {
         if urls.is_empty() {
             return;
         }
-        let next_idx = match (self.url_overlay_history_idx, older) {
+        let next_idx = match (self.url_overlay.history_idx, older) {
             (None, true) => Some(0),
             (None, false) => None,
             (Some(i), true) => Some((i + 1).min(urls.len() - 1)),
             (Some(0), false) => None,
             (Some(i), false) => Some(i - 1),
         };
-        self.url_overlay_history_idx = next_idx;
+        self.url_overlay.history_idx = next_idx;
         let next_val = next_idx.and_then(|i| urls.get(i).cloned()).unwrap_or_default();
-        self.url_overlay_input.update(cx, |inp, cx| {
+        self.url_overlay.input.update(cx, |inp, cx| {
             inp.set_value(next_val, window, cx);
         });
         cx.notify();
     }
 
     pub(super) fn submit_url_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.url_overlay_input.read(cx).value().trim().to_string();
+        let url = self.url_overlay.input.read(cx).value().trim().to_string();
         if url.is_empty() {
-            self.url_overlay_error = Some("Enter a video or stream URL first.".into());
+            self.url_overlay.error = Some("Enter a video or stream URL first.".into());
             cx.notify();
             return;
         }
-        let section = if self.url_overlay_clip_enabled && !self.url_overlay_live_from_start {
-            let start = self.url_overlay_clip_start.read(cx).value().to_string();
-            let end = self.url_overlay_clip_end.read(cx).value().to_string();
+        let section = if self.url_overlay.clip_enabled && !self.url_overlay.live_from_start {
+            let start = self.url_overlay.clip_start.read(cx).value().to_string();
+            let end = self.url_overlay.clip_end.read(cx).value().to_string();
             match DownloadSection::from_text_fields(&start, &end) {
                 Ok(sec) => {
                     if let (Some(s), Some(dur)) = (
                         sec.as_ref(),
-                        self.url_overlay_inspect.as_ref().and_then(|i| i.duration_secs),
+                        self.url_overlay.inspect.as_ref().and_then(|i| i.duration_secs),
                     ) && let Err(err) = s.validate(Some(dur))
                     {
-                        self.url_overlay_error = Some(err);
+                        self.url_overlay.error = Some(err);
                         cx.notify();
                         return;
                     }
                     sec
                 }
                 Err(err) => {
-                    self.url_overlay_error = Some(err);
+                    self.url_overlay.error = Some(err);
                     cx.notify();
                     return;
                 }
@@ -184,19 +184,19 @@ impl ConverterAppView {
         } else {
             None
         };
-        let audio_only = self.url_overlay_audio_only;
-        let live_from_start = self.url_overlay_live_from_start;
+        let audio_only = self.url_overlay.audio_only;
+        let live_from_start = self.url_overlay.live_from_start;
         let auto_enqueue = true;
-        let auto_encode = self.url_overlay_auto_encode;
-        let auto_upload = self.url_overlay_auto_upload;
-        let sched_delay = self.url_overlay_schedule_delay_secs;
+        let auto_encode = self.url_overlay.auto_encode;
+        let auto_upload = self.url_overlay.auto_upload;
+        let sched_delay = self.url_overlay.schedule_delay_secs;
         let hint_title = self
-            .url_overlay_inspect
+            .url_overlay.inspect
             .as_ref()
             .filter(|i| i.url == url)
             .map(|i| i.title.clone());
         let hint_thumb = self
-            .url_overlay_inspect
+            .url_overlay.inspect
             .as_ref()
             .filter(|i| i.url == url)
             .and_then(|i| i.thumbnail.clone());
@@ -233,20 +233,20 @@ impl ConverterAppView {
         });
         match res {
             Ok(()) => {
-                self.url_overlay_input.update(cx, |inp, cx| {
+                self.url_overlay.input.update(cx, |inp, cx| {
                     inp.set_value(String::new(), window, cx);
                 });
-                self.url_overlay_clip_start.update(cx, |inp, cx| {
+                self.url_overlay.clip_start.update(cx, |inp, cx| {
                     inp.set_value(String::new(), window, cx);
                 });
-                self.url_overlay_clip_end.update(cx, |inp, cx| {
+                self.url_overlay.clip_end.update(cx, |inp, cx| {
                     inp.set_value(String::new(), window, cx);
                 });
-                self.url_overlay_error = None;
-                self.url_overlay_inspect = None;
-                self.url_overlay_thumbnail = None;
-                self.url_overlay_preview_pos = 0.0;
-                self.show_url_overlay = false;
+                self.url_overlay.error = None;
+                self.url_overlay.inspect = None;
+                self.url_overlay.thumbnail = None;
+                self.url_overlay.preview_pos = 0.0;
+                self.url_overlay.visible = false;
                 self.active_page = ActivePage::Queue;
                 self.status_notice = Some(if sched_delay.is_some() {
                     "Scheduled download added to queue.".to_string()
@@ -260,7 +260,7 @@ impl ConverterAppView {
                 cx.notify();
             }
             Err(err) => {
-                self.url_overlay_error = Some(err);
+                self.url_overlay.error = Some(err);
                 cx.notify();
             }
         }
@@ -300,8 +300,8 @@ impl ConverterAppView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.show_url_overlay = false;
-                    this.url_overlay_error = None;
+                    this.url_overlay.visible = false;
+                    this.url_overlay.error = None;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 }),
@@ -367,7 +367,7 @@ impl ConverterAppView {
                                             .label("Full Downloader →")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let draft = this
-                                                    .url_overlay_input
+                                                    .url_overlay.input
                                                     .read(cx)
                                                     .value()
                                                     .trim()
@@ -377,7 +377,7 @@ impl ConverterAppView {
                                                         dv.prefill_url(draft, window, cx);
                                                     });
                                                 }
-                                                this.show_url_overlay = false;
+                                                this.url_overlay.visible = false;
                                                 this.active_page = ActivePage::Downloads;
                                                 cx.notify();
                                             })),
@@ -398,8 +398,8 @@ impl ConverterAppView {
                                             .justify_center()
                                             .tooltip(design::tooltip("Close (Esc)"))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show_url_overlay = false;
-                                                this.url_overlay_error = None;
+                                                this.url_overlay.visible = false;
+                                                this.url_overlay.error = None;
                                                 this.focus_handle.focus(window, cx);
                                                 cx.notify();
                                             }))
@@ -412,7 +412,7 @@ impl ConverterAppView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.url_overlay_input).small()))
+                            .child(div().flex_1().child(Input::new(&self.url_overlay.input).small()))
                             .child(
                                 Button::new("url-ov-paste")
                                     .outline()
@@ -424,10 +424,10 @@ impl ConverterAppView {
                                         {
                                             let trimmed = text.trim().to_string();
                                             if !trimmed.is_empty() {
-                                                this.url_overlay_input.update(cx, |inp, cx| {
+                                                this.url_overlay.input.update(cx, |inp, cx| {
                                                     inp.set_value(trimmed.clone(), window, cx);
                                                 });
-                                                this.url_overlay_error = None;
+                                                this.url_overlay.error = None;
                                                 this.probe_url_overlay(trimmed, cx);
                                                 cx.notify();
                                             }
@@ -438,21 +438,21 @@ impl ConverterAppView {
                                 Button::new("url-ov-inspect")
                                     .ghost()
                                     .small()
-                                    .disabled(self.url_overlay_inspecting || !has_tool)
-                                    .label(if self.url_overlay_inspecting {
+                                    .disabled(self.url_overlay.inspecting || !has_tool)
+                                    .label(if self.url_overlay.inspecting {
                                         "Probing…"
                                     } else {
                                         "Inspect"
                                     })
                                     .tooltip("Probe title, duration, and playlist entries before downloading")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let u = this.url_overlay_input.read(cx).value().trim().to_string();
+                                        let u = this.url_overlay.input.read(cx).value().trim().to_string();
                                         this.probe_url_overlay(u, cx);
                                     })),
                             ),
                     )
                     // Probed URL metadata / playlist preview card (Swift URLInputOverlay parity)
-                    .when_some(self.url_overlay_inspect.clone(), |el, info| {
+                    .when_some(self.url_overlay.inspect.clone(), |el, info| {
                         let is_pl = info.is_playlist || info.entries.len() > 1;
                         let pl_count = info.entries.len();
                         let unavail_cnt = info
@@ -551,7 +551,7 @@ impl ConverterAppView {
                                             .xsmall()
                                             .label("Pick Items…")
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.show_url_overlay = false;
+                                                this.url_overlay.visible = false;
                                                 this.download_view.update(cx, |dv, cx| {
                                                     dv.prefill_url(url_for_full.clone(), window, cx);
                                                 });
@@ -564,11 +564,11 @@ impl ConverterAppView {
                     })
                     // Clip toggle + inline Start/End inputs + preview scrubber (matching original Download from URL)
                     .child({
-                        let clip_on = self.url_overlay_clip_enabled && !self.url_overlay_live_from_start;
-                        let s_txt = self.url_overlay_clip_start.read(cx).value().to_string();
-                        let e_txt = self.url_overlay_clip_end.read(cx).value().to_string();
+                        let clip_on = self.url_overlay.clip_enabled && !self.url_overlay.live_from_start;
+                        let s_txt = self.url_overlay.clip_start.read(cx).value().to_string();
+                        let e_txt = self.url_overlay.clip_end.read(cx).value().to_string();
                         let probed_dur = self
-                            .url_overlay_inspect
+                            .url_overlay.inspect
                             .as_ref()
                             .and_then(|i| i.duration_secs)
                             .filter(|d| d.is_finite() && *d > 0.0);
@@ -596,14 +596,14 @@ impl ConverterAppView {
                                     .px_2()
                                     .py(px(3.0))
                                     .rounded(design::radius::SM)
-                                    .when(!self.url_overlay_live_from_start, |el| {
+                                    .when(!self.url_overlay.live_from_start, |el| {
                                         el.cursor_pointer().hover(|s| s.bg(design::surface::CAPSULE))
                                     })
-                                    .when(self.url_overlay_live_from_start, |el| el.opacity(0.45))
+                                    .when(self.url_overlay.live_from_start, |el| el.opacity(0.45))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.url_overlay_live_from_start {
-                                            this.url_overlay_clip_enabled =
-                                                !this.url_overlay_clip_enabled;
+                                        if !this.url_overlay.live_from_start {
+                                            this.url_overlay.clip_enabled =
+                                                !this.url_overlay.clip_enabled;
                                             cx.notify();
                                         }
                                     }))
@@ -644,14 +644,14 @@ impl ConverterAppView {
                                     .child(
                                         div()
                                             .w(px(108.0))
-                                            .child(Input::new(&self.url_overlay_clip_start).xsmall()),
+                                            .child(Input::new(&self.url_overlay.clip_start).xsmall()),
                                     )
                                     .child(div().text_xs().text_color(muted).child("—"))
                                     .child(div().text_xs().text_color(muted).child("End"))
                                     .child(
                                         div()
                                             .w(px(108.0))
-                                            .child(Input::new(&self.url_overlay_clip_end).xsmall()),
+                                            .child(Input::new(&self.url_overlay.clip_end).xsmall()),
                                     )
                                     .when_some(clip_dur_label, |el, dur_lbl| {
                                         el.child(
@@ -665,13 +665,13 @@ impl ConverterAppView {
                     })
                     // Clip preview frame + interactive scrubber + 5s padding caption
                     .when(
-                        self.url_overlay_clip_enabled && !self.url_overlay_live_from_start,
+                        self.url_overlay.clip_enabled && !self.url_overlay.live_from_start,
                         |el| {
-                            let url_txt = self.url_overlay_input.read(cx).value().trim().to_string();
-                            let s_txt = self.url_overlay_clip_start.read(cx).value().to_string();
-                            let e_txt = self.url_overlay_clip_end.read(cx).value().to_string();
+                            let url_txt = self.url_overlay.input.read(cx).value().trim().to_string();
+                            let s_txt = self.url_overlay.clip_start.read(cx).value().to_string();
+                            let e_txt = self.url_overlay.clip_end.read(cx).value().to_string();
                             let probed_dur = self
-                                .url_overlay_inspect
+                                .url_overlay.inspect
                                 .as_ref()
                                 .and_then(|i| i.duration_secs)
                                 .filter(|d| d.is_finite() && *d > 0.0);
@@ -688,7 +688,7 @@ impl ConverterAppView {
                                                 dur,
                                                 None,
                                                 &url_txt,
-                                                self.url_overlay_audio_only,
+                                                self.url_overlay.audio_only,
                                             )
                                         {
                                             Some((
@@ -702,10 +702,10 @@ impl ConverterAppView {
                                     }
                                     Ok(None) => None,
                                 };
-                            let thumb_preview = self.url_overlay_thumbnail.clone();
-                            let tl_bounds = self.url_overlay_timeline_bounds.clone();
+                            let thumb_preview = self.url_overlay.thumbnail.clone();
+                            let tl_bounds = self.url_overlay.timeline_bounds.clone();
                             let tl_bounds_click = tl_bounds.clone();
-                            let playhead_secs = self.url_overlay_preview_pos;
+                            let playhead_secs = self.url_overlay.preview_pos;
                             let fmt_ts = |secs: f64| -> String {
                                 let clamped = secs.max(0.0);
                                 let total_cs = (clamped * 100.0).round() as u64;
@@ -768,7 +768,7 @@ impl ConverterAppView {
                                                         let w = f32::from(b.size.width).max(1.0);
                                                         let x = f32::from(ev.position.x - b.origin.x);
                                                         let frac = (x / w).clamp(0.0, 1.0) as f64;
-                                                        this.url_overlay_preview_pos = frac * dur;
+                                                        this.url_overlay.preview_pos = frac * dur;
                                                         cx.notify();
                                                     }),
                                                 )
@@ -862,16 +862,16 @@ impl ConverterAppView {
                                                                 .on_click(cx.listener(
                                                                     move |this, _, window, cx| {
                                                                         let pos = this
-                                                                            .url_overlay_preview_pos
+                                                                            .url_overlay.preview_pos
                                                                             .clamp(0.0, dur);
                                                                         let txt = fmt_ts(pos);
-                                                                        this.url_overlay_clip_start
+                                                                        this.url_overlay.clip_start
                                                                             .update(cx, |inp, cx| {
                                                                                 inp.set_value(
                                                                                     txt, window, cx,
                                                                                 );
                                                                             });
-                                                                        this.url_overlay_error =
+                                                                        this.url_overlay.error =
                                                                             None;
                                                                         cx.notify();
                                                                     },
@@ -885,16 +885,16 @@ impl ConverterAppView {
                                                                 .on_click(cx.listener(
                                                                     move |this, _, window, cx| {
                                                                         let pos = this
-                                                                            .url_overlay_preview_pos
+                                                                            .url_overlay.preview_pos
                                                                             .clamp(0.0, dur);
                                                                         let txt = fmt_ts(pos);
-                                                                        this.url_overlay_clip_end
+                                                                        this.url_overlay.clip_end
                                                                             .update(cx, |inp, cx| {
                                                                                 inp.set_value(
                                                                                     txt, window, cx,
                                                                                 );
                                                                             });
-                                                                        this.url_overlay_error =
+                                                                        this.url_overlay.error =
                                                                             None;
                                                                         cx.notify();
                                                                     },
@@ -926,7 +926,7 @@ impl ConverterAppView {
                     )
                     // Schedule selector row + primary Download action button
                     .child({
-                        let raw_url = self.url_overlay_input.read(cx).value().trim().to_string();
+                        let raw_url = self.url_overlay.input.read(cx).value().trim().to_string();
                         let invalid_url = !raw_url.is_empty()
                             && !raw_url.to_ascii_lowercase().starts_with("http://")
                             && !raw_url.to_ascii_lowercase().starts_with("https://");
@@ -953,7 +953,7 @@ impl ConverterAppView {
                                         ]
                                         .into_iter()
                                         .map(|(delay, lbl)| {
-                                            let active = self.url_overlay_schedule_delay_secs == delay;
+                                            let active = self.url_overlay.schedule_delay_secs == delay;
                                             let b = Button::new(SharedString::from(format!(
                                                 "url-ov-sched-{lbl}"
                                             )))
@@ -961,7 +961,7 @@ impl ConverterAppView {
                                             .label(lbl);
                                             let b = if active { b.primary() } else { b.ghost() };
                                             b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.url_overlay_schedule_delay_secs = delay;
+                                                this.url_overlay.schedule_delay_secs = delay;
                                                 cx.notify();
                                             }))
                                         }),
@@ -972,7 +972,7 @@ impl ConverterAppView {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(self.url_overlay_pasted_from_clipboard, |el| {
+                                    .when(self.url_overlay.pasted_from_clipboard, |el| {
                                         el.child(
                                             div()
                                                 .px_2()
@@ -1001,7 +1001,7 @@ impl ConverterAppView {
                                             .primary()
                                             .small()
                                             .disabled(!has_tool)
-                                            .label(if self.url_overlay_schedule_delay_secs.is_some() {
+                                            .label(if self.url_overlay.schedule_delay_secs.is_some() {
                                                 "Schedule"
                                             } else {
                                                 "Download"
@@ -1020,50 +1020,50 @@ impl ConverterAppView {
                             .flex_wrap()
                             .gap_1p5()
                             .child({
-                                let on = self.url_overlay_live_from_start;
+                                let on = self.url_overlay.live_from_start;
                                 let btn = Button::new("url-ov-live")
                                     .xsmall()
                                     .label("Record from start");
                                 let btn = if on { btn.primary() } else { btn.outline() };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_live_from_start =
-                                        !this.url_overlay_live_from_start;
-                                    if this.url_overlay_live_from_start {
-                                        this.url_overlay_clip_enabled = false;
+                                    this.url_overlay.live_from_start =
+                                        !this.url_overlay.live_from_start;
+                                    if this.url_overlay.live_from_start {
+                                        this.url_overlay.clip_enabled = false;
                                     }
                                     cx.notify();
                                 }))
                             })
                             .child({
-                                let on = self.url_overlay_audio_only;
+                                let on = self.url_overlay.audio_only;
                                 let btn = Button::new("url-ov-audio")
                                     .xsmall()
                                     .label("Audio only");
                                 let btn = if on { btn.primary() } else { btn.outline() };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_audio_only = !this.url_overlay_audio_only;
+                                    this.url_overlay.audio_only = !this.url_overlay.audio_only;
                                     cx.notify();
                                 }))
                             })
                             .child({
-                                let on = self.url_overlay_auto_encode;
+                                let on = self.url_overlay.auto_encode;
                                 let btn = Button::new("url-ov-autoenc")
                                     .xsmall()
                                     .label("Encode");
                                 let btn = if on { btn.primary() } else { btn.outline() };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_auto_encode = !this.url_overlay_auto_encode;
+                                    this.url_overlay.auto_encode = !this.url_overlay.auto_encode;
                                     cx.notify();
                                 }))
                             })
                             .child({
-                                let on = self.url_overlay_auto_upload;
+                                let on = self.url_overlay.auto_upload;
                                 let btn = Button::new("url-ov-autoup")
                                     .xsmall()
                                     .label("Upload");
                                 let btn = if on { btn.primary() } else { btn.outline() };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_auto_upload = !this.url_overlay_auto_upload;
+                                    this.url_overlay.auto_upload = !this.url_overlay.auto_upload;
                                     cx.notify();
                                 }))
                             }),
@@ -1082,7 +1082,7 @@ impl ConverterAppView {
                                 .child("Neither yt-dlp nor yt-dlp-rs was detected on PATH. Configure binary paths in Settings → Tools."),
                         )
                     })
-                    .when_some(self.url_overlay_error.clone(), |el, err| {
+                    .when_some(self.url_overlay.error.clone(), |el, err| {
                         el.child(
                             div()
                                 .px_3()
@@ -1134,7 +1134,7 @@ impl ConverterAppView {
                                                     .gap_2()
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            this.url_overlay_input.update(
+                                                            this.url_overlay.input.update(
                                                                 cx,
                                                                 |inp, cx| {
                                                                     inp.set_value(
@@ -1144,7 +1144,7 @@ impl ConverterAppView {
                                                                     );
                                                                 },
                                                             );
-                                                            this.url_overlay_error = None;
+                                                            this.url_overlay.error = None;
                                                             cx.notify();
                                                         },
                                                     ))

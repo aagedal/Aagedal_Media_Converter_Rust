@@ -234,7 +234,7 @@ impl ConverterAppView {
                         this.submit_url_overlay(window, cx);
                     }
                     InputEvent::Change => {
-                        this.url_overlay_error = None;
+                        this.url_overlay.error = None;
                         cx.notify();
                     }
                     _ => {}
@@ -243,14 +243,14 @@ impl ConverterAppView {
         let url_clip_start_sub =
             cx.subscribe_in(&url_overlay_clip_start, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.url_overlay_error = None;
+                    this.url_overlay.error = None;
                     cx.notify();
                 }
             });
         let url_clip_end_sub =
             cx.subscribe_in(&url_overlay_clip_end, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.url_overlay_error = None;
+                    this.url_overlay.error = None;
                     cx.notify();
                 }
             });
@@ -1232,10 +1232,10 @@ impl ConverterAppView {
 
                     if !this.thumbnails.contains_key(&item_id) {
                         let reused_overlay_thumb = this
-                            .url_overlay_inspect
+                            .url_overlay.inspect
                             .as_ref()
                             .filter(|i| i.url == *url)
-                            .and_then(|_| this.url_overlay_thumbnail.clone());
+                            .and_then(|_| this.url_overlay.thumbnail.clone());
                         if let Some(img) = reused_overlay_thumb {
                             this.thumbnails.insert(item_id, img);
                         } else if let Some(thumb_url) = thumbnail_url.clone() {
@@ -1713,22 +1713,27 @@ impl ConverterAppView {
             preset_quick_select_index: 0,
             preset_override_target: None,
             show_watch_pending_popover: false,
-            show_url_overlay: false,
-            url_overlay_audio_only: false,
-            url_overlay_live_from_start: false,
-            url_overlay_clip_enabled: false,
-            url_overlay_auto_enqueue: init_url_auto_enqueue,
-            url_overlay_auto_encode: false,
-            url_overlay_auto_upload: false,
-            url_overlay_pasted_from_clipboard: false,
-            url_overlay_schedule_delay_secs: None,
-            url_overlay_history_idx: None,
-            url_overlay_error: None,
-            url_overlay_inspect: None,
-            url_overlay_inspecting: false,
-            url_overlay_thumbnail: None,
-            url_overlay_preview_pos: 0.0,
-            url_overlay_timeline_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            url_overlay: UrlOverlayState {
+                visible: false,
+                audio_only: false,
+                live_from_start: false,
+                clip_enabled: false,
+                auto_enqueue: init_url_auto_enqueue,
+                auto_encode: false,
+                auto_upload: false,
+                pasted_from_clipboard: false,
+                schedule_delay_secs: None,
+                history_idx: None,
+                error: None,
+                inspect: None,
+                inspecting: false,
+                thumbnail: None,
+                preview_pos: 0.0,
+                timeline_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+                input: url_overlay_input,
+                clip_start: url_overlay_clip_start,
+                clip_end: url_overlay_clip_end,
+            },
             dcp_draft_kind: init_dcp_kind,
             imf_draft_kind: init_imf_kind,
             show_about_modal: false,
@@ -1736,13 +1741,7 @@ impl ConverterAppView {
             about_license_idx: 0,
             update_banner_release: None,
             update_banner_dismissed: false,
-            audio_routing_selected_tracks: HashSet::new(),
-            audio_routing_last_clicked_track: None,
-            subtitle_routing_selected_tracks: HashSet::new(),
-            subtitle_routing_last_clicked_track: None,
-            subtitle_routing_expanded_lang_track: None,
-            subtitle_routing_show_all_langs: false,
-            subtitle_routing_editing_title: None,
+            routing: RoutingSheetState::default(),
             show_watch_drawer: false,
             show_all_item_overrides: false,
             metadata_view: MetadataViewState {
@@ -1796,9 +1795,6 @@ impl ConverterAppView {
             inline_comment_input,
             inline_rename_input,
             tc_sheet_input,
-            url_overlay_input,
-            url_overlay_clip_start,
-            url_overlay_clip_end,
             pkg_title_input,
             pkg_annotation_input,
             pkg_rating_input,

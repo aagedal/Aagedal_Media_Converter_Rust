@@ -75,7 +75,7 @@ impl ConverterAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.subtitle_routing_editing_title = Some((item_id, raw_pos));
+        self.routing.subtitle_editing_title = Some((item_id, raw_pos));
         self.subtitle_title_input.update(cx, |inp, cx| {
             inp.set_value(current_title, window, cx);
             inp.focus(window, cx);
@@ -84,7 +84,7 @@ impl ConverterAppView {
     }
 
     pub(super) fn commit_subtitle_track_title(&mut self, cx: &mut Context<Self>) {
-        let Some((item_id, raw_pos)) = self.subtitle_routing_editing_title.take() else {
+        let Some((item_id, raw_pos)) = self.routing.subtitle_editing_title.take() else {
             return;
         };
         let raw = self.subtitle_title_input.read(cx).value().trim().to_string();
@@ -147,8 +147,8 @@ impl ConverterAppView {
     ) {
         self.select_item(id, window, cx);
         self.show_tools_menu = false;
-        self.audio_routing_selected_tracks.clear();
-        self.audio_routing_last_clicked_track = None;
+        self.routing.audio_selected_tracks.clear();
+        self.routing.audio_last_clicked_track = None;
         self.active_sheet = Some(ActiveSheet::AudioRouting(id));
         cx.notify();
     }
@@ -161,11 +161,11 @@ impl ConverterAppView {
     ) {
         self.select_item(id, window, cx);
         self.show_tools_menu = false;
-        self.subtitle_routing_selected_tracks.clear();
-        self.subtitle_routing_last_clicked_track = None;
-        self.subtitle_routing_expanded_lang_track = None;
-        self.subtitle_routing_show_all_langs = false;
-        self.subtitle_routing_editing_title = None;
+        self.routing.subtitle_selected_tracks.clear();
+        self.routing.subtitle_last_clicked_track = None;
+        self.routing.subtitle_expanded_lang_track = None;
+        self.routing.subtitle_show_all_langs = false;
+        self.routing.subtitle_editing_title = None;
         self.active_sheet = Some(ActiveSheet::SubtitleRouting(id));
         cx.notify();
     }
@@ -769,11 +769,11 @@ impl ConverterAppView {
                                             ),
                                     )
                                     // Multi-select bulk output track toolbar (Swift AudioRoutingView parity)
-                                    .when(!mute_all && !self.audio_routing_selected_tracks.is_empty(), |el| {
-                                        let sel_count = self.audio_routing_selected_tracks.len();
+                                    .when(!mute_all && !self.routing.audio_selected_tracks.is_empty(), |el| {
+                                        let sel_count = self.routing.audio_selected_tracks.len();
                                         let sel_vec: Vec<usize> = {
                                             let mut v: Vec<usize> = self
-                                                .audio_routing_selected_tracks
+                                                .routing.audio_selected_tracks
                                                 .iter()
                                                 .copied()
                                                 .collect();
@@ -837,7 +837,7 @@ impl ConverterAppView {
                                                                         },
                                                                         cx,
                                                                     );
-                                                                    this.audio_routing_selected_tracks = next_sel;
+                                                                    this.routing.audio_selected_tracks = next_sel;
                                                                 })),
                                                         )
                                                         .child(
@@ -863,7 +863,7 @@ impl ConverterAppView {
                                                                         },
                                                                         cx,
                                                                     );
-                                                                    this.audio_routing_selected_tracks = next_sel;
+                                                                    this.routing.audio_selected_tracks = next_sel;
                                                                 })),
                                                         )
                                                         .child(
@@ -993,7 +993,7 @@ impl ConverterAppView {
                                                                 .xsmall()
                                                                 .label("Remove")
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.audio_routing_selected_tracks.clear();
+                                                                    this.routing.audio_selected_tracks.clear();
                                                                     this.mutate_audio_routing(
                                                                         item_id,
                                                                         |r| {
@@ -1057,7 +1057,7 @@ impl ConverterAppView {
                                                     .unwrap_or_else(|| "El: Auto".to_string());
                                                 let total_tracks = routing.tracks.len();
                                                 let is_row_selected = self
-                                                    .audio_routing_selected_tracks
+                                                    .routing.audio_selected_tracks
                                                     .contains(&raw_pos);
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -1083,7 +1083,7 @@ impl ConverterAppView {
                                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                         let mods = ev.modifiers();
                                                         if mods.shift
-                                                            && let Some(anchor) = this.audio_routing_last_clicked_track
+                                                            && let Some(anchor) = this.routing.audio_last_clicked_track
                                                         {
                                                             let (lo, hi) = if anchor <= raw_pos {
                                                                 (anchor, raw_pos)
@@ -1091,22 +1091,22 @@ impl ConverterAppView {
                                                                 (raw_pos, anchor)
                                                             };
                                                             for idx in lo..=hi {
-                                                                this.audio_routing_selected_tracks.insert(idx);
+                                                                this.routing.audio_selected_tracks.insert(idx);
                                                             }
                                                         } else if mods.platform || mods.control {
-                                                            if !this.audio_routing_selected_tracks.remove(&raw_pos) {
-                                                                this.audio_routing_selected_tracks.insert(raw_pos);
+                                                            if !this.routing.audio_selected_tracks.remove(&raw_pos) {
+                                                                this.routing.audio_selected_tracks.insert(raw_pos);
                                                             }
-                                                            this.audio_routing_last_clicked_track = Some(raw_pos);
-                                                        } else if this.audio_routing_selected_tracks.len() == 1
-                                                            && this.audio_routing_selected_tracks.contains(&raw_pos)
+                                                            this.routing.audio_last_clicked_track = Some(raw_pos);
+                                                        } else if this.routing.audio_selected_tracks.len() == 1
+                                                            && this.routing.audio_selected_tracks.contains(&raw_pos)
                                                         {
-                                                            this.audio_routing_selected_tracks.clear();
-                                                            this.audio_routing_last_clicked_track = None;
+                                                            this.routing.audio_selected_tracks.clear();
+                                                            this.routing.audio_last_clicked_track = None;
                                                         } else {
-                                                            this.audio_routing_selected_tracks.clear();
-                                                            this.audio_routing_selected_tracks.insert(raw_pos);
-                                                            this.audio_routing_last_clicked_track = Some(raw_pos);
+                                                            this.routing.audio_selected_tracks.clear();
+                                                            this.routing.audio_selected_tracks.insert(raw_pos);
+                                                            this.routing.audio_last_clicked_track = Some(raw_pos);
                                                         }
                                                         cx.notify();
                                                     }))
@@ -2086,13 +2086,13 @@ impl ConverterAppView {
                                     )
                                     // Multi-select bulk toolbar (mirrors Audio Routing)
                                     .when(
-                                        !strip_all && !self.subtitle_routing_selected_tracks.is_empty(),
+                                        !strip_all && !self.routing.subtitle_selected_tracks.is_empty(),
                                         |el| {
                                             let sel_count =
-                                                self.subtitle_routing_selected_tracks.len();
+                                                self.routing.subtitle_selected_tracks.len();
                                             let sel_vec: Vec<usize> = {
                                                 let mut v: Vec<usize> = self
-                                                    .subtitle_routing_selected_tracks
+                                                    .routing.subtitle_selected_tracks
                                                     .iter()
                                                     .copied()
                                                     .collect();
@@ -2153,7 +2153,7 @@ impl ConverterAppView {
                                                                                 },
                                                                                 cx,
                                                                             );
-                                                                            this.subtitle_routing_selected_tracks =
+                                                                            this.routing.subtitle_selected_tracks =
                                                                                 next_sel;
                                                                         },
                                                                     )),
@@ -2183,7 +2183,7 @@ impl ConverterAppView {
                                                                                 },
                                                                                 cx,
                                                                             );
-                                                                            this.subtitle_routing_selected_tracks =
+                                                                            this.routing.subtitle_selected_tracks =
                                                                                 next_sel;
                                                                         },
                                                                     )),
@@ -2224,7 +2224,7 @@ impl ConverterAppView {
                                                                     .label("Remove")
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
-                                                                            this.subtitle_routing_selected_tracks
+                                                                            this.routing.subtitle_selected_tracks
                                                                                 .clear();
                                                                             this.mutate_subtitle_routing(
                                                                                 item_id,
@@ -2284,13 +2284,13 @@ impl ConverterAppView {
                                                 let is_default = route.is_default;
                                                 let is_forced = route.is_forced;
                                                 let is_row_selected = self
-                                                    .subtitle_routing_selected_tracks
+                                                    .routing.subtitle_selected_tracks
                                                     .contains(&raw_pos);
                                                 let is_lang_open = self
-                                                    .subtitle_routing_expanded_lang_track
+                                                    .routing.subtitle_expanded_lang_track
                                                     == Some(raw_pos);
                                                 let is_editing_title = self
-                                                    .subtitle_routing_editing_title
+                                                    .routing.subtitle_editing_title
                                                     == Some((item_id, raw_pos));
                                                 let whisper_translate = match &route.source {
                                                     SubtitleTrackSource::TranscribeAudio {
@@ -2333,7 +2333,7 @@ impl ConverterAppView {
                                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                         let mods = ev.modifiers();
                                                         if mods.shift
-                                                            && let Some(anchor) = this.subtitle_routing_last_clicked_track
+                                                            && let Some(anchor) = this.routing.subtitle_last_clicked_track
                                                         {
                                                             let (lo, hi) = if anchor <= raw_pos {
                                                                 (anchor, raw_pos)
@@ -2341,22 +2341,22 @@ impl ConverterAppView {
                                                                 (raw_pos, anchor)
                                                             };
                                                             for idx in lo..=hi {
-                                                                this.subtitle_routing_selected_tracks.insert(idx);
+                                                                this.routing.subtitle_selected_tracks.insert(idx);
                                                             }
                                                         } else if mods.platform || mods.control {
-                                                            if !this.subtitle_routing_selected_tracks.remove(&raw_pos) {
-                                                                this.subtitle_routing_selected_tracks.insert(raw_pos);
+                                                            if !this.routing.subtitle_selected_tracks.remove(&raw_pos) {
+                                                                this.routing.subtitle_selected_tracks.insert(raw_pos);
                                                             }
-                                                            this.subtitle_routing_last_clicked_track = Some(raw_pos);
-                                                        } else if this.subtitle_routing_selected_tracks.len() == 1
-                                                            && this.subtitle_routing_selected_tracks.contains(&raw_pos)
+                                                            this.routing.subtitle_last_clicked_track = Some(raw_pos);
+                                                        } else if this.routing.subtitle_selected_tracks.len() == 1
+                                                            && this.routing.subtitle_selected_tracks.contains(&raw_pos)
                                                         {
-                                                            this.subtitle_routing_selected_tracks.clear();
-                                                            this.subtitle_routing_last_clicked_track = None;
+                                                            this.routing.subtitle_selected_tracks.clear();
+                                                            this.routing.subtitle_last_clicked_track = None;
                                                         } else {
-                                                            this.subtitle_routing_selected_tracks.clear();
-                                                            this.subtitle_routing_selected_tracks.insert(raw_pos);
-                                                            this.subtitle_routing_last_clicked_track = Some(raw_pos);
+                                                            this.routing.subtitle_selected_tracks.clear();
+                                                            this.routing.subtitle_selected_tracks.insert(raw_pos);
+                                                            this.routing.subtitle_last_clicked_track = Some(raw_pos);
                                                         }
                                                         cx.notify();
                                                     }))
@@ -2519,12 +2519,12 @@ impl ConverterAppView {
                                                                             .hover(|s| s.bg(design::chip::RED.bg))
                                                                             .on_click(cx.listener(
                                                                                 move |this, _, _, cx| {
-                                                                                    this.subtitle_routing_selected_tracks
+                                                                                    this.routing.subtitle_selected_tracks
                                                                                         .remove(&raw_pos);
-                                                                                    if this.subtitle_routing_expanded_lang_track
+                                                                                    if this.routing.subtitle_expanded_lang_track
                                                                                         == Some(raw_pos)
                                                                                     {
-                                                                                        this.subtitle_routing_expanded_lang_track =
+                                                                                        this.routing.subtitle_expanded_lang_track =
                                                                                             None;
                                                                                     }
                                                                                     this.mutate_subtitle_routing(
@@ -2569,8 +2569,8 @@ impl ConverterAppView {
                                                                 };
                                                                 b.on_click(cx.listener(
                                                                     move |this, _, _, cx| {
-                                                                        this.subtitle_routing_expanded_lang_track =
-                                                                            if this.subtitle_routing_expanded_lang_track
+                                                                        this.routing.subtitle_expanded_lang_track =
+                                                                            if this.routing.subtitle_expanded_lang_track
                                                                                 == Some(raw_pos)
                                                                             {
                                                                                 None
@@ -2741,7 +2741,7 @@ impl ConverterAppView {
                                                     )
                                                     // Inline Language Metadata Picker (when expanded for this track)
                                                     .when(is_lang_open, |card| {
-                                                        let show_all = self.subtitle_routing_show_all_langs;
+                                                        let show_all = self.routing.subtitle_show_all_langs;
                                                         card.child(
                                                             div()
                                                                 .pt_1p5()
@@ -2793,7 +2793,7 @@ impl ConverterAppView {
                                                                                         },
                                                                                         cx,
                                                                                     );
-                                                                                    this.subtitle_routing_expanded_lang_track =
+                                                                                    this.routing.subtitle_expanded_lang_track =
                                                                                         None;
                                                                                 },
                                                                             ))
@@ -2811,8 +2811,8 @@ impl ConverterAppView {
                                                                         "All 30…"
                                                                     })
                                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.subtitle_routing_show_all_langs =
-                                                                            !this.subtitle_routing_show_all_langs;
+                                                                        this.routing.subtitle_show_all_langs =
+                                                                            !this.routing.subtitle_show_all_langs;
                                                                         cx.notify();
                                                                     })),
                                                                 ),
@@ -3013,9 +3013,9 @@ impl ConverterAppView {
                                             .justify_center()
                                             .tooltip(design::tooltip("Reset subtitle routing"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.subtitle_routing_selected_tracks.clear();
-                                                this.subtitle_routing_expanded_lang_track = None;
-                                                this.subtitle_routing_editing_title = None;
+                                                this.routing.subtitle_selected_tracks.clear();
+                                                this.routing.subtitle_expanded_lang_track = None;
+                                                this.routing.subtitle_editing_title = None;
                                                 if let Some(it) = this.find_item_mut(item_id) {
                                                     it.subtitle_routing = None;
                                                     it.subtitle = None;

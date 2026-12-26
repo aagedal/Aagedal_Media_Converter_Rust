@@ -1264,7 +1264,7 @@ impl Render for ConverterAppView {
             || self.show_about_modal
             || self.preset_override_target.is_some()
             || self.context_menu.is_some()
-            || self.show_url_overlay
+            || self.url_overlay.visible
             || self.show_preset_quick_select
             || self.show_watch_pending_popover
             || self.show_preset_drawer
@@ -1292,9 +1292,9 @@ impl Render for ConverterAppView {
                 if this.active_page == ActivePage::Downloads {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
-                } else if this.show_url_overlay {
-                    this.show_url_overlay = false;
-                    this.url_overlay_error = None;
+                } else if this.url_overlay.visible {
+                    this.url_overlay.visible = false;
+                    this.url_overlay.error = None;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 } else {
@@ -1699,7 +1699,7 @@ impl Render for ConverterAppView {
                                         capsule_btn(
                                             "downloads-toggle",
                                             active_page == ActivePage::Downloads
-                                                || self.show_url_overlay
+                                                || self.url_overlay.visible
                                                 || active_downloads > 0,
                                         )
                                         .tooltip(design::tooltip(format!(
@@ -1710,8 +1710,8 @@ impl Render for ConverterAppView {
                                             if this.active_page == ActivePage::Downloads {
                                                 this.active_page = ActivePage::Queue;
                                                 cx.notify();
-                                            } else if this.show_url_overlay {
-                                                this.show_url_overlay = false;
+                                            } else if this.url_overlay.visible {
+                                                this.url_overlay.visible = false;
                                                 cx.notify();
                                             } else {
                                                 this.open_url_overlay(window, cx);
@@ -3112,7 +3112,7 @@ impl Render for ConverterAppView {
             .when(self.show_watch_pending_popover, |el| {
                 el.child(self.render_watch_pending_popover(cx))
             })
-            .when(self.show_url_overlay, |el| {
+            .when(self.url_overlay.visible, |el| {
                 el.child(self.render_url_input_overlay(cx))
             })
             .when(self.show_preset_quick_select, |el| {

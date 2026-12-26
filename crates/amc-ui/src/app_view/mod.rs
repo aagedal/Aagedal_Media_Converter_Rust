@@ -278,6 +278,41 @@ struct CopiedClipSettings {
     auto_upload: bool,
 }
 
+/// Grouped state for the Quick Download URL overlay (URL probe, clip range, options, and inputs).
+pub(super) struct UrlOverlayState {
+    pub(super) visible: bool,
+    pub(super) audio_only: bool,
+    pub(super) live_from_start: bool,
+    pub(super) clip_enabled: bool,
+    pub(super) auto_enqueue: bool,
+    pub(super) auto_encode: bool,
+    pub(super) auto_upload: bool,
+    pub(super) pasted_from_clipboard: bool,
+    pub(super) schedule_delay_secs: Option<u64>,
+    pub(super) history_idx: Option<usize>,
+    pub(super) error: Option<String>,
+    pub(super) inspect: Option<amc_media::YtDlpInspectResult>,
+    pub(super) inspecting: bool,
+    pub(super) thumbnail: Option<Arc<RenderImage>>,
+    pub(super) preview_pos: f64,
+    pub(super) timeline_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(super) input: Entity<InputState>,
+    pub(super) clip_start: Entity<InputState>,
+    pub(super) clip_end: Entity<InputState>,
+}
+
+/// Grouped selection and inline-edit state for the Audio & Subtitle Routing sheets.
+#[derive(Default)]
+pub(super) struct RoutingSheetState {
+    pub(super) audio_selected_tracks: HashSet<usize>,
+    pub(super) audio_last_clicked_track: Option<usize>,
+    pub(super) subtitle_selected_tracks: HashSet<usize>,
+    pub(super) subtitle_last_clicked_track: Option<usize>,
+    pub(super) subtitle_expanded_lang_track: Option<usize>,
+    pub(super) subtitle_show_all_langs: bool,
+    pub(super) subtitle_editing_title: Option<(QueueItemId, usize)>,
+}
+
 pub struct ConverterAppView {
     focus_handle: FocusHandle,
     binaries: MediaBinaries,
@@ -329,22 +364,7 @@ pub struct ConverterAppView {
     preset_quick_select_index: usize,
     preset_override_target: Option<PresetOverrideTarget>,
     show_watch_pending_popover: bool,
-    show_url_overlay: bool,
-    url_overlay_audio_only: bool,
-    url_overlay_live_from_start: bool,
-    url_overlay_clip_enabled: bool,
-    url_overlay_auto_enqueue: bool,
-    url_overlay_auto_encode: bool,
-    url_overlay_auto_upload: bool,
-    url_overlay_pasted_from_clipboard: bool,
-    url_overlay_schedule_delay_secs: Option<u64>,
-    url_overlay_history_idx: Option<usize>,
-    url_overlay_error: Option<String>,
-    url_overlay_inspect: Option<amc_media::YtDlpInspectResult>,
-    url_overlay_inspecting: bool,
-    url_overlay_thumbnail: Option<Arc<RenderImage>>,
-    url_overlay_preview_pos: f64,
-    url_overlay_timeline_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    url_overlay: UrlOverlayState,
     dcp_draft_kind: DcpContentKind,
     imf_draft_kind: ImfContentKind,
     show_about_modal: bool,
@@ -352,13 +372,7 @@ pub struct ConverterAppView {
     about_license_idx: usize,
     update_banner_release: Option<amc_media::ReleaseUpdateCheck>,
     update_banner_dismissed: bool,
-    audio_routing_selected_tracks: HashSet<usize>,
-    audio_routing_last_clicked_track: Option<usize>,
-    subtitle_routing_selected_tracks: HashSet<usize>,
-    subtitle_routing_last_clicked_track: Option<usize>,
-    subtitle_routing_expanded_lang_track: Option<usize>,
-    subtitle_routing_show_all_langs: bool,
-    subtitle_routing_editing_title: Option<(QueueItemId, usize)>,
+    routing: RoutingSheetState,
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
     metadata_view: MetadataViewState,
@@ -405,9 +419,6 @@ pub struct ConverterAppView {
     inline_comment_input: Entity<InputState>,
     inline_rename_input: Entity<InputState>,
     tc_sheet_input: Entity<InputState>,
-    url_overlay_input: Entity<InputState>,
-    url_overlay_clip_start: Entity<InputState>,
-    url_overlay_clip_end: Entity<InputState>,
     pkg_title_input: Entity<InputState>,
     pkg_annotation_input: Entity<InputState>,
     pkg_rating_input: Entity<InputState>,
@@ -487,7 +498,7 @@ impl ConverterAppView {
     fn open_camera_card_import(&mut self, cx: &mut Context<Self>) {
         self.show_tools_menu = false;
         self.show_preset_drawer = false;
-        self.show_url_overlay = false;
+        self.url_overlay.visible = false;
         self.close_active_sheet_if_open(cx);
         self.sync_camera_card_view(cx);
         self.camera_card_view.update(cx, |cv, cx| {

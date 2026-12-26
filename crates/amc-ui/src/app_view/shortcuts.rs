@@ -35,9 +35,9 @@ impl ConverterAppView {
                 self.inline_rename_group_id = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
-            } else if self.show_url_overlay {
-                self.show_url_overlay = false;
-                self.url_overlay_error = None;
+            } else if self.url_overlay.visible {
+                self.url_overlay.visible = false;
+                self.url_overlay.error = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             } else if self.preset_override_target.is_some() {
@@ -220,9 +220,9 @@ impl ConverterAppView {
                 return;
             }
             if !cmd_mod && !alt_mod && (key == "backspace" || key == "delete")
-                && !self.audio_routing_selected_tracks.is_empty()
+                && !self.routing.audio_selected_tracks.is_empty()
             {
-                let selected: Vec<usize> = self.audio_routing_selected_tracks.drain().collect();
+                let selected: Vec<usize> = self.routing.audio_selected_tracks.drain().collect();
                 self.mutate_audio_routing(
                     item_id,
                     |r| {
@@ -305,7 +305,7 @@ impl ConverterAppView {
             }
         }
 
-        if self.show_url_overlay {
+        if self.url_overlay.visible {
             let overlay_primary = if cfg!(target_os = "macos") {
                 event.keystroke.modifiers.platform
             } else {
@@ -319,8 +319,8 @@ impl ConverterAppView {
                 shift_mod,
             ) == Some(ShortcutCommand::OpenQuickUrlOverlay)
             {
-                self.show_url_overlay = false;
-                self.url_overlay_error = None;
+                self.url_overlay.visible = false;
+                self.url_overlay.error = None;
                 self.focus_handle.focus(window, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -328,7 +328,7 @@ impl ConverterAppView {
             }
             let key = event.keystroke.key.as_str();
             let url_input_focused = self
-                .url_overlay_input
+                .url_overlay.input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window);
@@ -595,9 +595,9 @@ impl ConverterAppView {
                     }
                 }
                 ShortcutCommand::OpenQuickUrlOverlay => {
-                    if self.show_url_overlay {
-                        self.show_url_overlay = false;
-                        self.url_overlay_error = None;
+                    if self.url_overlay.visible {
+                        self.url_overlay.visible = false;
+                        self.url_overlay.error = None;
                         self.focus_handle.focus(window, cx);
                         cx.notify();
                     } else {
