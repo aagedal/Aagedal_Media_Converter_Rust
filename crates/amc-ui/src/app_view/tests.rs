@@ -1,0 +1,102 @@
+use super::*;
+
+#[::core::prelude::v1::test]
+fn queue_filter_matches_expected_statuses() {
+    assert!(QueueFilter::All.matches(ConversionStatus::Waiting));
+    assert!(QueueFilter::All.matches(ConversionStatus::Failed));
+    assert!(QueueFilter::Waiting.matches(ConversionStatus::Waiting));
+    assert!(QueueFilter::Waiting.matches(ConversionStatus::Converting));
+    assert!(!QueueFilter::Waiting.matches(ConversionStatus::Done));
+    assert!(QueueFilter::Done.matches(ConversionStatus::Done));
+    assert!(QueueFilter::Failed.matches(ConversionStatus::Failed));
+    assert!(QueueFilter::Failed.matches(ConversionStatus::Cancelled));
+    assert!(!QueueFilter::Failed.matches(ConversionStatus::Done));
+}
+
+#[::core::prelude::v1::test]
+fn reset_item_with_policy_respects_clear_edits_flag() {
+    let mut item = QueueItem::new(PathBuf::from("/tmp/sample.mov"));
+    item.status = ConversionStatus::Failed;
+    item.error_message = Some("error".into());
+    item.trim = TrimPlan {
+        start: Some(2.0),
+        end: Some(8.0),
+    };
+    item.crop = Some(amc_core::CropRect {
+        x: 0.1,
+        y: 0.1,
+        width: 0.8,
+        height: 0.8,
+        preset: None,
+    });
+
+    ConverterAppView::reset_item_with_policy(&mut item, false);
+    assert_eq!(item.status, ConversionStatus::Waiting);
+    assert!(item.error_message.is_none());
+    assert_eq!(item.trim.start, Some(2.0));
+    assert!(item.crop.is_some());
+
+    item.status = ConversionStatus::Done;
+    ConverterAppView::reset_item_with_policy(&mut item, true);
+    assert_eq!(item.status, ConversionStatus::Waiting);
+    assert!(item.trim.start.is_none());
+    assert!(item.crop.is_none());
+}
+
+#[::core::prelude::v1::test]
+fn sanitizes_and_clamps_timecode_and_redacts_diagnostics() {
+    assert_eq!(
+        sanitize_and_clamp_timecode("29:99:75:45", Some(25.0)).as_deref(),
+        Some("23:59:59:24")
+    );
+    // Drop-frame skips frames 00 and 01 on non-10th minutes
+    assert_eq!(
+        sanitize_and_clamp_timecode("01:01:00;00", Some(29.97)).as_deref(),
+        Some("01:01:00;02")
+    );
+    // 10th minutes keep frame 00
+    assert_eq!(
+        sanitize_and_clamp_timecode("01:10:00;00", Some(29.97)).as_deref(),
+        Some("01:10:00;00")
+    );
+    let red = redact_diagnostic_text("Download failed https://example.com/v?token=secret123 now");
+    assert!(red.contains("https://example.com/v?<redacted>"));
+    assert!(!red.contains("secret123"));
+}
+
+#[::core::prelude::v1::test]
+fn reorders_single_and_multi_selected_queue_items_safely() {
+    // Single item move up & boundary clamp
+    let mut list = vec!["a", "b", "c", "d"];
+    assert!(ConverterAppView::reorder_selected_items_by_step(
+        &mut list,
+        |x| *x == "c",
+        true
+    ));
+    assert_eq!(list, vec!["a", "c", "b", "d"]);
+    assert!(!ConverterAppView::reorder_selected_items_by_step(
+        &mut list,
+        |x| *x == "a",
+        true
+    ));
+
+    // Multi-selected contiguous block moves up/down preserving relative order
+    let mut block = vec!["a", "b", "c", "d"];
+    assert!(ConverterAppView::reorder_selected_items_by_step(
+        &mut block,
+        |x| *x == "b" || *x == "c",
+        false
+    ));
+    assert_eq!(block, vec!["a", "d", "b", "c"]);
+    assert!(!ConverterAppView::reorder_selected_items_by_step(
+        &mut block,
+        |x| *x == "b" || *x == "c",
+        false
+    ));
+    assert!(ConverterAppView::reorder_selected_items_by_step(
+        &mut block,
+        |x| *x == "b" || *x == "c",
+        true
+    ));
+    assert_eq!(block, vec!["a", "b", "c", "d"]);
+}
