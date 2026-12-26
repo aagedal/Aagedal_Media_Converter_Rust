@@ -3,6 +3,8 @@ use crate::error::{MetadataError, Result};
 use serde::{Deserialize, Serialize};
 
 const MAX_CBOR_DEPTH: usize = 64;
+const MAX_CBOR_ITEMS: usize = 250_000;
+const MAX_CBOR_PREALLOC: usize = 1024;
 
 /// Decoded RFC 8949 CBOR value (used extensively in C2PA claims, assertions, and COSE envelopes).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,7 +90,8 @@ impl CborValue {
 /// Decodes a single CBOR item from `data`.
 pub fn decode_cbor(data: &[u8]) -> Result<CborValue> {
     let mut reader = BinaryReader::new(data);
-    decode_item(&mut reader, 0)
+    let mut budget = MAX_CBOR_ITEMS;
+    decode_item(&mut reader, 0, &mut budget)
 }
 
 fn read_additional(reader: &mut BinaryReader<'_>, add: u8) -> Result<u64> {
@@ -121,10 +124,20 @@ fn decode_f16(bits: u16) -> f64 {
     }
 }
 
-fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue> {
+fn decode_item(
+    reader: &mut BinaryReader<'_>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<CborValue> {
     if depth > MAX_CBOR_DEPTH {
         return Err(MetadataError::DepthLimitExceeded(MAX_CBOR_DEPTH));
     }
+    if *budget == 0 {
+        return Err(MetadataError::InvalidCbor(
+            "CBOR item limit exceeded".into(),
+        ));
+    }
+    *budget -= 1;
     let initial = reader.read_u8()?;
     let major = initial >> 5;
     let add = initial & 0x1F;
@@ -147,7 +160,7 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                         closed = true;
                         break;
                     }
-                    let chunk = decode_item(reader, depth + 1)?;
+                    let chunk = decode_item(reader, depth + 1, budget)?;
                     if let CborValue::Bytes(b) = chunk {
                         out.extend_from_slice(&b);
                     } else {
@@ -179,7 +192,7 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                         closed = true;
                         break;
                     }
-                    let chunk = decode_item(reader, depth + 1)?;
+                    let chunk = decode_item(reader, depth + 1, budget)?;
                     if let CborValue::Text(s) = chunk {
                         out.push_str(&s);
                     } else {
@@ -213,7 +226,7 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                         closed = true;
                         break;
                     }
-                    items.push(decode_item(reader, depth + 1)?);
+                    items.push(decode_item(reader, depth + 1, budget)?);
                 }
                 if !closed {
                     return Err(MetadataError::InvalidCbor(
@@ -228,9 +241,9 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                         "CBOR array length exceeds remaining input".into(),
                     ));
                 }
-                items.reserve(len);
+                items.reserve(len.min(MAX_CBOR_PREALLOC));
                 for _ in 0..len {
-                    items.push(decode_item(reader, depth + 1)?);
+                    items.push(decode_item(reader, depth + 1, budget)?);
                 }
             }
             Ok(CborValue::Array(items))
@@ -245,8 +258,8 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                         closed = true;
                         break;
                     }
-                    let k = decode_item(reader, depth + 1)?;
-                    let v = decode_item(reader, depth + 1)?;
+                    let k = decode_item(reader, depth + 1, budget)?;
+                    let v = decode_item(reader, depth + 1, budget)?;
                     pairs.push((k, v));
                 }
                 if !closed {
@@ -262,10 +275,10 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
                         "CBOR map length exceeds remaining input".into(),
                     ));
                 }
-                pairs.reserve(len);
+                pairs.reserve(len.min(MAX_CBOR_PREALLOC));
                 for _ in 0..len {
-                    let k = decode_item(reader, depth + 1)?;
-                    let v = decode_item(reader, depth + 1)?;
+                    let k = decode_item(reader, depth + 1, budget)?;
+                    let v = decode_item(reader, depth + 1, budget)?;
                     pairs.push((k, v));
                 }
             }
@@ -273,7 +286,7 @@ fn decode_item(reader: &mut BinaryReader<'_>, depth: usize) -> Result<CborValue>
         }
         6 => {
             let tag = read_additional(reader, add)?;
-            let inner = decode_item(reader, depth + 1)?;
+            let inner = decode_item(reader, depth + 1, budget)?;
             Ok(CborValue::Tag(tag, Box::new(inner)))
         }
         7 => match add {
@@ -335,5 +348,15 @@ mod tests {
         // Properly terminated indefinite map: { "a": 1 }
         let val = decode_cbor(&[0xBF, 0x61, b'a', 0x01, 0xFF]).unwrap();
         assert_eq!(val.get_str("a"), Some(&CborValue::Unsigned(1)));
+    }
+
+    #[test]
+    fn enforces_cbor_item_budget_against_amplification() {
+        // An indefinite array of > MAX_CBOR_ITEMS 1-byte unsigned ints must be rejected cleanly.
+        let mut bytes = Vec::with_capacity(MAX_CBOR_ITEMS + 10);
+        bytes.push(0x9F);
+        bytes.resize(MAX_CBOR_ITEMS + 5, 0x01);
+        bytes.push(0xFF);
+        assert!(decode_cbor(&bytes).is_err());
     }
 }

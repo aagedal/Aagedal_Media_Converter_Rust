@@ -244,7 +244,7 @@ pub fn probe_path(path: &Path) -> Result<ParsedMetadata> {
             }
         }
         Some(MediaFormat::XmpSidecar) => {
-            if let Ok(raw) = std::fs::read_to_string(path)
+            if let Some(raw) = read_bounded_utf8_sidecar(path, 16 * 1024 * 1024)
                 && let Ok(x) = parse_xmp(&raw)
             {
                 parsed.xmp = Some(x);
@@ -298,6 +298,21 @@ pub fn probe_path(path: &Path) -> Result<ParsedMetadata> {
     }
 
     Ok(parsed)
+}
+
+/// Reads a UTF-8 sidecar file up to `max_bytes`, rejecting oversized files to prevent OOM.
+pub(crate) fn read_bounded_utf8_sidecar(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    let n = file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if (n as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Scans the head & tail (up to 1 MiB each) of an MXF file for embedded Sony NonRealTimeMeta XML.

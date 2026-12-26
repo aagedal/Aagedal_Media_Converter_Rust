@@ -91,6 +91,43 @@ pub fn shell_quote_arg(arg: &str) -> String {
     format!("'{escaped}'")
 }
 
+/// Validates and canonicalizes an FFmpeg channel layout name against an explicit allowlist,
+/// preventing filtergraph injection when interpolated into `channelsplit=channel_layout=...`.
+pub fn sanitize_ffmpeg_channel_layout(layout: &str) -> Option<&'static str> {
+    match layout.trim().to_ascii_lowercase().as_str() {
+        "mono" => Some("mono"),
+        "1.0" => Some("1.0"),
+        "stereo" => Some("stereo"),
+        "2.0" => Some("2.0"),
+        "2.1" => Some("2.1"),
+        "3.0" => Some("3.0"),
+        "3.0(back)" => Some("3.0(back)"),
+        "4.0" => Some("4.0"),
+        "quad" => Some("quad"),
+        "quad(side)" => Some("quad(side)"),
+        "3.1" => Some("3.1"),
+        "5.0" => Some("5.0"),
+        "5.0(side)" => Some("5.0(side)"),
+        "4.1" => Some("4.1"),
+        "5.1" => Some("5.1"),
+        "5.1(side)" => Some("5.1(side)"),
+        "6.0" => Some("6.0"),
+        "6.0(front)" => Some("6.0(front)"),
+        "hexagonal" => Some("hexagonal"),
+        "6.1" => Some("6.1"),
+        "6.1(back)" => Some("6.1(back)"),
+        "6.1(front)" => Some("6.1(front)"),
+        "7.0" => Some("7.0"),
+        "7.0(front)" => Some("7.0(front)"),
+        "7.1" => Some("7.1"),
+        "7.1(wide)" => Some("7.1(wide)"),
+        "7.1(wide-side)" => Some("7.1(wide-side)"),
+        "octagonal" => Some("octagonal"),
+        "hexadecagonal" => Some("hexadecagonal"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CommandExtras<'a> {
     pub crop: Option<&'a CropRect>,
@@ -1410,7 +1447,7 @@ impl FfmpegCommandBuilder {
                     let eff_layout = if layout.trim().is_empty() {
                         "stereo"
                     } else {
-                        layout.trim()
+                        sanitize_ffmpeg_channel_layout(layout).unwrap_or("stereo")
                     };
                     let ch_count = Self::channel_count_for_layout(
                         eff_layout,

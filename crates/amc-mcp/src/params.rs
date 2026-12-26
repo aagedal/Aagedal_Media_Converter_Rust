@@ -381,9 +381,20 @@ pub(crate) fn parse_audio_routing(args: &Value) -> Result<Option<AudioRoutingCon
     if val.is_null() {
         return Ok(None);
     }
-    serde_json::from_value::<AudioRoutingConfig>(val.clone())
-        .map(Some)
-        .map_err(|e| format!("Invalid `audio_routing` object: {e}"))
+    let mut routing = serde_json::from_value::<AudioRoutingConfig>(val.clone())
+        .map_err(|e| format!("Invalid `audio_routing` object: {e}"))?;
+    if let Some(amc_core::AudioChannelOperation::SplitToMono { ref mut layout, .. }) =
+        routing.channel_operation
+        && !layout.trim().is_empty()
+    {
+        let canonical = amc_core::sanitize_ffmpeg_channel_layout(layout).ok_or_else(|| {
+            format!(
+                "Invalid `audio_routing.channel_operation.SplitToMono.layout` `{layout}`: must be a canonical FFmpeg channel layout (e.g. `mono`, `stereo`, `5.1`, `7.1`)."
+            )
+        })?;
+        *layout = canonical.to_string();
+    }
+    Ok(Some(routing))
 }
 
 pub(crate) fn parse_subtitle_routing(args: &Value) -> Result<Option<SubtitleRoutingConfig>, String> {

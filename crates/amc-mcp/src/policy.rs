@@ -139,6 +139,31 @@ pub(crate) fn mcp_write_roots(
     Ok(roots)
 }
 
+pub(crate) fn ensure_mcp_read_target_allowed(
+    path: &Path,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    if settings.mcp_approved_folders.is_empty() {
+        return Err(
+            "Access denied: no approved MCP folders are configured. Add approved folders in Settings -> Agent / MCP."
+                .to_string(),
+        );
+    }
+    let norm = normalize_policy_path(path)?;
+    let mut approved_roots = Vec::with_capacity(settings.mcp_approved_folders.len());
+    for p in &settings.mcp_approved_folders {
+        approved_roots.push(normalize_policy_path(p)?);
+    }
+    if approved_roots.iter().any(|root| norm.starts_with(root)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Access denied: derived read target `{}` resolves outside approved MCP source folders.",
+            path.display()
+        ))
+    }
+}
+
 pub(crate) fn ensure_mcp_write_target_allowed(
     path: &Path,
     settings: &AppSettings,

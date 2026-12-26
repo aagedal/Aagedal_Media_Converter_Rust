@@ -183,7 +183,7 @@ pub fn find_sony_nrt_sidecar(media_path: &Path) -> Option<CameraMetadata> {
     ];
     for c in candidates {
         if c.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&c)
+            && let Some(raw) = crate::read_bounded_utf8_sidecar(&c, 16 * 1024 * 1024)
             && let Some(cam) = parse_sony_nrt_xml(&raw)
         {
             return Some(cam);

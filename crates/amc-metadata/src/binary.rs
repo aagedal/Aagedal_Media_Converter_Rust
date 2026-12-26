@@ -332,9 +332,10 @@ impl<'a> IsoBox<'a> {
 /// extended size, size==0 to end-of-buffer, and 16-byte `uuid` extended box types).
 pub fn parse_iso_boxes(data: &[u8]) -> Result<Vec<IsoBox<'_>>> {
     let mut boxes = Vec::new();
+    const MAX_ISO_BOXES: usize = 65_536;
     let mut offset = 0usize;
 
-    while offset + 8 <= data.len() {
+    while offset + 8 <= data.len() && boxes.len() < MAX_ISO_BOXES {
         let size32 = u32::from_be_bytes([
             data[offset],
             data[offset + 1],
@@ -432,10 +433,11 @@ pub fn scan_stream_boxes<R: Read + Seek>(
     start_offset: u64,
     end_offset: u64,
 ) -> Result<Vec<StreamBoxHeader>> {
+    const MAX_ISO_BOXES: usize = 65_536;
     let mut headers = Vec::new();
     let mut pos = start_offset;
 
-    while pos + 8 <= end_offset {
+    while pos + 8 <= end_offset && headers.len() < MAX_ISO_BOXES {
         reader.seek(SeekFrom::Start(pos))?;
         let mut hdr = [0u8; 8];
         if reader.read_exact(&mut hdr).is_err() {

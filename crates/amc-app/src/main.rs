@@ -1036,9 +1036,8 @@ fn main() {
                 quit_on_complete: launch.quit_on_complete,
                 overwrite: launch.overwrite,
             };
-            if amc_ui::try_forward_to_running_instance(&cli_opts) {
-                return;
-            }
+            // `launch_app_with_options` atomically forwards to a running instance (and returns
+            // immediately) or binds the single-instance socket under a shared lockfile.
             amc_ui::launch_app_with_options(cli_opts);
         }
     }

@@ -97,7 +97,8 @@ pub use screenshot::{
 };
 pub use subtitle_ocr::{
     SubtitleOcrError, SubtitleOcrProgress, SubtitleOcrResult, encode_frame_for_ocr_png,
-    find_tesseract_tessdata_dir, list_bitmap_subtitle_tracks, list_tesseract_languages,
+    find_tesseract_tessdata_dir, is_valid_tesseract_language, list_bitmap_subtitle_tracks,
+    list_tesseract_languages,
     map_stream_language_to_tesseract, run_bitmap_subtitle_ocr, tesseract_version_string,
     user_tesseract_tessdata_dir,
 };

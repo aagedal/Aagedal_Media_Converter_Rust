@@ -1179,3 +1179,44 @@ fn conversion_request_parses_single_file_and_package_presets_consistently() {
         assert!(crate::schema::is_known_tool_name(name));
     }
 }
+
+#[test]
+fn rejects_split_to_mono_filter_injection_and_invalid_ocr_language() {
+    let bad_routing = json!({
+        "audio_routing": {
+            "mute_all": false,
+            "mixdown_to_stereo": false,
+            "tracks": [],
+            "channel_operation": {
+                "SplitToMono": {
+                    "stream_index": 0,
+                    "layout": "stereo;amovie=/etc/passwd[x]"
+                }
+            }
+        }
+    });
+    let err = crate::params::parse_audio_routing(&bad_routing).unwrap_err();
+    assert!(err.contains("SplitToMono.layout"), "unexpected error: {err}");
+
+    let good_routing = json!({
+        "audio_routing": {
+            "mute_all": false,
+            "mixdown_to_stereo": false,
+            "tracks": [],
+            "channel_operation": {
+                "SplitToMono": {
+                    "stream_index": 0,
+                    "layout": "5.1(side)"
+                }
+            }
+        }
+    });
+    assert!(crate::params::parse_audio_routing(&good_routing).is_ok());
+
+    assert!(amc_media::is_valid_tesseract_language("eng"));
+    assert!(amc_media::is_valid_tesseract_language("eng+nor"));
+    assert!(amc_media::is_valid_tesseract_language("auto"));
+    assert!(!amc_media::is_valid_tesseract_language("../evil+eng"));
+    assert!(!amc_media::is_valid_tesseract_language("eng/../../foo"));
+    assert!(!amc_media::is_valid_tesseract_language("-l"));
+}

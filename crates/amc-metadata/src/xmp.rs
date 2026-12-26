@@ -283,16 +283,20 @@ pub fn parse_xmp(raw: &str) -> Result<XmpData> {
 
 /// Reads an adjacent `.xmp` sidecar if present (`<stem>.xmp`, `<stem>.XMP`, `<file>.xmp`, or `<file>.XMP`).
 pub fn read_xmp_sidecar_for(path: &Path) -> Option<XmpData> {
+    let mut appended_lower = path.as_os_str().to_os_string();
+    appended_lower.push(".xmp");
+    let mut appended_upper = path.as_os_str().to_os_string();
+    appended_upper.push(".XMP");
     let candidates = [
         path.with_extension("xmp"),
         path.with_extension("XMP"),
-        Path::new(&format!("{}.xmp", path.display())).to_path_buf(),
-        Path::new(&format!("{}.XMP", path.display())).to_path_buf(),
+        std::path::PathBuf::from(appended_lower),
+        std::path::PathBuf::from(appended_upper),
     ];
     for c in candidates {
         if c != path
             && c.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&c)
+            && let Some(raw) = crate::read_bounded_utf8_sidecar(&c, 16 * 1024 * 1024)
             && let Ok(parsed) = parse_xmp(&raw)
             && !parsed.is_empty()
         {

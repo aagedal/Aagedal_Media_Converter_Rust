@@ -686,8 +686,11 @@ pub(crate) fn extract_png_chunk_matching<F>(
 where
     F: FnMut(&[u8]) -> bool,
 {
+    const MAX_PNG_CHUNKS: usize = 16_384;
     let mut pos = 8u64;
-    while pos + 12 <= file_len {
+    let mut chunks_seen = 0usize;
+    while pos + 12 <= file_len && chunks_seen < MAX_PNG_CHUNKS {
+        chunks_seen += 1;
         file.seek(SeekFrom::Start(pos)).ok()?;
         let mut hdr = [0u8; 8];
         file.read_exact(&mut hdr).ok()?;
@@ -717,8 +720,11 @@ pub(crate) fn extract_riff_chunk(
     file_len: u64,
     targets: &[&[u8; 4]],
 ) -> Option<Vec<u8>> {
+    const MAX_RIFF_CHUNKS: usize = 16_384;
     let mut pos = 12u64;
-    while pos + 8 <= file_len {
+    let mut chunks_seen = 0usize;
+    while pos + 8 <= file_len && chunks_seen < MAX_RIFF_CHUNKS {
+        chunks_seen += 1;
         file.seek(SeekFrom::Start(pos)).ok()?;
         let mut hdr = [0u8; 8];
         file.read_exact(&mut hdr).ok()?;
