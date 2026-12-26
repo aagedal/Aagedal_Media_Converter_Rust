@@ -80,11 +80,14 @@ pub use mpv::{
     MpvError, MpvFrame, MpvPlayer, MpvState, init_c_numeric_locale, probe_libmpv_library_path,
 };
 pub use pipeline::{
-    MxfPostProcessResult, apply_post_encode_mxf_processing,
+    ConversionExecTools, ConversionJob, ConversionJobError, ConversionJobOutcome, ConversionPhase,
+    MxfPostProcessResult, StandaloneHistoryRecord, apply_post_encode_mxf_processing,
     apply_post_encode_mxf_processing_with_mca_defaults, av2_source_geometry_from_metadata,
-    build_mxf_mca_labels_for_output, build_mxf_mca_labels_for_output_with_defaults,
-    effective_output_target, native_waveform_config_from_options, preset_is_directory_output,
-    preset_supports_two_pass_loudness, probe_with_native_fallback,
+    build_dcp_config, build_imf_config, build_mxf_mca_labels_for_output,
+    build_mxf_mca_labels_for_output_with_defaults, effective_output_target, execute_conversion_job,
+    execute_conversion_job_with_phase, measure_path_bytes, native_waveform_config_from_options,
+    preset_is_directory_output, preset_supports_two_pass_loudness, probe_with_native_fallback,
+    record_standalone_encode_outcome, write_metadata_sidecar_if_enabled,
 };
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, extract_container_attachment,

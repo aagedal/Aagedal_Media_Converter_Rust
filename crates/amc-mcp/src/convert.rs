@@ -12,33 +12,24 @@ use crate::policy::{
     resolve_mcp_output_dir,
 };
 use amc_core::{
-    AppSettings, AudioRoutingConfig, Av2SourceGeometry, Av2TrimPlan, CommandExtras, CropRect,
-    DcpConfig, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, ExportPreset, FfmpegCommand,
-    FfmpegCommandBuilder, FfmpegProgress, ImfConfig, LoudnessConfig, LoudnessMeasurement,
-    MatroskaMetadata, McaChannelDefaults, MediaAdjustments, MediaMetadata, MetadataEdits,
-    MetadataSidecarFormat, MxfWrapperMode, NativeWaveformRenderConfig, PackageMetadataSettings,
-    PresetOptions, StreamCopyEndCut, SubtitleAttachment, SubtitleRoutingConfig, TrimPlan,
-    local_history_device_identity, now_utc_secs, renumber_mxf_mpeg2_first_gop,
-    render_metadata_sidecar, resolve_output_path_with_processing, sidecar_path_for,
+    AppSettings, AudioRoutingConfig, Av2SourceGeometry, Av2TrimPlan, CropRect, EncodeOutcome,
+    ExportPreset, FfmpegCommand, FfmpegProgress, LoudnessConfig, LoudnessMeasurement,
+    McaChannelDefaults, MediaAdjustments, MediaMetadata, MetadataEdits, MetadataSidecarFormat,
+    PackageMetadataSettings, PresetOptions, StreamCopyEndCut, SubtitleAttachment,
+    SubtitleRoutingConfig, TrimPlan, now_utc_secs, resolve_output_path_with_processing,
+    sidecar_path_for,
 };
 use amc_media::{
-    CancelFlag, CompletedOutputLedger, MediaBinaries, analyze_loudness,
-    apply_post_encode_mxf_processing_with_mca_defaults, av2_source_geometry_from_metadata,
-    check_conversion_preflight, native_waveform_config_from_options,
-    probe_stream_copy_clean_end_cut, render_native_waveform_av2, render_native_waveform_video,
-    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export_full,
-    run_imf_package,
+    CancelFlag, ConversionExecTools, ConversionJob, ConversionJobError, ConversionJobOutcome,
+    MediaBinaries, StandaloneHistoryRecord, av2_source_geometry_from_metadata, build_dcp_config,
+    build_imf_config, check_conversion_preflight, execute_conversion_job,
+    record_standalone_encode_outcome, write_metadata_sidecar_if_enabled,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
-
-fn mcp_record_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
 
 pub(crate) fn record_mcp_completed_output(
     input_path: &Path,
@@ -49,53 +40,17 @@ pub(crate) fn record_mcp_completed_output(
     record_history: bool,
     history_retention_days: u32,
 ) {
-    let _guard = mcp_record_lock().lock().ok();
-    if output_path.is_file() {
-        CompletedOutputLedger::update_default(|ledger| {
-            ledger.mark_completed(output_path);
-        });
-    }
-    if !record_history {
-        return;
-    }
-    let input_size_bytes = if input_path.is_dir() {
-        amc_media::measure_dir_bytes(input_path)
-    } else {
-        std::fs::metadata(input_path).map(|m| m.len()).unwrap_or(0)
-    };
-    let output_size_bytes = if output_path.is_dir() {
-        amc_media::measure_dir_bytes(output_path)
-    } else {
-        std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0)
-    };
-    let (device_id, machine_name) = local_history_device_identity();
-    let mut history = EncodeHistoryStore::load();
-    history.record(EncodeHistoryEntry {
-        id: Uuid::new_v4(),
-        timestamp_utc: now_utc_secs(),
-        source_path: input_path.to_path_buf(),
-        output_path: Some(output_path.to_path_buf()),
-        preset_name: preset_name.to_string(),
+    record_standalone_encode_outcome(StandaloneHistoryRecord {
+        input_path,
+        output_path: Some(output_path),
+        preset_name,
         outcome: EncodeOutcome::Succeeded,
-        input_size_bytes,
-        output_size_bytes,
         media_duration_secs,
         encode_duration_secs,
         error_message: None,
-        device_id: Some(device_id),
-        machine_name: Some(machine_name),
-        source_paths: Vec::new(),
-        is_merge: false,
-        package_metadata: None,
-        source_url: None,
-        session_id: None,
-        source_facts: None,
-        recipe: None,
+        record_history,
+        history_retention_days,
     });
-    if history_retention_days > 0 {
-        history.prune_by_retention_days(history_retention_days, now_utc_secs());
-    }
-    let _ = history.save();
 }
 
 /// Parsed, validated conversion request shared across `plan_conversion`, `convert_media`, and
@@ -360,8 +315,67 @@ impl ConversionRequest {
         }
     }
 
-    fn native_waveform_config(&self) -> NativeWaveformRenderConfig {
-        native_waveform_config_from_options(&self.options)
+    fn to_conversion_job(&self, package_metadata: &PackageMetadataSettings) -> ConversionJob {
+        let is_audio_only = self
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
+        let dcp_config = (self.preset == ExportPreset::Dcp).then(|| {
+            let mut cfg = build_dcp_config(&self.options, package_metadata, None, &self.input_path);
+            if let Some(t) = &self.title_arg {
+                cfg.content_title = t.clone();
+            }
+            if let Some(r) = &self.rating_label_arg {
+                cfg.rating_label = r.clone();
+            }
+            if let Some(l) = &self.audio_language_arg {
+                cfg.audio_language = l.clone();
+            }
+            if let Some(k) = self.keep_intermediates_arg {
+                cfg.keep_intermediate_files = k;
+            }
+            cfg
+        });
+        let imf_config = (self.preset == ExportPreset::Imf).then(|| {
+            let mut cfg = build_imf_config(&self.options, package_metadata, None, &self.input_path);
+            if let Some(t) = &self.title_arg {
+                cfg.content_title = t.clone();
+            }
+            if let Some(l) = &self.audio_language_arg {
+                cfg.audio_language = l.clone();
+            }
+            if let Some(k) = self.keep_intermediates_arg {
+                cfg.keep_intermediate_files = k;
+            }
+            cfg
+        });
+        ConversionJob {
+            input_path: self.input_path.clone(),
+            output_path: self.output_path.clone(),
+            preset: self.preset,
+            options: self.options.clone(),
+            trim: self.trim.clone(),
+            crop: self.crop.clone(),
+            adjustments: self.adjustments.clone(),
+            audio_routing: self.audio_routing.clone(),
+            subtitle_routing: self.subtitle_routing.clone(),
+            loudness: self.loudness.clone(),
+            metadata_edits: self.meta_edits.clone(),
+            comment: self.comment.clone(),
+            subtitle: self.subtitle.clone(),
+            image_sequence: None,
+            keep_subtitles: self.keep_subtitles,
+            source_metadata: self.meta.clone(),
+            source_url: None,
+            dims: self.dims,
+            duration: self.duration,
+            has_audio: self.has_audio,
+            audio_waveform_av2: is_audio_only,
+            waveform_background_image: None,
+            dcp_config,
+            imf_config,
+            recursive_generations: None,
+        }
     }
 
     fn build_ffmpeg_command(
@@ -369,54 +383,9 @@ impl ConversionRequest {
         measured: Option<&LoudnessMeasurement>,
         stream_copy_end_cut: Option<StreamCopyEndCut>,
     ) -> Result<FfmpegCommand, String> {
-        let source_subtitle_codecs: Vec<String> = self
-            .meta
-            .as_ref()
-            .map(|m| {
-                m.subtitle_streams
-                    .iter()
-                    .filter_map(|s| s.codec.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        FfmpegCommandBuilder::build_with_extras(
-            &self.input_path,
-            &self.output_path,
-            self.preset,
-            &self.options,
-            &self.trim,
-            &CommandExtras {
-                crop: self.crop.as_ref(),
-                adjustments: self.adjustments.as_ref(),
-                audio_routing: self.audio_routing.as_ref(),
-                subtitle_routing: self.subtitle_routing.as_ref(),
-                loudness: Some(&self.loudness),
-                loudness_measurement: measured,
-                metadata_edits: self.meta_edits.as_ref(),
-                comment: self.comment.as_deref(),
-                subtitle: self.subtitle.as_ref(),
-                image_sequence: None,
-                keep_subtitles: self.keep_subtitles,
-                source_attachment_count: self
-                    .meta
-                    .as_ref()
-                    .map(|m| m.ffmpeg_attachment_stream_count())
-                    .filter(|&n| n > 0),
-                source_fps: self
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.primary_video())
-                    .and_then(|v| v.frame_rate.as_ref())
-                    .map(|f| f.as_f64()),
-                stream_copy_end_cut,
-                source_subtitle_codecs,
-                source_metadata: self.meta.as_ref(),
-                waveform_background_image: None,
-            },
-            self.dims,
-            self.duration,
-        )
-        .map_err(|e| e.to_string())
+        self.to_conversion_job(&PackageMetadataSettings::default())
+            .build_ffmpeg_command(measured, stream_copy_end_cut)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -432,337 +401,23 @@ struct ConversionExecContext {
     history_retention_days: u32,
 }
 
-enum ConversionRunError {
-    Cancelled,
-    Failed(String),
-}
-
-struct ConversionExecutionOutcome {
-    output_path: PathBuf,
-    warnings: Vec<String>,
-}
+type ConversionRunError = ConversionJobError;
+type ConversionExecutionOutcome = ConversionJobOutcome;
 
 fn execute_conversion(
     req: &ConversionRequest,
     ctx: &ConversionExecContext,
     cancel: CancelFlag,
-    mut on_progress: impl FnMut(FfmpegProgress),
+    on_progress: impl FnMut(FfmpegProgress),
 ) -> Result<ConversionExecutionOutcome, ConversionRunError> {
-    let mut warnings = Vec::new();
-    match req.preset {
-        ExportPreset::Av2 => {
-            let avmenc = ctx.avmenc.as_deref().ok_or_else(|| {
-                ConversionRunError::Failed(
-                    "avmenc binary not found (install AVM or configure path in Settings → Tools)"
-                        .to_string(),
-                )
-            })?;
-            let is_audio_only = req
-                .meta
-                .as_ref()
-                .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
-            if is_audio_only {
-                let wf_cfg = req.native_waveform_config();
-                return match render_native_waveform_av2(
-                    &ctx.ffmpeg,
-                    avmenc,
-                    &req.input_path,
-                    &req.output_path,
-                    &wf_cfg,
-                    &req.options.av2,
-                    &req.trim,
-                    cancel,
-                    on_progress,
-                ) {
-                    Ok(()) => Ok(ConversionExecutionOutcome {
-                        output_path: req.output_path.clone(),
-                        warnings,
-                    }),
-                    Err(amc_media::WaveformError::Cancelled) => Err(ConversionRunError::Cancelled),
-                    Err(e) => Err(ConversionRunError::Failed(e.to_string())),
-                };
-            }
-            let geometry = req.av2_geometry();
-            let mkv_meta = req.meta_edits.as_ref().map(|m| MatroskaMetadata {
-                comment: m.comment.clone().or_else(|| req.comment.clone()),
-                timecode: m.timecode_override.clone(),
-                description: None,
-                title: m.title.clone(),
-                artist: m.artist.clone(),
-                source_url: None,
-            });
-            match run_av2_conversion(
-                &ctx.ffmpeg,
-                avmenc,
-                &req.input_path,
-                &req.output_path,
-                &geometry,
-                req.av2_trim(),
-                req.crop.as_ref(),
-                &req.options.av2,
-                mkv_meta.as_ref(),
-                cancel,
-                on_progress,
-            ) {
-                Ok(()) => Ok(ConversionExecutionOutcome {
-                    output_path: req.output_path.clone(),
-                    warnings,
-                }),
-                Err(amc_media::Av2RunError::Cancelled) => Err(ConversionRunError::Cancelled),
-                Err(e) => Err(ConversionRunError::Failed(e.to_string())),
-            }
-        }
-        ExportPreset::WaveformVideo if req.options.waveform_style.is_native() => {
-            let wf_cfg = req.native_waveform_config();
-            match render_native_waveform_video(
-                &ctx.ffmpeg,
-                &req.input_path,
-                &req.output_path,
-                &wf_cfg,
-                &req.trim,
-                cancel,
-                on_progress,
-            ) {
-                Ok(()) => Ok(ConversionExecutionOutcome {
-                    output_path: req.output_path.clone(),
-                    warnings,
-                }),
-                Err(amc_media::WaveformError::Cancelled) => Err(ConversionRunError::Cancelled),
-                Err(e) => Err(ConversionRunError::Failed(e.to_string())),
-            }
-        }
-        ExportPreset::Dcp => {
-            let resolved = ctx
-                .package_metadata
-                .resolve_dcp_metadata(None, &req.input_path);
-            let cfg = DcpConfig {
-                resolution: req.options.dcp_resolution,
-                fps: req.options.dcp_fps,
-                max_bitrate_mbps: req.options.dcp_max_bitrate_mbps,
-                content_title: req
-                    .title_arg
-                    .clone()
-                    .unwrap_or(resolved.content_title),
-                content_kind: resolved.content_kind.as_str().to_string(),
-                issuer: ctx.package_metadata.issuer.clone(),
-                annotation: resolved.annotation,
-                rating_label: req
-                    .rating_label_arg
-                    .clone()
-                    .unwrap_or(resolved.rating_label),
-                audio_language: req
-                    .audio_language_arg
-                    .clone()
-                    .unwrap_or(resolved.audio_language),
-                keep_intermediate_files: req
-                    .keep_intermediates_arg
-                    .unwrap_or(req.options.dcp_keep_intermediate_files),
-            };
-            match run_dcp_package(
-                &ctx.ffmpeg,
-                &req.input_path,
-                &req.effective_target,
-                &cfg,
-                &req.trim,
-                req.has_audio,
-                req.duration,
-                cancel,
-                on_progress,
-            ) {
-                Ok(out) => Ok(ConversionExecutionOutcome {
-                    output_path: out,
-                    warnings,
-                }),
-                Err(amc_media::ConversionError::Cancelled) => Err(ConversionRunError::Cancelled),
-                Err(e) => Err(ConversionRunError::Failed(e.to_string())),
-            }
-        }
-        ExportPreset::Imf => {
-            let resolved = ctx
-                .package_metadata
-                .resolve_imf_metadata(None, &req.input_path);
-            let cfg = ImfConfig {
-                profile: req.options.imf_profile,
-                content_title: req
-                    .title_arg
-                    .clone()
-                    .unwrap_or(resolved.content_title),
-                content_kind: resolved.content_kind.as_str().to_string(),
-                issuer: ctx.package_metadata.issuer.clone(),
-                annotation: resolved.annotation,
-                audio_language: req
-                    .audio_language_arg
-                    .clone()
-                    .unwrap_or(resolved.audio_language),
-                keep_intermediate_files: req
-                    .keep_intermediates_arg
-                    .unwrap_or(req.options.imf_keep_intermediate_files),
-            };
-            match run_imf_package(
-                &ctx.ffmpeg,
-                &req.input_path,
-                &req.effective_target,
-                &cfg,
-                &req.trim,
-                req.has_audio,
-                req.duration,
-                cancel,
-                on_progress,
-            ) {
-                Ok(out) => Ok(ConversionExecutionOutcome {
-                    output_path: out,
-                    warnings,
-                }),
-                Err(amc_media::ConversionError::Cancelled) => Err(ConversionRunError::Cancelled),
-                Err(e) => Err(ConversionRunError::Failed(e.to_string())),
-            }
-        }
-        ExportPreset::ImageSequence => {
-            match run_image_sequence_export_full(
-                &ctx.ffmpeg,
-                &req.input_path,
-                &req.effective_target,
-                req.options.image_sequence_format,
-                req.options.image_sequence_jpeg_quality,
-                req.options.image_sequence_padding,
-                &req.trim,
-                req.crop.as_ref(),
-                req.adjustments.as_ref(),
-                req.duration,
-                cancel,
-                on_progress,
-            ) {
-                Ok(out) => Ok(ConversionExecutionOutcome {
-                    output_path: out,
-                    warnings,
-                }),
-                Err(amc_media::ConversionError::Cancelled) => Err(ConversionRunError::Cancelled),
-                Err(e) => Err(ConversionRunError::Failed(e.to_string())),
-            }
-        }
-        _ => {
-            let mute_all = req.audio_routing.as_ref().is_some_and(|r| r.mute_all);
-            let measured = if req.loudness.is_enabled()
-                && req.loudness.two_pass
-                && amc_media::preset_supports_two_pass_loudness(req.preset, mute_all)
-            {
-                match analyze_loudness(
-                    &ctx.ffmpeg,
-                    &req.input_path,
-                    &req.loudness,
-                    Some(&req.trim),
-                    cancel.clone(),
-                ) {
-                    Ok(m) => Some(m),
-                    Err(amc_media::AnalyticsError::Cancelled) => {
-                        return Err(ConversionRunError::Cancelled);
-                    }
-                    Err(err) => {
-                        warnings.push(format!(
-                            "Pass-1 loudness analysis failed ({err}); fell back to single-pass loudnorm."
-                        ));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if cancel.load(Ordering::Acquire) {
-                return Err(ConversionRunError::Cancelled);
-            }
-
-            let stream_copy_end_cut = if req.preset == ExportPreset::StreamCopy
-                && let Some(end) = req.trim.end
-            {
-                let req_end = end - req.trim.start.unwrap_or(0.0);
-                if req_end.is_finite() && req_end > 0.0 {
-                    let seek_args = req
-                        .trim
-                        .start
-                        .map(|s| vec!["-ss".to_string(), format!("{s:.3}")])
-                        .unwrap_or_default();
-                    Some(probe_stream_copy_clean_end_cut(
-                        &ctx.ffmpeg,
-                        &req.input_path,
-                        &seek_args,
-                        req_end,
-                        &cancel,
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let cmd = req
-                .build_ffmpeg_command(measured.as_ref(), stream_copy_end_cut)
-                .map_err(ConversionRunError::Failed)?;
-
-            match run_conversion(&ctx.ffmpeg, &cmd, cancel.clone(), &mut on_progress) {
-                Ok(()) => {}
-                Err(amc_media::ConversionError::Cancelled) => {
-                    return Err(ConversionRunError::Cancelled);
-                }
-                Err(e) => return Err(ConversionRunError::Failed(e.to_string())),
-            }
-
-            let mut final_output = req.output_path.clone();
-            let is_mxf = final_output
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
-            if is_mxf
-                && req.preset == ExportPreset::StreamCopy
-                && req.trim.start.is_some_and(|s| s > 0.0005)
-            {
-                let _ = renumber_mxf_mpeg2_first_gop(&final_output);
-            }
-            if is_mxf {
-                let bmx_strict = req.options.mxf_wrapper != MxfWrapperMode::AutoBmx;
-                let tc = req
-                    .meta_edits
-                    .as_ref()
-                    .and_then(|e| e.timecode_override.as_deref());
-                let clip_name = req.meta_edits.as_ref().and_then(|e| e.title.as_deref());
-                match apply_post_encode_mxf_processing_with_mca_defaults(
-                    Some(&ctx.ffmpeg),
-                    ctx.bmxtranswrap.as_deref(),
-                    req.preset,
-                    &req.options,
-                    &final_output,
-                    req.meta.as_ref(),
-                    req.audio_routing.as_ref(),
-                    Some(&ctx.mca_defaults),
-                    tc,
-                    clip_name,
-                    cancel,
-                    |_| {},
-                ) {
-                    Ok(mxf_out) => {
-                        final_output = mxf_out.output_path;
-                        if let Some(w) = mxf_out.warning {
-                            warnings.push(w);
-                        }
-                    }
-                    Err(amc_media::BmxError::Cancelled) => {
-                        return Err(ConversionRunError::Cancelled);
-                    }
-                    Err(err) if bmx_strict => {
-                        return Err(ConversionRunError::Failed(err.to_string()));
-                    }
-                    Err(err) => warnings.push(format!(
-                        "Broadcast MXF post-processing failed ({err}); kept FFmpeg MXF output."
-                    )),
-                }
-            }
-
-            Ok(ConversionExecutionOutcome {
-                output_path: final_output,
-                warnings,
-            })
-        }
-    }
+    let job = req.to_conversion_job(&ctx.package_metadata);
+    let tools = ConversionExecTools {
+        ffmpeg: ctx.ffmpeg.clone(),
+        avmenc: ctx.avmenc.clone(),
+        bmxtranswrap: ctx.bmxtranswrap.clone(),
+        mca_defaults: Some(ctx.mca_defaults.clone()),
+    };
+    execute_conversion_job(&job, &tools, cancel, on_progress)
 }
 
 fn finalize_completed_output(
@@ -772,18 +427,15 @@ fn finalize_completed_output(
     encode_duration_secs: f64,
 ) {
     let preset_display = req.preset_display_name();
-    if ctx.generate_metadata_sidecar {
-        let sc_path = sidecar_path_for(final_output, ctx.sidecar_format);
-        let content = render_metadata_sidecar(
-            &req.input_path,
-            final_output,
-            &preset_display,
-            req.meta.as_ref(),
-            req.comment.as_deref(),
-            ctx.sidecar_format,
-        );
-        let _ = std::fs::write(sc_path, content);
-    }
+    write_metadata_sidecar_if_enabled(
+        ctx.generate_metadata_sidecar,
+        ctx.sidecar_format,
+        &req.input_path,
+        final_output,
+        &preset_display,
+        req.meta.as_ref(),
+        req.comment.as_deref(),
+    );
     record_mcp_completed_output(
         &req.input_path,
         final_output,

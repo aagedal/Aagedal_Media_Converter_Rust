@@ -19,36 +19,32 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
 use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
-    AppSettings, AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, Av2SourceGeometry,
-    Av2TrimPlan, ChannelDownmix, CombinedAnalyticsReport, CommandExtras, ConversionStatus,
-    DcpConfig, DcpContentKind, DcpItemMetadata, DownloadSection, EncodeHistoryEntry,
-    EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts, EncodingGroup, EncodingGroupId,
-    ExportPreset, FfmpegCommandBuilder, FollowUpStatus, GroupSortMode, HdrTonemapAlgorithm,
-    ImfConfig, ImfContentKind, ImfItemMetadata, LastSessionSnapshot, LoudnessConfig,
-    LoudnessTarget, MatroskaMetadata, MediaAdjustments, MergeClip, MergeCompatibility,
-    MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, QueueDownloadState, QueueItem,
-    QueueItemId, QueueState, ReplacementAudioMode, Rgb, SUBTITLE_LANGUAGES, SavedQueueItem,
-    ShortcutCommand, ShortcutScope, SubtitleAttachment, SubtitleBurnPosition,
-    SubtitleConversionMethod, SubtitleMode, SubtitleOcrConfig, SubtitleRoutingConfig,
-    SubtitleTrackRoute, SubtitleTrackSource, TargetFrameRate, TimecodeMode, TrimPlan, UiKey,
-    VideoRotation, WhisperConfig, detect_image_sequence, format_bytes, format_duration,
-    is_bitmap_subtitle_codec, is_camera_card_directory, language_display_name,
-    local_history_device_identity, now_utc_secs, render_metadata_sidecar, sidecar_path_for,
-    step_timecode, tr, validate_timecode, validate_timecode_with_fps,
+    AppSettings, AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, ChannelDownmix,
+    CombinedAnalyticsReport, CommandExtras, ConversionStatus, DcpContentKind, DcpItemMetadata,
+    DownloadSection, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,
+    EncodingGroup, EncodingGroupId, ExportPreset, FfmpegCommandBuilder, FollowUpStatus,
+    GroupSortMode, HdrTonemapAlgorithm, ImfContentKind, ImfItemMetadata, LastSessionSnapshot,
+    LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip, MergeCompatibility, MetadataEdits,
+    QueueDownloadState, QueueItem, QueueItemId, QueueState, ReplacementAudioMode,
+    SUBTITLE_LANGUAGES, SavedQueueItem, ShortcutCommand, ShortcutScope, SubtitleAttachment,
+    SubtitleBurnPosition, SubtitleConversionMethod, SubtitleMode, SubtitleOcrConfig,
+    SubtitleRoutingConfig, SubtitleTrackRoute, SubtitleTrackSource, TargetFrameRate, TimecodeMode,
+    TrimPlan, UiKey, VideoRotation, WhisperConfig, detect_image_sequence, format_bytes,
+    format_duration, is_bitmap_subtitle_codec, is_camera_card_directory, language_display_name,
+    local_history_device_identity, now_utc_secs, step_timecode, tr, validate_timecode,
+    validate_timecode_with_fps,
 };
 use amc_media::{
-    CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions,
-    PowerAssertionGuard, QualityMetricsSelection, SubtitleEmbedTrack, WatchFolderScanner,
-    WatchPollOptions, analyze_loudness, apply_post_encode_mxf_processing_with_mca_defaults,
-    apply_preview_cache_policy, capture_frame_screenshot, check_conversion_preflight,
-    embed_subtitle_into_video, embed_subtitles_into_video,
-    extract_thumbnail_png, is_supported_media_file, measure_video_quality_with_selection,
-    play_completion_sound, probe_file, probe_file_native, probe_file_with_bmx,
-    probe_stream_copy_clean_end_cut, render_native_waveform_av2,
-    render_native_waveform_video_with_background,
-    run_av2_conversion, run_bitmap_subtitle_ocr, run_conformance_merge_with_options,
-    run_conversion, run_dcp_package, run_image_sequence_export_full, run_imf_package,
-    run_merge_with_options, run_transcription, send_desktop_notification,
+    CancelFlag, ConversionError, ConversionExecTools, ConversionJob, ConversionJobError,
+    ConversionPhase, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions, PowerAssertionGuard,
+    QualityMetricsSelection, SubtitleEmbedTrack, WatchFolderScanner, WatchPollOptions,
+    apply_preview_cache_policy, build_dcp_config, build_imf_config, capture_frame_screenshot,
+    check_conversion_preflight, embed_subtitle_into_video, embed_subtitles_into_video,
+    execute_conversion_job_with_phase, extract_thumbnail_png, is_supported_media_file,
+    measure_path_bytes, measure_video_quality_with_selection, play_completion_sound, probe_file,
+    probe_file_native, probe_file_with_bmx, run_bitmap_subtitle_ocr,
+    run_conformance_merge_with_options, run_conversion, run_merge_with_options, run_transcription,
+    send_desktop_notification, write_metadata_sidecar_if_enabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -6903,21 +6899,15 @@ impl ConverterAppView {
                                     }
                                     finished_out = Some(out_path.clone());
                                 }
-                                if view.settings.post_conversion.generate_metadata_sidecar {
-                                    let fmt = view.settings.post_conversion.sidecar_format;
-                                    let sidecar_body = render_metadata_sidecar(
-                                        &first_src,
-                                        &out_path,
-                                        &grp_preset.resolved_display_name(&options),
-                                        first_meta.as_ref(),
-                                        grp_comment.as_deref(),
-                                        fmt,
-                                    );
-                                    let _ = std::fs::write(
-                                        sidecar_path_for(&out_path, fmt),
-                                        sidecar_body,
-                                    );
-                                }
+                                write_metadata_sidecar_if_enabled(
+                                    view.settings.post_conversion.generate_metadata_sidecar,
+                                    view.settings.post_conversion.sidecar_format,
+                                    &first_src,
+                                    &out_path,
+                                    &grp_preset.resolved_display_name(&options),
+                                    first_meta.as_ref(),
+                                    grp_comment.as_deref(),
+                                );
                                 (EncodeOutcome::Succeeded, None)
                             }
                             Err(amc_media::MergeError::Conversion(ConversionError::Cancelled)) => {
@@ -7328,675 +7318,66 @@ impl ConverterAppView {
                     view.active_item_cancel_flag = Some((item_id, item_cancel.clone()));
                 });
 
-                // Optional Pass 1 loudness measurement when 2-pass normalization is enabled
-                let needs_two_pass = loudness.is_enabled()
-                    && loudness.two_pass
-                    && !matches!(
-                        preset,
-                        ExportPreset::StreamCopy
-                            | ExportPreset::VideoLoop
-                            | ExportPreset::AnimatedStill
-                            | ExportPreset::WaveformVideo
-                            | ExportPreset::Av2
-                            | ExportPreset::ImageSequence
-                            | ExportPreset::Dcp
-                            | ExportPreset::Imf
-                    )
-                    && !audio_routing.as_ref().is_some_and(|r| r.mute_all);
+                enum WorkerUpdate {
+                    Phase(ConversionPhase),
+                    Progress(amc_core::FfmpegProgress),
+                }
 
-                let measured_loudness = if needs_two_pass {
-                    let _ = this.update(cx, |view, cx| {
-                        if let Some(item) = view.find_item_mut(item_id) {
-                            item.speed_label = Some("Pass 1: Measuring LUFS…".to_string());
-                            item.eta_label = None;
-                        }
-                        cx.notify();
-                    });
-                    let ff_pass1 = ffmpeg_path.clone();
-                    let src_pass1 = source_path.clone();
-                    let loud_pass1 = loudness.clone();
-                    let trim_pass1 = trim.clone();
-                    let cancel_pass1 = item_cancel.clone();
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            analyze_loudness(
-                                &ff_pass1,
-                                &src_pass1,
-                                &loud_pass1,
-                                Some(&trim_pass1),
-                                cancel_pass1,
-                            )
-                        })
-                        .await;
-                    match res {
-                        Ok(m) => Some(m),
-                        Err(amc_media::AnalyticsError::Cancelled) => {
-                            run_cancelled = true;
-                            let elapsed_secs = job_started.elapsed().as_secs_f64();
-                            let _ = this.update(cx, |view, cx| {
-                                view.active_item_cancel_flag = None;
-                                if let Some(item) = view.find_item_mut(item_id) {
-                                    item.status = ConversionStatus::Cancelled;
-                                    item.speed_label = None;
-                                    item.eta_label = None;
-                                }
-                                if view.settings.post_conversion.record_encode_history {
-                                    let (dev_id, host) = local_history_device_identity();
-                                    let input_size = std::fs::metadata(&source_path)
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
-                                    view.encode_history.complete_encode(
-                                        item_id,
-                                        EncodeHistoryEntry {
-                                            id: uuid::Uuid::new_v4(),
-                                            timestamp_utc: now_utc_secs(),
-                                            source_path: source_path.clone(),
-                                            output_path: None,
-                                            preset_name: preset.resolved_display_name(&options),
-                                            outcome: EncodeOutcome::Cancelled,
-                                            input_size_bytes: input_size,
-                                            output_size_bytes: 0,
-                                            media_duration_secs: duration,
-                                            encode_duration_secs: elapsed_secs,
-                                            error_message: None,
-                                            device_id: Some(dev_id),
-                                            machine_name: Some(host),
-                                            source_paths: Vec::new(),
-                                            is_merge: false,
-                                            package_metadata: None,
-                                            source_url: source_url.clone(),
-                                            session_id: Some(view.app_session_id),
-                                            source_facts: view
-                                                .find_item(item_id)
-                                                .and_then(|i| i.metadata.as_ref())
-                                                .map(EncodeSourceFacts::from_metadata),
-                                            recipe: view
-                                                .find_item(item_id)
-                                                .map(SavedQueueItem::from_queue_item),
-                                        },
-                                    );
-                                    let _ = view.encode_history.save();
-                                    view.sync_history_view(cx);
-                                }
-                                cx.notify();
-                            });
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            continue;
-                        }
-                        // Fallback gracefully to single-pass if file has no audio or measurement fails
-                        Err(_) => None,
-                    }
-                } else {
-                    None
+                let (tx, rx) = mpsc::channel::<WorkerUpdate>();
+                let exec_tools = ConversionExecTools {
+                    ffmpeg: ffmpeg_path.clone(),
+                    avmenc: avmenc_path.clone(),
+                    bmxtranswrap: bmxtranswrap_path.clone(),
+                    mca_defaults: Some(mca_defaults_for_mxf),
                 };
-
-                let (tx, rx) = mpsc::channel();
-                let ffmpeg_for_worker = ffmpeg_path.clone();
-                let cancel_for_worker = item_cancel.clone();
-
-                let worker = if preset == ExportPreset::Av2 {
-                    let avm_bin = avmenc_path.clone();
-                    let src_clone = source_path.clone();
-                    let out_clone = output_path.clone();
-                    let trim_plan = Av2TrimPlan::new(trim.start, trim.end);
-                    let crop_clone = crop.clone();
-                    let av2_opts = options.av2.clone();
-                    if is_audio_waveform_av2 {
-                        let (w, h) = options.waveform_resolution.dimensions();
-                        let (fg_r, fg_g, fg_b) = options.effective_waveform_fg_rgb();
-                        let (bg_r, bg_g, bg_b) = options.effective_waveform_bg_rgb();
-                        let wf_cfg = NativeWaveformRenderConfig {
-                            style: options.waveform_style,
-                            width: w,
-                            height: h,
-                            fps: options.waveform_fps.clamp(15, 60),
-                            foreground: Rgb::new(fg_r, fg_g, fg_b),
-                            foreground_gradient_end: options
-                                .effective_waveform_fg_gradient_rgb()
-                                .map(|(r, g, b)| Rgb::new(r, g, b)),
-                            background: Rgb::new(bg_r, bg_g, bg_b),
-                            background_gradient_end: options
-                                .effective_waveform_bg_gradient_rgb()
-                                .map(|(r, g, b)| Rgb::new(r, g, b)),
-                            band_count: options.waveform_bands,
-                            normalize: options.waveform_normalize,
-                            opacity: options.waveform_opacity,
-                            transparent_background: options.waveform_transparent,
-                        };
-                        let trim_clone = trim.clone();
-                        cx.background_executor().spawn(async move {
-                            let Some(avm) = avm_bin else {
-                                return Err(ConversionError::FfmpegFailed {
-                                    code: None,
-                                    stderr: "avmenc binary not found (install AVM or set path in Settings → Tools)".into(),
-                                });
-                            };
-                            render_native_waveform_av2(
-                                &ffmpeg_for_worker,
-                                &avm,
-                                &src_clone,
-                                &out_clone,
-                                &wf_cfg,
-                                &av2_opts,
-                                &trim_clone,
-                                cancel_for_worker,
-                                |prog| {
-                                    let _ = tx.send(prog);
-                                },
-                            )
-                            .map(|()| out_clone)
-                            .map_err(|e| match e {
-                                amc_media::WaveformError::Cancelled => ConversionError::Cancelled,
-                                other => ConversionError::FfmpegFailed {
-                                    code: None,
-                                    stderr: other.to_string(),
-                                },
-                            })
-                        })
-                    } else {
-                    let pv = source_meta.as_ref().and_then(|m| m.primary_video());
-                    let (w, h) = dims.unwrap_or((1920, 1080));
-                    let (fps_num, fps_den) = pv
-                        .and_then(|v| v.frame_rate.as_ref())
-                        .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
-                        .unwrap_or((30, 1));
-                    let geometry = Av2SourceGeometry {
-                        width: w,
-                        height: h,
-                        bit_depth: pv.and_then(|v| v.bit_depth),
-                        fps_numerator: fps_num,
-                        fps_denominator: fps_den,
-                        duration_secs: duration,
-                    };
-                    let mkv_meta = if metadata_edits.is_some() || source_url.is_some() {
-                        Some(MatroskaMetadata {
-                            comment: metadata_edits
-                                .as_ref()
-                                .and_then(|m| m.comment.clone())
-                                .or_else(|| comment.clone()),
-                            timecode: metadata_edits
-                                .as_ref()
-                                .and_then(|m| m.timecode_override.clone()),
-                            description: metadata_edits
-                                .as_ref()
-                                .and_then(|m| m.description.clone()),
-                            title: metadata_edits.as_ref().and_then(|m| m.title.clone()),
-                            artist: metadata_edits.as_ref().and_then(|m| m.artist.clone()),
-                            source_url: source_url.clone(),
-                        })
-                    } else {
-                        None
-                    };
-                    cx.background_executor().spawn(async move {
-                        let Some(avm) = avm_bin else {
-                            return Err(ConversionError::FfmpegFailed {
-                                code: None,
-                                stderr: "avmenc binary not found (install AVM or set path in Settings → Tools)".into(),
-                            });
-                        };
-                        run_av2_conversion(
-                            &ffmpeg_for_worker,
-                            &avm,
-                            &src_clone,
-                            &out_clone,
-                            &geometry,
-                            trim_plan,
-                            crop_clone.as_ref(),
-                            &av2_opts,
-                            mkv_meta.as_ref(),
-                            cancel_for_worker,
-                            |prog| {
-                                let _ = tx.send(prog);
-                            },
-                        )
-                        .map(|()| out_clone)
-                        .map_err(|e| match e {
-                            amc_media::Av2RunError::Cancelled => ConversionError::Cancelled,
-                            other => ConversionError::FfmpegFailed {
-                                code: None,
-                                stderr: other.to_string(),
-                            },
-                        })
-                    })
-                    }
-                } else if preset == ExportPreset::WaveformVideo
-                    && options.waveform_style.is_native()
-                {
-                    let (w, h) = options.waveform_resolution.dimensions();
-                    let (fg_r, fg_g, fg_b) = options.effective_waveform_fg_rgb();
-                    let (bg_r, bg_g, bg_b) = options.effective_waveform_bg_rgb();
-                    let wf_cfg = NativeWaveformRenderConfig {
-                        style: options.waveform_style,
-                        width: w,
-                        height: h,
-                        fps: options.waveform_fps.clamp(15, 60),
-                        band_count: options.waveform_bands.clamp(8, 128),
-                        normalize: options.waveform_normalize,
-                        foreground: Rgb::new(fg_r, fg_g, fg_b),
-                        foreground_gradient_end: options
-                            .effective_waveform_fg_gradient_rgb()
-                            .map(|(r, g, b)| Rgb::new(r, g, b)),
-                        background: Rgb::new(bg_r, bg_g, bg_b),
-                        background_gradient_end: options
-                            .effective_waveform_bg_gradient_rgb()
-                            .map(|(r, g, b)| Rgb::new(r, g, b)),
-                        transparent_background: options.waveform_transparent,
-                        opacity: options.waveform_opacity.clamp(0.1, 1.0),
-                    };
-                    let src_clone = source_path.clone();
-                    let out_clone = output_path.clone();
-                    let trim_clone = trim.clone();
-                    let bg_clone = waveform_bg_image.clone();
-                    cx.background_executor().spawn(async move {
-                        render_native_waveform_video_with_background(
-                            &ffmpeg_for_worker,
-                            &src_clone,
-                            &out_clone,
-                            &wf_cfg,
-                            &trim_clone,
-                            bg_clone.as_deref(),
-                            cancel_for_worker,
-                            |prog| {
-                                let _ = tx.send(prog);
-                            },
-                        )
-                        .map(|()| out_clone)
-                        .map_err(|e| match e {
-                            amc_media::WaveformError::Cancelled => ConversionError::Cancelled,
-                            other => ConversionError::FfmpegFailed {
-                                code: None,
-                                stderr: other.to_string(),
-                            },
-                        })
-                    })
-                } else if matches!(
+                let dcp_config = (preset == ExportPreset::Dcp).then(|| {
+                    build_dcp_config(&options, &pkg_meta_cfg, dcp_item_meta.as_ref(), &source_path)
+                });
+                let imf_config = (preset == ExportPreset::Imf).then(|| {
+                    build_imf_config(&options, &pkg_meta_cfg, imf_item_meta.as_ref(), &source_path)
+                });
+                let job = ConversionJob {
+                    input_path: source_path.clone(),
+                    output_path: output_path.clone(),
                     preset,
-                    ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
-                ) {
-                    let pkg_dir = output_path.with_extension("");
-                    let src_clone = source_path.clone();
-                    let trim_clone = trim.clone();
-                    let crop_clone = crop.clone();
-                    let adjustments_clone = adjustments.clone();
-                    let opts_clone = options.clone();
-                    let pkg_meta = pkg_meta_cfg.clone();
-                    let dcp_override = dcp_item_meta.clone();
-                    let imf_override = imf_item_meta.clone();
-                    cx.background_executor().spawn(async move {
-                        match preset {
-                            ExportPreset::Dcp => {
-                                let resolved = pkg_meta
-                                    .resolve_dcp_metadata(dcp_override.as_ref(), &src_clone);
-                                run_dcp_package(
-                                    &ffmpeg_for_worker,
-                                    &src_clone,
-                                    &pkg_dir,
-                                    &DcpConfig {
-                                        resolution: opts_clone.dcp_resolution,
-                                        fps: opts_clone.dcp_fps,
-                                        max_bitrate_mbps: opts_clone.dcp_max_bitrate_mbps,
-                                        content_title: resolved.content_title,
-                                        content_kind: resolved.content_kind.as_str().to_string(),
-                                        issuer: pkg_meta.issuer,
-                                        annotation: resolved.annotation,
-                                        rating_label: resolved.rating_label,
-                                        audio_language: resolved.audio_language,
-                                        keep_intermediate_files: opts_clone.dcp_keep_intermediate_files,
-                                    },
-                                    &trim_clone,
-                                    has_audio,
-                                    duration,
-                                    cancel_for_worker,
-                                    |prog| {
-                                        let _ = tx.send(prog);
-                                    },
-                                )
-                            }
-                            ExportPreset::Imf => {
-                                let resolved = pkg_meta
-                                    .resolve_imf_metadata(imf_override.as_ref(), &src_clone);
-                                run_imf_package(
-                                    &ffmpeg_for_worker,
-                                    &src_clone,
-                                    &pkg_dir,
-                                    &ImfConfig {
-                                        profile: opts_clone.imf_profile,
-                                        content_title: resolved.content_title,
-                                        content_kind: resolved.content_kind.as_str().to_string(),
-                                        issuer: pkg_meta.issuer,
-                                        annotation: resolved.annotation,
-                                        audio_language: resolved.audio_language,
-                                        keep_intermediate_files: opts_clone.imf_keep_intermediate_files,
-                                    },
-                                    &trim_clone,
-                                    has_audio,
-                                    duration,
-                                    cancel_for_worker,
-                                    |prog| {
-                                        let _ = tx.send(prog);
-                                    },
-                                )
-                            }
-                            _ => run_image_sequence_export_full(
-                                &ffmpeg_for_worker,
-                                &src_clone,
-                                &pkg_dir,
-                                opts_clone.image_sequence_format,
-                                opts_clone.image_sequence_jpeg_quality,
-                                opts_clone.image_sequence_padding,
-                                &trim_clone,
-                                crop_clone.as_ref(),
-                                adjustments_clone.as_ref(),
-                                duration,
-                                cancel_for_worker,
-                                |prog| {
-                                    let _ = tx.send(prog);
-                                },
-                            ),
-                        }
-                    })
-                } else {
-                    let probed_end_cut = if preset == ExportPreset::StreamCopy
-                        && image_sequence.is_none()
-                        && let Some(end) = trim.end
-                    {
-                        let requested_end = end - trim.start.unwrap_or(0.0);
-                        if requested_end.is_finite() && requested_end > 0.0 {
-                            let seek_args = trim
-                                .start
-                                .map(|s| vec!["-ss".to_string(), format!("{s:.3}")])
-                                .unwrap_or_default();
-                            let ff_probe = ffmpeg_for_worker.clone();
-                            let src_probe = source_path.clone();
-                            let cancel_probe = cancel_for_worker.clone();
-                            let cut = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    probe_stream_copy_clean_end_cut(
-                                        &ff_probe,
-                                        &src_probe,
-                                        &seek_args,
-                                        requested_end,
-                                        &cancel_probe,
-                                    )
-                                })
-                                .await;
-                            Some(cut)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let cmd = match FfmpegCommandBuilder::build_with_extras(
-                        &source_path,
-                        &output_path,
-                        preset,
-                        &options,
-                        &trim,
-                        &CommandExtras {
-                            crop: crop.as_ref(),
-                            adjustments: adjustments.as_ref(),
-                            audio_routing: audio_routing.as_ref(),
-                            subtitle_routing: subtitle_routing.as_ref(),
-                            loudness: Some(&loudness),
-                            loudness_measurement: measured_loudness.as_ref(),
-                            metadata_edits: metadata_edits.as_ref(),
-                            comment: comment.as_deref(),
-                            subtitle: subtitle.as_ref(),
-                            image_sequence: image_sequence.as_ref(),
-                            keep_subtitles,
-                            source_attachment_count: source_meta
-                                .as_ref()
-                                .map(|m| m.ffmpeg_attachment_stream_count())
-                                .filter(|&n| n > 0),
-                            source_fps: source_meta
-                                .as_ref()
-                                .and_then(|m| m.primary_video())
-                                .and_then(|v| v.frame_rate.as_ref())
-                                .map(|f| f.as_f64()),
-                            stream_copy_end_cut: probed_end_cut,
-                            source_subtitle_codecs: source_meta
-                                .as_ref()
-                                .map(|m| {
-                                    m.subtitle_streams
-                                        .iter()
-                                        .filter_map(|s| s.codec.clone())
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
-                            source_metadata: source_meta.as_ref(),
-                            waveform_background_image: waveform_bg_image.as_deref(),
-                        },
-                        dims,
-                        duration,
-                    ) {
-                        Ok(c) => c,
-                        Err(err) => {
-                            run_failed += 1;
-                            let elapsed_secs = job_started.elapsed().as_secs_f64();
-                            let err_str = err.to_string();
-                            let _ = this.update(cx, |view, cx| {
-                                view.active_item_cancel_flag = None;
-                                if let Some(item) = view.find_item_mut(item_id) {
-                                    item.status = ConversionStatus::Failed;
-                                    item.error_message = Some(err_str.clone());
-                                    item.eta_label = None;
-                                }
-                                if view.settings.post_conversion.record_encode_history {
-                                    let (dev_id, host) = local_history_device_identity();
-                                    let input_size = std::fs::metadata(&source_path)
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
-                                    view.encode_history.complete_encode(
-                                        item_id,
-                                        EncodeHistoryEntry {
-                                            id: uuid::Uuid::new_v4(),
-                                            timestamp_utc: now_utc_secs(),
-                                            source_path: source_path.clone(),
-                                            output_path: None,
-                                            preset_name: preset.resolved_display_name(&options),
-                                            outcome: EncodeOutcome::Failed,
-                                            input_size_bytes: input_size,
-                                            output_size_bytes: 0,
-                                            media_duration_secs: duration,
-                                            encode_duration_secs: elapsed_secs,
-                                            error_message: Some(err_str.clone()),
-                                            device_id: Some(dev_id),
-                                            machine_name: Some(host),
-                                            source_paths: Vec::new(),
-                                            is_merge: false,
-                                            package_metadata: None,
-                                            source_url: source_url.clone(),
-                                            session_id: Some(view.app_session_id),
-                                            source_facts: view
-                                                .find_item(item_id)
-                                                .and_then(|i| i.metadata.as_ref())
-                                                .map(EncodeSourceFacts::from_metadata),
-                                            recipe: view
-                                                .find_item(item_id)
-                                                .map(SavedQueueItem::from_queue_item),
-                                        },
-                                    );
-                                    let _ = view.encode_history.save();
-                                    view.sync_history_view(cx);
-                                }
-                                cx.notify();
-                            });
-                            continue;
-                        }
-                    };
-                    let is_mxf_output = output_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
-                    let bmx_clip_type = if is_mxf_output {
-                        options.mxf_wrapper.bmx_type_for_preset(preset)
-                    } else {
-                        None
-                    };
-                    let bmx_strict = options.mxf_wrapper != MxfWrapperMode::AutoBmx;
-                    let bmx_bin = bmxtranswrap_path.clone();
-                    let out_path_worker = output_path.clone();
-                    let tc_override = metadata_edits
-                        .as_ref()
-                        .and_then(|e| e.timecode_override.clone())
-                        .filter(|tc| validate_timecode(tc));
-                    let clip_name = metadata_edits
-                        .as_ref()
-                        .and_then(|e| e.title.clone())
-                        .or_else(|| {
-                            output_path
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .map(str::to_string)
-                        });
-                    let needs_streamcopy_mxf_gop_fix = preset == ExportPreset::StreamCopy
-                        && trim.start.is_some_and(|s| s > 0.0005)
-                        && is_mxf_output;
-                    let opts_for_mxf = options.clone();
-                    let meta_for_mxf = source_meta.clone();
-                    let routing_for_mxf = audio_routing.clone();
-                    let recursive_gens = recursive_generations
-                        .filter(|&n| n >= 2 && preset.supports_recursive_encoding());
-                    let eff_gen_duration = trim.effective_duration(duration).or(duration);
-                    cx.background_executor().spawn(async move {
-                        if let Some(total_gens) = recursive_gens {
-                            // Swift `FFMPEGConverter.swift` multi-generation recursive encoding:
-                            // creates `<stem>_generations/` and iteratively re-encodes `_gen001.._genNNN`,
-                            // stripping trim/crop/source edits after generation 1.
-                            let parent_dir = out_path_worker
-                                .parent()
-                                .unwrap_or_else(|| std::path::Path::new("."));
-                            let stem = out_path_worker
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("output");
-                            let ext = out_path_worker
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .unwrap_or("mp4");
-                            let gen_dir = amc_media::prepare_recursive_generation_dir(parent_dir, stem)?;
-                            let mut current_out = amc_media::recursive_generation_output_path(&gen_dir, stem, 1, ext);
-
-                            // Generation 1 uses full user command targeted at `_gen001.<ext>`
-                            let mut gen1_cmd = cmd.clone();
-                            if let Some(last_arg) = gen1_cmd.args.last_mut() {
-                                *last_arg = current_out.to_string_lossy().into_owned();
-                            }
-                            gen1_cmd.output_path = current_out.clone();
-                            run_conversion(
-                                &ffmpeg_for_worker,
-                                &gen1_cmd,
-                                cancel_for_worker.clone(),
-                                |mut prog| {
-                                    prog.fraction = prog.fraction.clamp(0.0, 1.0) / total_gens as f64;
-                                    prog.finished = false;
-                                    let _ = tx.send(prog);
-                                },
-                            )?;
-
-                            for gen_idx in 2..=total_gens {
-                                let next_out = amc_media::recursive_generation_output_path(
-                                    &gen_dir, stem, gen_idx, ext,
-                                );
-                                let gen_cmd = FfmpegCommandBuilder::build_with_extras(
-                                    &current_out,
-                                    &next_out,
-                                    preset,
-                                    &opts_for_mxf,
-                                    &TrimPlan::default(),
-                                    &CommandExtras::default(),
-                                    dims,
-                                    eff_gen_duration,
-                                )
-                                .map_err(|e| ConversionError::FfmpegFailed {
-                                    code: None,
-                                    stderr: e.to_string(),
-                                })?;
-                                run_conversion(
-                                    &ffmpeg_for_worker,
-                                    &gen_cmd,
-                                    cancel_for_worker.clone(),
-                                    |mut prog| {
-                                        let base = (gen_idx - 1) as f64 / total_gens as f64;
-                                        prog.fraction =
-                                            (base + prog.fraction.clamp(0.0, 1.0) / total_gens as f64)
-                                                .clamp(0.0, 1.0);
-                                        prog.finished = gen_idx == total_gens && prog.finished;
-                                        let _ = tx.send(prog);
-                                    },
-                                )?;
-                                current_out = next_out;
-                            }
-                            return Ok(current_out);
-                        }
-
-                        run_conversion(
-                            &ffmpeg_for_worker,
-                            &cmd,
-                            cancel_for_worker.clone(),
-                            |mut prog| {
-                                if bmx_clip_type.is_some() && bmx_bin.is_some() {
-                                    prog.fraction *= 0.90;
-                                    // Keep poll_task alive for the upcoming `bmxtranswrap` pass.
-                                    prog.finished = false;
-                                }
-                                let _ = tx.send(prog);
-                            },
-                        )?;
-
-                        if needs_streamcopy_mxf_gop_fix {
-                            let _ = amc_core::renumber_mxf_mpeg2_first_gop(&out_path_worker);
-                        }
-
-                        let mut final_out_path = out_path_worker.clone();
-                        if is_mxf_output {
-                            let mxf_res = apply_post_encode_mxf_processing_with_mca_defaults(
-                                Some(&ffmpeg_for_worker),
-                                bmx_bin.as_deref(),
-                                preset,
-                                &opts_for_mxf,
-                                &out_path_worker,
-                                meta_for_mxf.as_ref(),
-                                routing_for_mxf.as_ref(),
-                                Some(&mca_defaults_for_mxf),
-                                tc_override.as_deref(),
-                                clip_name.as_deref(),
-                                cancel_for_worker,
-                                |frac| {
-                                    let _ = tx.send(amc_core::FfmpegProgress {
-                                        fraction: 0.90 + frac * 0.10,
-                                        finished: frac >= 1.0,
-                                        ..Default::default()
-                                    });
-                                },
-                            );
-                            match mxf_res {
-                                Ok(res) => {
-                                    final_out_path = res.output_path;
-                                }
-                                Err(amc_media::BmxError::Cancelled) => {
-                                    return Err(ConversionError::Cancelled);
-                                }
-                                Err(err) if bmx_strict => {
-                                    return Err(ConversionError::FfmpegFailed {
-                                        code: None,
-                                        stderr: err.to_string(),
-                                    });
-                                }
-                                Err(_) => {
-                                    // AutoBmx falls back gracefully to FFmpeg's MXF output if essence is not bmx-supported.
-                                }
-                            }
-                        }
-
-                        Ok(final_out_path)
-                    })
+                    options: options.clone(),
+                    trim,
+                    crop,
+                    adjustments,
+                    audio_routing,
+                    subtitle_routing,
+                    loudness,
+                    metadata_edits,
+                    comment: comment.clone(),
+                    subtitle,
+                    image_sequence,
+                    keep_subtitles,
+                    source_metadata: source_meta.clone(),
+                    source_url: source_url.clone(),
+                    dims,
+                    duration,
+                    has_audio,
+                    audio_waveform_av2: is_audio_waveform_av2,
+                    waveform_background_image: waveform_bg_image,
+                    dcp_config,
+                    imf_config,
+                    recursive_generations,
                 };
+                let cancel_for_worker = item_cancel.clone();
+                let worker = cx.background_executor().spawn(async move {
+                    execute_conversion_job_with_phase(
+                        &job,
+                        &exec_tools,
+                        cancel_for_worker,
+                        |phase| {
+                            let _ = tx.send(WorkerUpdate::Phase(phase));
+                        },
+                        |prog| {
+                            let _ = tx.send(WorkerUpdate::Progress(prog));
+                        },
+                    )
+                    .map(|outcome| outcome.output_path)
+                });
 
                 let poll_this = this.clone();
                 let poll_task = cx.spawn(async move |cx| {
@@ -8004,25 +7385,41 @@ impl ConverterAppView {
                         cx.background_executor()
                             .timer(Duration::from_millis(120))
                             .await;
-                        let mut latest = None;
-                        while let Ok(p) = rx.try_recv() {
-                            latest = Some(p);
+                        let mut latest_prog = None;
+                        let mut latest_phase = None;
+                        while let Ok(update) = rx.try_recv() {
+                            match update {
+                                WorkerUpdate::Phase(ph) => latest_phase = Some(ph),
+                                WorkerUpdate::Progress(p) => latest_prog = Some(p),
+                            }
                         }
-                        if let Some(p) = latest {
-                            let done = p.finished;
+                        if latest_phase.is_some() || latest_prog.is_some() {
+                            let done = latest_prog.as_ref().is_some_and(|p| p.finished);
                             let ok = poll_this.update(cx, |view, cx| {
                                 if let Some(item) = view.find_item_mut(item_id) {
-                                    item.progress = p.fraction;
-                                    if let Some(total) =
-                                        item.recursive_generations.filter(|&n| n >= 2)
+                                    if matches!(latest_phase, Some(ConversionPhase::LoudnessPass1))
+                                        && latest_prog.is_none()
                                     {
-                                        let cur = ((p.fraction.clamp(0.0, 0.9999) * total as f64)
-                                            .floor() as u32)
-                                            + 1;
-                                        item.recursive_current_generation = Some(cur.min(total));
+                                        item.speed_label =
+                                            Some("Pass 1: Measuring LUFS…".to_string());
+                                        item.eta_label = None;
                                     }
-                                    item.speed_label = p.speed_label();
-                                    item.eta_label = p.eta_label();
+                                    if let Some(p) = latest_prog {
+                                        item.progress = p.fraction;
+                                        if let Some(total) =
+                                            item.recursive_generations.filter(|&n| n >= 2)
+                                        {
+                                            let cur = ((p.fraction.clamp(0.0, 0.9999)
+                                                * total as f64)
+                                                .floor()
+                                                as u32)
+                                                + 1;
+                                            item.recursive_current_generation =
+                                                Some(cur.min(total));
+                                        }
+                                        item.speed_label = p.speed_label();
+                                        item.eta_label = p.eta_label();
+                                    }
                                     cx.notify();
                                 }
                             });
@@ -8052,20 +7449,14 @@ impl ConverterAppView {
                     Ok(final_path) => {
                         let p = final_path.clone();
                         cx.background_executor()
-                            .spawn(async move {
-                                if p.is_dir() {
-                                    amc_media::measure_dir_bytes(&p)
-                                } else {
-                                    std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
-                                }
-                            })
+                            .spawn(async move { measure_path_bytes(&p) })
                             .await
                     }
                     Err(_) => 0,
                 };
                 match &result {
                     Ok(_) => run_done += 1,
-                    Err(ConversionError::Cancelled) => run_cancelled = true,
+                    Err(ConversionJobError::Cancelled) => run_cancelled = true,
                     Err(_) => run_failed += 1,
                 }
                 let _ = this.update(cx, |view, cx| {
@@ -8120,24 +7511,18 @@ impl ConverterAppView {
                                 }
                                 probed_output = Some(final_path.clone());
                             }
-                            if view.settings.post_conversion.generate_metadata_sidecar {
-                                let fmt = view.settings.post_conversion.sidecar_format;
-                                let sidecar_body = render_metadata_sidecar(
-                                    &source_path,
-                                    &final_path,
-                                    &preset.resolved_display_name(&options),
-                                    source_meta.as_ref(),
-                                    comment.as_deref(),
-                                    fmt,
-                                );
-                                let _ = std::fs::write(
-                                    sidecar_path_for(&final_path, fmt),
-                                    sidecar_body,
-                                );
-                            }
+                            write_metadata_sidecar_if_enabled(
+                                view.settings.post_conversion.generate_metadata_sidecar,
+                                view.settings.post_conversion.sidecar_format,
+                                &source_path,
+                                &final_path,
+                                &preset.resolved_display_name(&options),
+                                source_meta.as_ref(),
+                                comment.as_deref(),
+                            );
                             (EncodeOutcome::Succeeded, Some(final_path), None)
                         }
-                        Err(ConversionError::Cancelled) => {
+                        Err(ConversionJobError::Cancelled) => {
                             if let Some(item) = view.find_item_mut(item_id) {
                                 item.status = ConversionStatus::Cancelled;
                                 item.progress = 0.0;
