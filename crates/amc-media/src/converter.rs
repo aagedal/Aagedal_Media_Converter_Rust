@@ -65,13 +65,35 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // Drain stderr on a dedicated thread so FFmpeg can never deadlock on a full pipe buffer.
+    // Drain stderr on a dedicated thread into a bounded tail buffer (64 KiB) so FFmpeg
+    // can never deadlock on a full pipe or grow RAM unbounded on long/noisy encodes.
     let stderr_handle = thread::spawn(move || {
-        let mut buf = String::new();
+        const MAX_STDERR_BYTES: usize = 64 * 1024;
+        let mut ring: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
         if let Some(mut err) = stderr {
-            let _ = err.read_to_string(&mut buf);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match err.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if n >= MAX_STDERR_BYTES {
+                            ring.clear();
+                            ring.extend(&chunk[n - MAX_STDERR_BYTES..n]);
+                        } else {
+                            let overflow = (ring.len() + n).saturating_sub(MAX_STDERR_BYTES);
+                            if overflow > 0 {
+                                ring.drain(..overflow);
+                            }
+                            ring.extend(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
         }
-        buf
+        let bytes: Vec<u8> = ring.into_iter().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     });
 
     // Cancellation watchdog thread sends SIGTERM and escalates to SIGKILL if blocked on stdout.

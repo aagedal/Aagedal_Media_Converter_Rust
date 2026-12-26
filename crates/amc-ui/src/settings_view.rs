@@ -437,17 +437,17 @@ impl SettingsTab {
     }
 
     pub fn matches_query_for_lang(self, query: &str, lang: UiLanguage) -> Option<Option<&'static str>> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Some(None);
         }
-        if self.label().to_ascii_lowercase().contains(&q)
-            || self.label_for(lang).to_ascii_lowercase().contains(&q)
+        if self.label().to_lowercase().contains(&q)
+            || self.label_for(lang).to_lowercase().contains(&q)
         {
             return Some(None);
         }
         for &term in self.search_terms() {
-            if term.contains(&q) {
+            if term.to_lowercase().contains(&q) {
                 return Some(Some(term));
             }
         }
@@ -9088,7 +9088,13 @@ impl SettingsView {
                                                 if let Some(dest) = picked
                                                     && let Ok(json) = serde_json::to_string_pretty(&slot)
                                                 {
-                                                    let res = std::fs::write(&dest, json);
+                                                    let dest_bg = dest.clone();
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            std::fs::write(&dest_bg, json)
+                                                        })
+                                                        .await;
                                                     let _ = this.update(cx, |v, cx| {
                                                         v.settings_notice = Some(match res {
                                                             Ok(()) => format!("Exported custom slot to {}", dest.display()),
@@ -9108,35 +9114,47 @@ impl SettingsView {
                                         .label("Import Slot…")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let idx = this.active_slot;
-                                            let picked = rfd::FileDialog::new()
-                                                .set_title("Import Custom Preset Slot")
-                                                .add_filter("AMC Custom Slot", &["json"])
-                                                .pick_file();
-                                            if let Some(src) = picked {
-                                                match std::fs::read_to_string(&src)
-                                                    .ok()
-                                                    .and_then(|s| serde_json::from_str::<CustomPresetSlot>(&s).ok())
-                                                {
-                                                    Some(slot) => {
-                                                        this.ensure_slots();
-                                                        this.settings.preset_options.custom_slots[idx] = slot;
-                                                        this.commit(cx);
-                                                        this.load_slot_into_inputs(idx, window, cx);
-                                                        this.settings_notice = Some(format!(
-                                                            "Imported custom slot {} from {}",
-                                                            idx + 1,
-                                                            src.display()
-                                                        ));
+                                            cx.spawn_in(window, async move |this, cx| {
+                                                let picked = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        let src = rfd::FileDialog::new()
+                                                            .set_title("Import Custom Preset Slot")
+                                                            .add_filter("AMC Custom Slot", &["json"])
+                                                            .pick_file()?;
+                                                        let parsed = std::fs::read_to_string(&src)
+                                                            .ok()
+                                                            .and_then(|s| {
+                                                                serde_json::from_str::<CustomPresetSlot>(&s).ok()
+                                                            });
+                                                        Some((src, parsed))
+                                                    })
+                                                    .await;
+                                                if let Some((src, parsed)) = picked {
+                                                    let _ = this.update_in(cx, |v, window, cx| {
+                                                        match parsed {
+                                                            Some(slot) => {
+                                                                v.ensure_slots();
+                                                                v.settings.preset_options.custom_slots[idx] = slot;
+                                                                v.commit(cx);
+                                                                v.load_slot_into_inputs(idx, window, cx);
+                                                                v.settings_notice = Some(format!(
+                                                                    "Imported custom slot {} from {}",
+                                                                    idx + 1,
+                                                                    src.display()
+                                                                ));
+                                                            }
+                                                            None => {
+                                                                v.settings_notice = Some(
+                                                                    "Invalid custom slot JSON file.".into(),
+                                                                );
+                                                            }
+                                                        }
                                                         cx.notify();
-                                                    }
-                                                    None => {
-                                                        this.settings_notice = Some(
-                                                            "Invalid custom slot JSON file.".into(),
-                                                        );
-                                                        cx.notify();
-                                                    }
+                                                    });
                                                 }
-                                            }
+                                            })
+                                            .detach();
                                         })),
                                 )
                                 .child(
@@ -9283,7 +9301,11 @@ impl SettingsView {
                 })
                 .await;
             if let Some(path) = picked {
-                let res = std::fs::write(&path, json);
+                let path_bg = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&path_bg, json) })
+                    .await;
                 let _ = this.update(cx, |view, cx| {
                     view.shortcut_notice = Some(match res {
                         Ok(()) => format!("Exported shortcuts to {}", path.display()),
@@ -9301,16 +9323,19 @@ impl SettingsView {
             let picked = cx
                 .background_executor()
                 .spawn(async move {
-                    rfd::FileDialog::new()
+                    let path = rfd::FileDialog::new()
                         .set_title("Import Shortcuts Preset (.amckeys)")
                         .add_filter("AMC Shortcuts", &["amckeys", "json"])
-                        .pick_file()
+                        .pick_file()?;
+                    let res = std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| {
+                            ShortcutMap::import_amckeys_json(&raw).map_err(|e| e.to_string())
+                        });
+                    Some(res)
                 })
                 .await;
-            if let Some(path) = picked {
-                let res = std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| ShortcutMap::import_amckeys_json(&raw).map_err(|e| e.to_string()));
+            if let Some(res) = picked {
                 let _ = this.update(cx, |view, cx| match res {
                     Ok((name, map)) => {
                         view.settings.shortcuts = map;
@@ -9348,7 +9373,11 @@ impl SettingsView {
                 })
                 .await;
             if let Some(path) = picked {
-                let res = std::fs::write(&path, json);
+                let path_bg = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&path_bg, json) })
+                    .await;
                 let _ = this.update(cx, |view, cx| {
                     view.settings_notice = Some(match res {
                         Ok(()) => format!("Exported settings backup to {}", path.display()),

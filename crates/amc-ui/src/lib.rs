@@ -613,7 +613,7 @@ pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
         let Some(_lock) = acquire_single_instance_lock(&sock) else {
             return false;
         };
-        return forward_over_socket(&sock, opts);
+        forward_over_socket(&sock, opts)
     }
     #[cfg(not(unix))]
     {

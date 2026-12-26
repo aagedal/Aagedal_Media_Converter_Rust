@@ -1342,8 +1342,8 @@ lavfi.aphasemeter.phase=0.85
 
     #[test]
     fn html_sparkline_ignores_non_finite_psnr_and_edl_sanitizes_title() {
-        let mut report = CombinedAnalyticsReport::default();
-        report.quality = Some(VideoQualityMetrics {
+        let report = CombinedAnalyticsReport {
+            quality: Some(VideoQualityMetrics {
             psnr_avg: Some(45.0),
             frame_samples: vec![
                 crate::QualityFrameSample {
@@ -1372,7 +1372,9 @@ lavfi.aphasemeter.phase=0.85
                 },
             ],
             ..Default::default()
-        });
+        }),
+            ..Default::default()
+        };
         let html = report.to_html();
         assert!(!html.contains("NaN"), "HTML sparkline emitted NaN");
 

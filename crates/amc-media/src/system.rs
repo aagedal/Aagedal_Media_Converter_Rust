@@ -53,13 +53,18 @@ impl Drop for PowerAssertionGuard {
         if !self.active {
             return;
         }
-        let Ok(mut guard) = state().lock() else {
-            return;
+        let child_to_stop = {
+            let Ok(mut guard) = state().lock() else {
+                return;
+            };
+            guard.holders = guard.holders.saturating_sub(1);
+            if guard.holders == 0 {
+                guard.child.take()
+            } else {
+                None
+            }
         };
-        guard.holders = guard.holders.saturating_sub(1);
-        if guard.holders == 0
-            && let Some(mut child) = guard.child.take()
-        {
+        if let Some(mut child) = child_to_stop {
             terminate_inhibitor_child(&mut child);
         }
     }

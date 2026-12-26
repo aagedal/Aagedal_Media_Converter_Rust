@@ -1337,6 +1337,12 @@ impl MpvPreviewView {
             match created {
                 Ok(p) => {
                     self.native_metal = p.is_native_metal();
+                    #[cfg(target_os = "macos")]
+                    if !self.native_metal
+                        && let Some(host) = self.metal_host.take()
+                    {
+                        host.set_hidden(true);
+                    }
                     self.player = Some(Arc::new(Mutex::new(p)));
                     self.start_render_loop(cx);
                 }
@@ -2687,7 +2693,7 @@ impl MpvPreviewView {
                 let updated = this.update(cx, |view, cx| {
                     let newly_loaded = state.file_loaded && !view.state.file_loaded;
                     if newly_loaded {
-                        let p_diag = view.player.clone();
+                        let p_diag = view.player.as_ref().map(Arc::downgrade);
                         cx.spawn(async move |this, cx| {
                             cx.background_executor()
                                 .timer(Duration::from_millis(250))
@@ -2710,6 +2716,7 @@ impl MpvPreviewView {
                                 .background_executor()
                                 .spawn(async move {
                                     p_diag
+                                        .and_then(|w| w.upgrade())
                                         .and_then(|p| {
                                             p.lock().ok().map(|g| g.debug_video_color_state())
                                         })
@@ -2758,12 +2765,12 @@ impl MpvPreviewView {
                         } else {
                             AudioMeterSample::default()
                         };
-                        for ch in 0..ch_n {
-                            let prev = view.peak_hold_db[ch];
+                        for (ch, slot) in view.peak_hold_db.iter_mut().enumerate().take(ch_n) {
+                            let prev = *slot;
                             let next = (prev - 0.6)
                                 .max(sample.peak_db(ch))
                                 .max(METER_FLOOR_DB);
-                            view.peak_hold_db[ch] = next;
+                            *slot = next;
                             if (prev - next).abs() > 0.05 {
                                 peak_changed = true;
                             }
@@ -3557,7 +3564,7 @@ impl Render for MpvPreviewView {
                             )
                             .child({
                                 #[cfg(target_os = "macos")]
-                                let metal_host_paint = self.metal_host.clone();
+                                let metal_host_paint = self.native_metal.then(|| self.metal_host.clone()).flatten();
                                 #[cfg(target_os = "macos")]
                                 let player_paint = self.player.clone();
                                 #[cfg(target_os = "macos")]
@@ -5821,13 +5828,21 @@ impl Render for MpvPreviewView {
 impl Drop for MpvPreviewView {
     fn drop(&mut self) {
         self._poll_task = None;
-        if let Some(player) = &self.player
-            && let Ok(guard) = player.lock()
-        {
-            let _ = guard.set_paused(true);
-            let _ = guard.stop();
+        if let Some(player) = self.player.take() {
+            if let Ok(guard) = player.try_lock() {
+                let _ = guard.set_paused(true);
+                let _ = guard.stop();
+            }
+            // Drop `MpvPlayer` off the UI thread so `mpv_terminate_destroy` + MoltenVK teardown
+            // never stall AppKit/GPUI (`MetalLayerKeepalive` dispatches `objc_release` to main).
+            std::thread::spawn(move || {
+                if let Ok(guard) = player.lock() {
+                    let _ = guard.set_paused(true);
+                    let _ = guard.stop();
+                }
+                drop(player);
+            });
         }
-        self.player = None;
         #[cfg(target_os = "macos")]
         if let Some(host) = self.metal_host.take() {
             host.set_hidden(true);

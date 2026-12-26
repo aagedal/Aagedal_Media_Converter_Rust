@@ -295,15 +295,44 @@ impl AudioMeterTrack {
         sample_rate: u32,
         bucket_ms: u32,
     ) -> Self {
+        let mut cursor = std::io::Cursor::new(pcm);
+        Self::from_multichannel_s16le_reader(&mut cursor, channels, sample_rate, bucket_ms)
+            .unwrap_or_default()
+    }
+
+    /// Streams raw interleaved N-channel (`1..=8`) 16-bit signed little-endian PCM from `reader`
+    /// one bucket at a time into `bucket_ms` dBFS buckets (O(bucket) scratch RAM instead of buffering
+    /// hours of raw PCM in memory).
+    pub fn from_multichannel_s16le_reader<R: std::io::Read>(
+        reader: &mut R,
+        channels: u32,
+        sample_rate: u32,
+        bucket_ms: u32,
+    ) -> std::io::Result<Self> {
         let ch_count = (channels as usize).clamp(1, MAX_METER_CHANNELS);
         let bucket_ms = bucket_ms.clamp(20, 500);
         let frames_per_bucket =
             ((u64::from(sample_rate.max(8000)) * u64::from(bucket_ms)) / 1000).max(1) as usize;
         let bytes_per_frame = ch_count * 2;
         let bytes_per_bucket = frames_per_bucket * bytes_per_frame;
-        let mut samples = Vec::with_capacity(pcm.len() / bytes_per_bucket.max(1) + 1);
+        let mut samples = Vec::new();
+        let mut bucket_buf = vec![0u8; bytes_per_bucket];
+        let mut idx = 0usize;
 
-        for (idx, chunk) in pcm.chunks(bytes_per_bucket).enumerate() {
+        loop {
+            let mut filled = 0usize;
+            while filled < bytes_per_bucket {
+                match reader.read(&mut bucket_buf[filled..bytes_per_bucket]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if filled < bytes_per_frame {
+                break;
+            }
+            let chunk = &bucket_buf[..filled];
             let mut sq = [0.0f64; MAX_METER_CHANNELS];
             let mut peak = [0.0f64; MAX_METER_CHANNELS];
             let mut count = 0usize;
@@ -320,34 +349,37 @@ impl AudioMeterTrack {
                 }
                 count += 1;
             }
-            if count == 0 {
-                continue;
+            if count > 0 {
+                let mut channel_rms_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
+                let mut channel_peak_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
+                for ch in 0..ch_count {
+                    let rms = (sq[ch] / count as f64).sqrt();
+                    channel_rms_db[ch] = amp_to_db(rms);
+                    channel_peak_db[ch] = amp_to_db(peak[ch]);
+                }
+                let r_idx = if ch_count >= 2 { 1 } else { 0 };
+                samples.push(AudioMeterSample {
+                    timestamp_secs: (idx as f64) * (f64::from(bucket_ms) / 1000.0),
+                    left_rms_db: channel_rms_db[0],
+                    right_rms_db: channel_rms_db[r_idx],
+                    left_peak_db: channel_peak_db[0],
+                    right_peak_db: channel_peak_db[r_idx],
+                    channels: ch_count as u8,
+                    channel_rms_db,
+                    channel_peak_db,
+                });
+                idx += 1;
             }
-            let mut channel_rms_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
-            let mut channel_peak_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
-            for ch in 0..ch_count {
-                let rms = (sq[ch] / count as f64).sqrt();
-                channel_rms_db[ch] = amp_to_db(rms);
-                channel_peak_db[ch] = amp_to_db(peak[ch]);
+            if filled < bytes_per_bucket {
+                break;
             }
-            let r_idx = if ch_count >= 2 { 1 } else { 0 };
-            samples.push(AudioMeterSample {
-                timestamp_secs: (idx as f64) * (f64::from(bucket_ms) / 1000.0),
-                left_rms_db: channel_rms_db[0],
-                right_rms_db: channel_rms_db[r_idx],
-                left_peak_db: channel_peak_db[0],
-                right_peak_db: channel_peak_db[r_idx],
-                channels: ch_count as u8,
-                channel_rms_db,
-                channel_peak_db,
-            });
         }
 
-        Self {
+        Ok(Self {
             bucket_ms,
             channels: ch_count as u8,
             samples,
-        }
+        })
     }
 
     pub fn channel_count(&self) -> usize {

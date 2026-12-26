@@ -5415,9 +5415,11 @@ mod tests {
 
     #[test]
     fn broadcast_mxf_with_replacement_audio_strips_ac_and_splices_filters() {
-        let mut adj = MediaAdjustments::default();
-        adj.replacement_audio_path = Some(PathBuf::from("/tmp/voiceover.wav"));
-        adj.replacement_audio_mode = ReplacementAudioMode::Replace;
+        let adj = MediaAdjustments {
+            replacement_audio_path: Some(PathBuf::from("/tmp/voiceover.wav")),
+            replacement_audio_mode: ReplacementAudioMode::Replace,
+            ..Default::default()
+        };
         let cmd = FfmpegCommandBuilder::build_with_extras(
             Path::new("/in/src.mov"),
             Path::new("/out/dst.mxf"),
