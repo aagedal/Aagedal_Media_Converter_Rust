@@ -9,6 +9,7 @@ authors.workspace = true
 amc-core.workspace = true
 amc-media.workspace = true
 amc-metadata.workspace = true
+amc-nle.workspace = true
 anyhow.workspace = true
 gpui-kit.workspace = true
 image.workspace = true

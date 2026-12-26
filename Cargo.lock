@@ -239,12 +239,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "amc-nle"
+version = "5.0.0-alpha.1"
+dependencies = [
+ "amc-core",
+ "base64 0.22.1",
+ "flate2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "amc-ui"
 version = "5.0.0-alpha.1"
 dependencies = [
  "amc-core",
  "amc-media",
  "amc-metadata",
+ "amc-nle",
  "anyhow",
  "gpui-kit",
  "image",
@@ -10159,6 +10175,7 @@ checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
+ "flate2",
  "getrandom 0.4.4",
  "indexmap",
  "libc",
@@ -10167,6 +10184,7 @@ dependencies = [
  "typed-path",
  "windows-sys 0.101.0",
  "zeroize",
+ "zopfli",
 ]
 
 [[package]]
@@ -10189,6 +10207,18 @@ checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
 ]
 
 [[package]]
