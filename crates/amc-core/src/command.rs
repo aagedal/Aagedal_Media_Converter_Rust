@@ -805,6 +805,19 @@ impl FfmpegCommandBuilder {
                         && (rep_mode == ReplacementAudioMode::Replace || !source_has_audio) =>
                 {
                     // Broadcast MXF (SMPTE OP1a / RDD9) requires discrete 48 kHz mono PCM tracks.
+                    // Strip preset-level `-ac <N>` so FFmpeg does not upmix each mapped `[mono{c}]`
+                    // track back to N channels.
+                    let mut idx_ac = 0;
+                    while idx_ac < args.len() {
+                        if args[idx_ac] == "-ac" {
+                            args.remove(idx_ac);
+                            if idx_ac < args.len() {
+                                args.remove(idx_ac);
+                            }
+                            continue;
+                        }
+                        idx_ac += 1;
+                    }
                     let target_ch = match preset {
                         ExportPreset::TvAvcIntra => {
                             options.avc_intra_audio_channels.count() as usize
@@ -1711,19 +1724,28 @@ impl FfmpegCommandBuilder {
                 return;
             }
             if graph.contains("[mono0]") {
-                // Broadcast mono PCM split: apply audio filters upstream on each `[0:a:<n>]`
-                // source pad immediately before `asplit`/`pan=mono`/`aformat` so multiple
-                // injected filters (adelay, atempo, volume, apad/atrim, afade, loudnorm)
+                // Broadcast mono PCM split: apply audio filters upstream on each `[<input>:a:<n>]`
+                // source pad immediately before `aresample`/`asplit`/`pan=mono`/`aformat` so
+                // multiple injected filters (adelay, atempo, volume, apad/atrim, afade, loudnorm)
                 // execute in FIFO order while keeping 48 kHz s32 mono PCM output.
                 let mut parts: Vec<String> = graph.split(';').map(str::to_string).collect();
                 let mut spliced = false;
                 for part in &mut parts {
-                    if part.starts_with("[0:a:")
+                    let is_input_audio_pad = part.starts_with('[')
+                        && part.find(']').is_some_and(|close| {
+                            let inside = &part[1..close];
+                            inside
+                                .split_once(":a:")
+                                .is_some_and(|(inp, _)| {
+                                    !inp.is_empty() && inp.bytes().all(|b| b.is_ascii_digit())
+                                })
+                        });
+                    if is_input_audio_pad
                         && let Some(close_bracket) = part.find(']')
                         && !part.contains("volume=0")
                     {
                         let tail = &part[close_bracket + 1..];
-                        let anchor = ["asplit=", "pan=mono|", "aformat="]
+                        let anchor = ["aresample=", "asplit=", "pan=mono|", "aformat="]
                             .iter()
                             .filter_map(|needle| tail.find(needle))
                             .min()
@@ -5389,5 +5411,40 @@ mod tests {
         assert!(remux.args.windows(2).any(|w| w == ["-movflags", "+use_metadata_tags"]));
         assert!(remux.args.windows(2).any(|w| w == ["-write_tmcd", "0"]));
         assert!(remux.args.windows(2).any(|w| w == ["-map", "-0:d?"]));
+    }
+
+    #[test]
+    fn broadcast_mxf_with_replacement_audio_strips_ac_and_splices_filters() {
+        let mut adj = MediaAdjustments::default();
+        adj.replacement_audio_path = Some(PathBuf::from("/tmp/voiceover.wav"));
+        adj.replacement_audio_mode = ReplacementAudioMode::Replace;
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/src.mov"),
+            Path::new("/out/dst.mxf"),
+            ExportPreset::TvAvcIntra,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                adjustments: Some(&adj),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(
+            !cmd.args.iter().any(|a| a == "-ac"),
+            "global -ac must be stripped for broadcast mono split: {:?}",
+            cmd.args
+        );
+        assert!(
+            !cmd.args.iter().any(|a| a == "-af"),
+            "-af must not coexist with -filter_complex: {:?}",
+            cmd.args
+        );
+        let fc_idx = cmd.args.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc = &cmd.args[fc_idx + 1];
+        assert!(fc.contains("[1:a:0]"), "expected [1:a:0] in {fc}");
+        assert!(fc.contains("atrim="), "expected spliced atrim in {fc}");
     }
 }

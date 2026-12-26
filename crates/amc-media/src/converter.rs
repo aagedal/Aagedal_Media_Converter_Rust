@@ -310,6 +310,23 @@ pub(crate) fn spawn_cancel_watchdog(
     child_id: u32,
     cancel: CancelFlag,
 ) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    spawn_cancel_watchdog_inner(child_id, cancel, false)
+}
+
+/// Process-group variant of `spawn_cancel_watchdog` for children spawned with `setpgid(0, 0)`
+/// (e.g. `yt-dlp` spawning helper `ffmpeg` processes) so cancellation signals the entire group.
+pub(crate) fn spawn_cancel_watchdog_pgroup(
+    child_id: u32,
+    cancel: CancelFlag,
+) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    spawn_cancel_watchdog_inner(child_id, cancel, true)
+}
+
+fn spawn_cancel_watchdog_inner(
+    child_id: u32,
+    cancel: CancelFlag,
+    process_group: bool,
+) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
     let finished = Arc::new(AtomicBool::new(false));
     let finished_watch = Arc::clone(&finished);
     let handle = thread::spawn(move || {
@@ -318,11 +335,19 @@ pub(crate) fn spawn_cancel_watchdog(
             if cancel.load(Ordering::Relaxed) {
                 match sigterm_sent_at {
                     None => {
-                        terminate_pid(child_id);
+                        if process_group {
+                            terminate_pgroup(child_id);
+                        } else {
+                            terminate_pid(child_id);
+                        }
                         sigterm_sent_at = Some(std::time::Instant::now());
                     }
                     Some(t) if t.elapsed() >= std::time::Duration::from_millis(800) => {
-                        kill_pid(child_id);
+                        if process_group {
+                            kill_pgroup(child_id);
+                        } else {
+                            kill_pid(child_id);
+                        }
                         break;
                     }
                     _ => {}
@@ -332,6 +357,44 @@ pub(crate) fn spawn_cancel_watchdog(
         }
     });
     (finished, handle)
+}
+
+#[cfg(unix)]
+pub(crate) fn terminate_pgroup(pgid: u32) {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    unsafe {
+        let _ = kill(-(pgid as i32), SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn terminate_pgroup(pgid: u32) {
+    terminate_pid(pgid);
+}
+
+#[cfg(unix)]
+pub(crate) fn kill_pgroup(pgid: u32) {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    unsafe {
+        let _ = kill(-(pgid as i32), SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_pgroup(pgid: u32) {
+    kill_pid(pgid);
 }
 
 #[cfg(unix)]

@@ -1208,9 +1208,10 @@ impl StitchingTimeline {
         for m in sorted {
             let tc = format_timecode(m.sequence_time, fps);
             let escaped = m.label.replace('"', "\"\"");
+            let escaped_color = m.color.replace('"', "\"\"");
             out.push_str(&format!(
-                "{tc},{:.3},\"{escaped}\",{}\n",
-                m.sequence_time, m.color
+                "{tc},{:.3},\"{escaped}\",\"{escaped_color}\"\n",
+                m.sequence_time
             ));
         }
         out
@@ -1218,7 +1219,8 @@ impl StitchingTimeline {
 
     /// Exports timeline markers as a CMX 3600 EDL compatible with DaVinci Resolve / Premiere.
     pub fn export_markers_edl(markers: &[TimelineMarker], title: &str, fps: f64) -> String {
-        let mut out = format!("TITLE: {title}\nFCM: NON-DROP FRAME\n\n");
+        let safe_title = crate::marker_export::sanitize_edl_label(title);
+        let mut out = format!("TITLE: {safe_title}\nFCM: NON-DROP FRAME\n\n");
         let mut sorted = markers.to_vec();
         sorted.sort_by(|a, b| a.sequence_time.total_cmp(&b.sequence_time));
         let frame_dur = if fps.is_finite() && fps > 0.0 {
@@ -1242,7 +1244,7 @@ impl StitchingTimeline {
             ));
             out.push_str(&format!(
                 " |C:{color_tag} |M:{} |D:1\n\n",
-                m.label.replace(['\r', '\n'], " ")
+                crate::marker_export::sanitize_edl_label(&m.label)
             ));
         }
         out

@@ -177,7 +177,7 @@ fn format_df_frames(mut frame_num: u64, nominal: u64) -> String {
     format!("{h:02}:{min:02}:{s:02};{f:02}")
 }
 
-fn sanitize_edl_label(label: &str) -> String {
+pub(crate) fn sanitize_edl_label(label: &str) -> String {
     label
         .replace(['\r', '\n'], " ")
         .replace('|', "/")

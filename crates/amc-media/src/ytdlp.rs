@@ -965,12 +965,25 @@ where
         options,
     );
 
-    let mut child = Command::new(ytdlp_path)
-        .args(&args)
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        unsafe extern "C" {
+            fn setpgid(pid: i32, pgid: i32) -> i32;
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn()?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -984,7 +997,7 @@ where
     });
 
     let (finished_flag, watchdog) =
-        crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
+        crate::converter::spawn_cancel_watchdog_pgroup(child.id(), Arc::clone(&cancel));
 
     let mut output_path: Option<PathBuf> = None;
     let mut seen_paths: Vec<String> = Vec::new();

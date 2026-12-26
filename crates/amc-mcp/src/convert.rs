@@ -997,7 +997,11 @@ pub(crate) fn handle_submit_conversion(
         if server_shutdown_flag().load(Ordering::Acquire) {
             return Err("Server is shutting down; cannot submit new conversion jobs.".into());
         }
-        let active_count = guard.values().filter(|r| r.state.is_active()).count();
+        let my_pid = std::process::id();
+        let active_count = guard
+            .values()
+            .filter(|r| r.owner_pid == my_pid && r.state.is_active())
+            .count();
         if active_count >= MAX_CONCURRENT_MCP_JOBS {
             return Err(format!(
                 "Too many concurrent jobs ({active_count}/{MAX_CONCURRENT_MCP_JOBS}). Wait for or cancel an active job before submitting another."

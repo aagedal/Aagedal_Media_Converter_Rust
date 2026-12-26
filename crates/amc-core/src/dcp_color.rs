@@ -89,25 +89,14 @@ pub fn ensure_dcp_lut_file(base_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Escapes a path value for FFmpeg filter options (double-escaped for option list + filtergraph).
-pub fn escape_ffmpeg_filter_path(value: &str) -> String {
-    fn escape(input: &str, specials: &[char]) -> String {
-        let mut out = String::with_capacity(input.len() + 8);
-        for ch in input.chars() {
-            if ch == '\\' || ch == '\'' || specials.contains(&ch) {
-                out.push('\\');
-            }
-            out.push(ch);
-        }
-        out
-    }
-    escape(&escape(value, &[':']), &['[', ']', ',', ';'])
-}
+/// Re-export the canonical single-quoted FFmpeg filter path escaper so all filtergraph
+/// builders share one consistent quoting contract.
+pub use crate::adjustments::escape_ffmpeg_filter_path;
 
 /// Returns the FFmpeg video filter chain converting full-range RGB to DCI X'Y'Z' in `gbrp12le`.
 pub fn dcp_lut_filter_chain(lut_path: &Path) -> String {
     let escaped = escape_ffmpeg_filter_path(&lut_path.to_string_lossy());
-    format!("format=gbrp16le,lut3d=file={escaped}:interp=tetrahedral,format=gbrp12le")
+    format!("format=gbrp16le,lut3d=file='{escaped}':interp=tetrahedral,format=gbrp12le")
 }
 
 #[cfg(test)]

@@ -522,8 +522,8 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         return 1;
     }
     let overwrite = launch.overwrite || settings.overwrite_existing;
-    let mut preflight_checked: std::collections::HashSet<ExportPreset> =
-        std::collections::HashSet::new();
+    let mut preflight_cache: std::collections::HashMap<ExportPreset, Result<(), String>> =
+        std::collections::HashMap::new();
     let _power_guard = settings
         .post_conversion
         .prevent_sleep_during_conversion
@@ -564,9 +564,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         } else {
             preset
         };
-        if preflight_checked.insert(effective_preset)
-            && let Err(err) = check_conversion_preflight(effective_preset, &options, &binaries)
-        {
+        let preflight_res = preflight_cache
+            .entry(effective_preset)
+            .or_insert_with(|| check_conversion_preflight(effective_preset, &options, &binaries));
+        if let Err(err) = preflight_res {
             eprintln!("Preflight error for {:?}: {err}", effective_preset);
             failed += 1;
             continue;

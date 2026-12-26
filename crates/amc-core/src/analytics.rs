@@ -567,8 +567,9 @@ impl VideoEventReport {
     /// Events landing on the exact same video frame are coalesced because Resolve keeps only one
     /// marker per frame (ported from Swift `VideoEventExport.swift`).
     pub fn export_edl(&self, title: &str, fps: f64) -> String {
-        self.export_edl_filtered(title, fps, None)
-            .unwrap_or_else(|_| format!("TITLE: {title}\r\nFCM: NON-DROP FRAME\r\n\r\n"))
+        let safe_title = crate::marker_export::sanitize_edl_label(title);
+        self.export_edl_filtered(&safe_title, fps, None)
+            .unwrap_or_else(|_| format!("TITLE: {safe_title}\r\nFCM: NON-DROP FRAME\r\n\r\n"))
     }
 
     /// Validated CMX 3600 DaVinci Resolve marker EDL export matching Swift's
@@ -669,7 +670,8 @@ impl VideoEventReport {
 
         let drop = crate::metadata_edit::is_drop_frame_rate(rate);
         let fcm = if drop { "DROP FRAME" } else { "NON-DROP FRAME" };
-        let mut out = format!("TITLE: {title}\r\nFCM: {fcm}\r\n\r\n");
+        let safe_title = crate::marker_export::sanitize_edl_label(title);
+        let mut out = format!("TITLE: {safe_title}\r\nFCM: {fcm}\r\n\r\n");
         for (idx, m) in coalesced.iter().enumerate() {
             let tc_in = crate::marker_export::format_edl_timecode(m.start_secs, rate);
             let tc_out = crate::marker_export::format_edl_timecode(m.end_secs, rate);
@@ -976,17 +978,18 @@ impl CombinedAnalyticsReport {
         }
 
         fn svg_sparkline(values: &[f64], stroke: &str, fill: &str) -> String {
-            if values.len() < 2 {
+            let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+            if finite.len() < 2 {
                 return String::new();
             }
-            let min_v = values.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_v = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let min_v = finite.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_v = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let span = (max_v - min_v).max(1e-6);
             let w = 640.0;
             let h = 96.0;
-            let mut pts = Vec::with_capacity(values.len());
-            for (i, &v) in values.iter().enumerate() {
-                let x = (i as f64 / (values.len() - 1) as f64) * w;
+            let mut pts = Vec::with_capacity(finite.len());
+            for (i, &v) in finite.iter().enumerate() {
+                let x = (i as f64 / (finite.len() - 1) as f64) * w;
                 let y = h - 6.0 - ((v - min_v) / span) * (h - 12.0);
                 pts.push(format!("{x:.1},{y:.1}"));
             }
@@ -1335,5 +1338,46 @@ lavfi.aphasemeter.phase=0.85
         let long_report = parse_bitrate_packets_json(long_json, 1.0).unwrap();
         assert!(long_report.buckets.len() <= 3_600);
         assert!(long_report.max_bps < 1_000_000);
+    }
+
+    #[test]
+    fn html_sparkline_ignores_non_finite_psnr_and_edl_sanitizes_title() {
+        let mut report = CombinedAnalyticsReport::default();
+        report.quality = Some(VideoQualityMetrics {
+            psnr_avg: Some(45.0),
+            frame_samples: vec![
+                crate::QualityFrameSample {
+                    frame_index: 1,
+                    time_secs: Some(0.0),
+                    psnr: Some(42.0),
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                },
+                crate::QualityFrameSample {
+                    frame_index: 2,
+                    time_secs: Some(0.04),
+                    psnr: Some(f64::INFINITY),
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                },
+                crate::QualityFrameSample {
+                    frame_index: 3,
+                    time_secs: Some(0.08),
+                    psnr: Some(48.0),
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                },
+            ],
+            ..Default::default()
+        });
+        let html = report.to_html();
+        assert!(!html.contains("NaN"), "HTML sparkline emitted NaN");
+
+        let evs = VideoEventReport::default();
+        let edl = evs.export_edl("Reel 1\r\nInjected|Pipe", 25.0);
+        assert!(edl.starts_with("TITLE: Reel 1  Injected/Pipe\r\n"));
     }
 }
