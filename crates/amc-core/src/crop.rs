@@ -159,10 +159,10 @@ impl CropRect {
         if self.is_full_frame() {
             return None;
         }
-        let x = self.x.clamp(0.0, 0.95);
-        let y = self.y.clamp(0.0, 0.95);
-        let w = self.width.clamp(0.05, 1.0 - x);
-        let h = self.height.clamp(0.05, 1.0 - y);
+        // The editor's limits (box size is independent of the display aspect), so the encode
+        // matches the box the overlay and the X/Y/W/H fields show.
+        let clamped = CropEditor::new(1.0).clamped(self);
+        let (x, y, w, h) = (clamped.x, clamped.y, clamped.width, clamped.height);
 
         if let Some((src_w, src_h)) = source_dimensions
             && src_w >= 4
@@ -743,6 +743,36 @@ mod tests {
         let crop = CropRect::centered_for_aspect(1920, 1080, CropAspectPreset::Ratio239x1).unwrap();
         let filter = crop.to_ffmpeg_filter(Some((1920, 1080))).unwrap();
         assert_eq!(filter, "crop=1920:802:0:138");
+    }
+
+    #[test]
+    fn narrow_crop_at_the_edge_encodes_the_box_the_editor_shows() {
+        // 3% wide at x = 97%: the editor allows boxes down to 2%, so the encode must not widen it.
+        let crop = CropRect {
+            x: 0.97,
+            y: 0.0,
+            width: 0.03,
+            height: 1.0,
+            preset: None,
+        };
+        let shown = CropEditor::new(16.0 / 9.0).clamped(&crop);
+        assert_eq!((shown.x, shown.width), (0.97, 0.03));
+        assert_eq!(
+            crop.to_ffmpeg_filter(Some((1920, 1080))).unwrap(),
+            "crop=58:1080:1862:0"
+        );
+
+        let smallest = CropRect {
+            x: 0.5,
+            y: 0.98,
+            width: CropEditor::MINIMUM_FRACTION,
+            height: CropEditor::MINIMUM_FRACTION,
+            preset: None,
+        };
+        assert_eq!(
+            smallest.to_ffmpeg_filter(Some((1920, 1080))).unwrap(),
+            "crop=38:22:960:1058"
+        );
     }
 
     #[test]
