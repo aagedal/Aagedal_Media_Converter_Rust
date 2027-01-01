@@ -410,28 +410,32 @@ fn resolve_binary(name: &str, env_var: &str, user_override: Option<&Path>) -> Op
         return Some(managed);
     }
 
-    if let Some(exe) = current_exe_resolved() {
-        if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join("bin").join(&bin_file),
-                dir.join(&bin_file),
-                dir.join("..").join("bin").join(&bin_file),
-                dir.join("..").join("Resources").join("bin").join(&bin_file),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        if let Some(dist) = dev_media_build_dist_dir(&exe) {
-            let candidate = dist.join("bin").join(&bin_file);
+    if let Some(bundled) = bundled_binary_path(name) {
+        return Some(bundled);
+    }
+
+    which::which(name).ok()
+}
+
+/// The copy of `name` shipped with the app (AppImage/Flatpak/`.app` bundle, or the dev
+/// media-build output), skipping managed downloads, overrides and `PATH`.
+pub fn bundled_binary_path(name: &str) -> Option<PathBuf> {
+    let bin_file = binary_filename(name);
+    let exe = current_exe_resolved()?;
+    if let Some(dir) = exe.parent() {
+        for candidate in [
+            dir.join("bin").join(&bin_file),
+            dir.join(&bin_file),
+            dir.join("..").join("bin").join(&bin_file),
+            dir.join("..").join("Resources").join("bin").join(&bin_file),
+        ] {
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-
-    which::which(name).ok()
+    let candidate = dev_media_build_dist_dir(&exe)?.join("bin").join(&bin_file);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Probed FFmpeg encoder & filter capabilities for `Tools & Diagnostics` and MCP `check_binaries`.

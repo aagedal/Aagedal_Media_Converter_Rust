@@ -191,12 +191,14 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [ ] **E9 No transcription engine picker and no Nemotron / NeMo Speech path** (`TranscriptionSettingsView.swift:15-150`). Parakeet is out of scope. **L**
 - [ ] **E10 No word-timing aligner catalog:** per-language wav2vec2 downloads, 8/16-bit precision, Install from File (`WhisperSettingsView.swift:659-730`). **M–L**
 - [ ] **E11 No speaker-diarization model download,** and the automatic pipeline never assigns speakers (`SpeakerDiarizer.swift`, `amc-media/src/transcription.rs:797-812`). **L**
-- [ ] **E12 Managed tools lack:**
+- [x] **E12 Managed tools lack:**
   - auto-update;
   - a Version picker keeping the last 3 installed, where pinning pauses updates;
   - a yt-dlp-rs status row.
 
   Swift: `ManagedToolVersionControls.swift`. **M–L**
+
+  Status: Done. yt-dlp, Deno and yt-dlp-rs download into `versions/<tool>/<version>/`, with `<managed dir>/<tool>` linked to the active version. Older plain-file downloads move into that layout. Releases come from the GitHub API, and each download is checked against the published SHA-256 and its `--version` output. Settings › Downloads has "Update automatically" per tool, a Version row (Newest, the downloaded versions, and the bundled yt-dlp-rs), and Swift's note that automatic updates pause while a version is pinned. It also has a yt-dlp-rs row with status, Download/Update and Override. The scheduler runs 45 s after launch and then hourly. It checks each tool at most once a day and waits for running web downloads to finish before switching. The last 3 downloads are kept. Pins and last-check times stay on each machine; the auto-update toggles sync. Rust-specific: with "Prefer yt-dlp-rs" on and no copy found, the scheduler installs yt-dlp-rs, since Swift always bundles one.
 - [x] **E13 Waveform settings lack:**
   - Frequency distribution (Log/Mel/Linear);
   - a free aspect ratio × short edge;

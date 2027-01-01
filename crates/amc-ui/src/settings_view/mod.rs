@@ -1,4 +1,5 @@
 mod general;
+mod managed_tools;
 mod presets;
 mod shortcuts;
 mod tools_agent;
@@ -870,6 +871,7 @@ pub struct SettingsView {
     confirm_delete_all_whisper: bool,
     // Managed tool auto-download state (`yt-dlp` / `deno`)
     tool_dl_active: Option<ManagedTool>,
+    managed_tool_snapshots: std::collections::HashMap<ManagedTool, amc_media::ManagedToolSnapshot>,
     tool_dl_status: Option<String>,
     tool_dl_cancel: Option<CancelFlag>,
     tool_dl_error: Option<String>,
@@ -1681,6 +1683,7 @@ impl SettingsView {
             whisper_dl_error: None,
             confirm_delete_all_whisper: false,
             tool_dl_active: None,
+            managed_tool_snapshots: Default::default(),
             tool_dl_status: None,
             tool_dl_cancel: None,
             tool_dl_error: None,

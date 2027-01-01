@@ -19,6 +19,7 @@ pub mod screenshot;
 pub mod subtitle_ocr;
 pub mod system;
 pub mod thumbnail;
+pub mod managed_tool_store;
 pub mod tool_download;
 pub mod transcription;
 pub mod upload;
@@ -134,8 +135,11 @@ pub use system::{
 };
 pub use thumbnail::{ThumbnailError, extract_frame_png_at, extract_thumbnail_png};
 pub use tool_download::{
-    ManagedTool, ManagedToolInstallResult, ToolDownloadError, ToolDownloadProgress,
-    download_managed_tool, download_url_for, ensure_ytdlp_and_deno, remove_managed_tool,
+    ManagedTool, ManagedToolInstallResult, ManagedToolRelease, ManagedToolSnapshot,
+    ToolDownloadError, ToolDownloadProgress, download_managed_tool, download_url_for,
+    ensure_ytdlp_and_deno, is_app_managed, latest_managed_tool_release, managed_tool_snapshot,
+    prepare_managed_tools, remove_managed_tool, run_scheduled_managed_tool_update,
+    set_managed_tool_pin,
 };
 pub use transcription::{
     SubtitleEmbedTrack, TranscriptionError, TranscriptionResult, WhisperModelStatus,

@@ -775,6 +775,7 @@ impl SettingsView {
                     ],
                     cx,
                 ))
+                .child(self.render_managed_tool_versions(ManagedTool::YtDlp, cx))
                 // Deno JS Runtime management row (Swift YTDLPSettingsView parity)
                 .child(self.pill_row(
                     "Deno JS Runtime",
@@ -871,6 +872,9 @@ impl SettingsView {
                     ],
                     cx,
                 ))
+                .child(self.render_managed_tool_versions(ManagedTool::Deno, cx))
+                .child(self.render_ytdlp_rs_row(cx))
+                .child(self.render_managed_tool_versions(ManagedTool::YtDlpRs, cx))
                 .when_some(self.tool_dl_status.clone(), |el, msg| {
                     el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
                 })

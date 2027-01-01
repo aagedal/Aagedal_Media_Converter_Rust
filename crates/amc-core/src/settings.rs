@@ -991,6 +991,14 @@ pub struct AppSettings {
     /// Prefer native `yt-dlp-rs` for supported sites with automatic fallback to `yt-dlp`.
     #[serde(default = "crate::default_true")]
     pub prefer_ytdlp_rs: bool,
+    /// Keep the app-managed yt-dlp, Deno and yt-dlp-rs up to date in the background (Swift
+    /// "Update automatically"). Which version is chosen lives with the tools, per machine.
+    #[serde(default = "crate::default_true")]
+    pub ytdlp_auto_update: bool,
+    #[serde(default = "crate::default_true")]
+    pub deno_auto_update: bool,
+    #[serde(default = "crate::default_true")]
+    pub ytdlp_rs_auto_update: bool,
     /// Preserve source subtitle streams & Matroska font attachments when container supports them.
     #[serde(default)]
     pub keep_subtitles: bool,
@@ -1353,6 +1361,9 @@ impl Default for AppSettings {
             ytdlp_growing_file_recording: false,
             deno_path_override: None,
             prefer_ytdlp_rs: true,
+            ytdlp_auto_update: true,
+            deno_auto_update: true,
+            ytdlp_rs_auto_update: true,
             keep_subtitles: false,
             ffmpeg_path_override: None,
             ffprobe_path_override: None,

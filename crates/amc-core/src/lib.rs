@@ -21,6 +21,7 @@ pub mod i18n;
 pub mod keyframes;
 pub mod local_time;
 pub mod loudness;
+pub mod managed_tools;
 pub mod marker_export;
 pub mod merge;
 pub mod metadata;

@@ -2226,6 +2226,7 @@ impl ConverterAppView {
         view.start_watch_folder_loop(cx);
         view.start_settings_sync_loop(cx);
         view.load_upload_secrets(cx);
+        view.start_managed_tool_update_loop(cx);
         // Scheduled downloads return to the queue after a relaunch (Swift
         // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
         view.download_view

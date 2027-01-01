@@ -9,6 +9,7 @@ mod render;
 mod routing_sheets;
 mod sheets;
 mod settings_sync;
+mod managed_tool_updates;
 mod shortcuts;
 mod upload_secrets;
 mod url_overlay;
