@@ -191,14 +191,14 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   - a yt-dlp-rs status row.
 
   Swift: `ManagedToolVersionControls.swift`. **M–L**
-- [~] **E13 Waveform settings lack:**
+- [x] **E13 Waveform settings lack:**
   - Frequency distribution (Log/Mel/Linear);
   - a free aspect ratio × short edge;
   - a custom hex input for the foreground gradient.
 
   Swift: `WaveformSettingsView.swift:201-275`. **M**
 
-  Status: Aspect ratio × short edge and the foreground hex input are done. **Left:** frequency distribution (Log/Mel/Linear).
+  Status: All done. Distribution (Logarithmic / Mel Scale / Linear, default Mel like Swift) sits in Audio Waveform and Presets › Waveform Video, and applies to native waveform videos and the trim player's spectrum. The band choices now match Swift's 16/24/32/48/64.
 - [x] **E14 Shortcut presets lack:**
   - active-preset tracking with a "Modified" badge;
   - Save, Save As, Rename, Revert to Saved;

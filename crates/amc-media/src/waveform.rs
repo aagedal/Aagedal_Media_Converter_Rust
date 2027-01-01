@@ -519,7 +519,12 @@ where
     let (wd_finished, wd_handle) =
         crate::converter::spawn_cancel_watchdog(enc_child.id(), std::sync::Arc::clone(&cancel));
 
-    let mut analyzer = AudioFrequencyAnalyzer::new(band_count, 2048, SAMPLE_RATE as f64);
+    let mut analyzer = AudioFrequencyAnalyzer::with_distribution(
+        band_count,
+        2048,
+        SAMPLE_RATE as f64,
+        config.frequency_distribution,
+    );
     let mut anim = WaveformAnimationState::new(band_count);
     let mut canvas = BgraCanvas::new(w, h);
     let fft_len = analyzer.fft_size();
@@ -798,7 +803,12 @@ where
         s
     });
 
-    let mut analyzer = AudioFrequencyAnalyzer::new(band_count, 2048, SAMPLE_RATE as f64);
+    let mut analyzer = AudioFrequencyAnalyzer::with_distribution(
+        band_count,
+        2048,
+        SAMPLE_RATE as f64,
+        config.frequency_distribution,
+    );
     let mut anim = WaveformAnimationState::new(band_count);
     let mut canvas = BgraCanvas::new(w, h);
     let fft_len = analyzer.fft_size();

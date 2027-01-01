@@ -3304,7 +3304,7 @@ impl SettingsView {
                                 }))
                                 .into_any_element()
                             })
-                            .chain([16usize, 32, 64, 96, 128].into_iter().map(|bands| {
+                            .chain([16usize, 24, 32, 48, 64].into_iter().map(|bands| {
                                 let b = Button::new(SharedString::from(format!("pmd-wfb-{bands}")))
                                     .xsmall()
                                     .label(format!("{bands}b"));
@@ -3320,6 +3320,38 @@ impl SettingsView {
                                 }))
                                 .into_any_element()
                             }))
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Distribution",
+                        amc_core::FrequencyDistribution::ALL
+                            .into_iter()
+                            .map(|dist| {
+                                let b = Button::new(SharedString::from(format!(
+                                    "pmd-wfdist-{dist:?}"
+                                )))
+                                .xsmall()
+                                .label(dist.label())
+                                .tooltip(
+                                    "How frequency ranges are mapped to bands. Mel Scale \
+                                     matches human hearing perception.",
+                                );
+                                let b = if opts.waveform_frequency_distribution == dist {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.waveform_frequency_distribution =
+                                        dist;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
                             .collect(),
                     )
                     .into_any_element(),

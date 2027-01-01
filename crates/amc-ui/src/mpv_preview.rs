@@ -6,7 +6,7 @@ use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
     KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot,
-    QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
+    FrequencyDistribution, QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
     CropEditor, CropHandle, TrimEditor, crop_output_size,
     db_to_meter_fraction, format_duration, format_timecode, meter_channel_labels,
     offset_timecode_by_seconds, parse_timecode_jump,
@@ -920,6 +920,8 @@ pub struct MpvPreviewView {
     display_aspect_ratio: Option<f64>,
     compact_timeline: bool,
     waveform_log_scale: bool,
+    /// Band spacing for the visualizer spectrum (Settings › Audio Waveform › Distribution).
+    spectrum_distribution: FrequencyDistribution,
     apply_gain_to_export: bool,
     export_gain_db: f64,
     loudness_active: bool,
@@ -1075,6 +1077,7 @@ impl MpvPreviewView {
             display_aspect_ratio: None,
             compact_timeline: false,
             waveform_log_scale: false,
+            spectrum_distribution: FrequencyDistribution::default(),
             apply_gain_to_export: false,
             export_gain_db: 0.0,
             loudness_active: false,
@@ -1176,6 +1179,11 @@ impl MpvPreviewView {
         self.waveform_log_scale = log_scale;
         self.reextract_waveform(cx);
         cx.notify();
+    }
+
+    /// Band spacing for the next spectrum extraction; the current clip keeps its spectrum.
+    pub fn set_spectrum_distribution(&mut self, distribution: FrequencyDistribution) {
+        self.spectrum_distribution = distribution;
     }
 
     pub fn set_export_gain_state(
@@ -1441,6 +1449,7 @@ impl MpvPreviewView {
         .detach();
 
         let ff_spec = ffmpeg.clone();
+        let spectrum_distribution = self.spectrum_distribution;
         let path_spec = clip_path.clone();
         cx.spawn(async move |this, cx| {
             let spec = cx
@@ -1452,6 +1461,7 @@ impl MpvPreviewView {
                         audio_stream_index,
                         SPECTRUM_BANDS,
                         15.0,
+                        spectrum_distribution,
                     )
                     .ok()
                 })
@@ -1917,6 +1927,7 @@ impl MpvPreviewView {
 
             let clip_meter = path.to_path_buf();
             let ffmpeg_spec = ffmpeg.clone();
+            let spectrum_distribution = self.spectrum_distribution;
             let clip_spec = path.to_path_buf();
             let ffmpeg_lufs = ffmpeg.clone();
             let clip_lufs = path.to_path_buf();
@@ -1959,6 +1970,7 @@ impl MpvPreviewView {
                             None,
                             SPECTRUM_BANDS,
                             15.0,
+                            spectrum_distribution,
                         )
                         .ok()
                     })

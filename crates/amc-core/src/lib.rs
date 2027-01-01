@@ -284,7 +284,8 @@ pub use shortcuts::{
 };
 pub use shortcuts::{BUILT_IN_SHORTCUT_PRESET_NAME, ShortcutCategory, ShortcutPresetLibrary};
 pub use spectrum::{
-    AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,
+    AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, FrequencyDistribution,
+    SPECTRUM_BANDS,
 };
 pub use subtitle_ocr::{
     BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,

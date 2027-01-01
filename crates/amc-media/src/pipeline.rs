@@ -85,6 +85,7 @@ pub fn native_waveform_config_from_options(options: &PresetOptions) -> NativeWav
         height: h,
         fps: options.waveform_fps.clamp(15, 60),
         band_count: options.waveform_bands.clamp(8, 128),
+        frequency_distribution: options.waveform_frequency_distribution,
         normalize: options.waveform_normalize,
         foreground: Rgb::new(fr, fg, fb),
         foreground_gradient_end: options

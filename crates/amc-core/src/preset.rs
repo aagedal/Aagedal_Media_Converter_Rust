@@ -2178,6 +2178,9 @@ pub struct PresetOptions {
     pub waveform_fps: u32,
     #[serde(default = "default_waveform_bands")]
     pub waveform_bands: usize,
+    /// How frequency ranges map to bands in native waveform videos (Swift default: Mel).
+    #[serde(default)]
+    pub waveform_frequency_distribution: crate::spectrum::FrequencyDistribution,
     #[serde(default)]
     pub waveform_normalize: bool,
     #[serde(default)]
@@ -2608,6 +2611,7 @@ impl Default for PresetOptions {
             waveform_opacity: default_waveform_opacity(),
             waveform_fps: default_waveform_fps(),
             waveform_bands: default_waveform_bands(),
+            waveform_frequency_distribution: Default::default(),
             waveform_normalize: false,
             av2: Av2Settings::default(),
             image_sequence_format: ImageSequenceFormat::default(),

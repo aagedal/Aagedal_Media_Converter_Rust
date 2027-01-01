@@ -1,5 +1,6 @@
 use amc_core::{
-    AudioFrequencyAnalyzer, AudioMeterTrack, AudioSpectrumTrack, CropRect, MediaAdjustments,
+    AudioFrequencyAnalyzer, AudioMeterTrack, AudioSpectrumTrack, CropRect, FrequencyDistribution,
+    MediaAdjustments,
     SPECTRUM_BANDS, ScreenshotFormat, ScreenshotSettings, generate_frame_screenshot_path,
 };
 use std::fs;
@@ -304,15 +305,24 @@ pub fn extract_audio_spectrum_track(
     band_count: usize,
     frames_per_sec: f64,
 ) -> Result<AudioSpectrumTrack, ScreenshotError> {
-    extract_audio_spectrum_track_for_stream(ffmpeg_path, input, None, band_count, frames_per_sec)
+    extract_audio_spectrum_track_for_stream(
+        ffmpeg_path,
+        input,
+        None,
+        band_count,
+        frames_per_sec,
+        FrequencyDistribution::Logarithmic,
+    )
 }
 
+/// [`extract_audio_spectrum_track`] for one audio stream, with bands spaced by `distribution`.
 pub fn extract_audio_spectrum_track_for_stream(
     ffmpeg_path: &Path,
     input: &Path,
     audio_stream_index: Option<usize>,
     band_count: usize,
     frames_per_sec: f64,
+    distribution: FrequencyDistribution,
 ) -> Result<AudioSpectrumTrack, ScreenshotError> {
     let sr = 48_000u32;
     let mut cmd = Command::new(ffmpeg_path);
@@ -359,7 +369,7 @@ pub fn extract_audio_spectrum_track_for_stream(
         .map(|&b| f32::from_le_bytes(b))
         .collect();
 
-    Ok(AudioFrequencyAnalyzer::analyze_pcm(
+    Ok(AudioFrequencyAnalyzer::analyze_pcm_with_distribution(
         &samples,
         sr,
         if band_count == 0 {
@@ -368,6 +378,7 @@ pub fn extract_audio_spectrum_track_for_stream(
             band_count
         },
         frames_per_sec,
+        distribution,
     ))
 }
 
