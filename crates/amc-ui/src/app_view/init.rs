@@ -2188,6 +2188,7 @@ impl ConverterAppView {
             merge_clips_enabled: false,
             recursive_prompt: None,
             launcher_progress: crate::launcher_entry::LauncherProgress::new(),
+            output_cleanup_running: false,
         };
 
         // Launcher (dock) progress follows every notify rather than `render`, which stops
@@ -2203,6 +2204,7 @@ impl ConverterAppView {
             view.run_output_folder_cleanup(cx);
         }
         // Swift `OutputFolderCleanupService`: re-check expired outputs hourly while running.
+        // This is the only automatic schedule; `run_output_folder_cleanup` drops overlapping runs.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
