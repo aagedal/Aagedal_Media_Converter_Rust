@@ -1146,7 +1146,7 @@ impl AudioOnlyFormat {
             Self::Wav => "WAV (PCM)",
             Self::Flac => "FLAC",
             Self::Aac => "AAC (.m4a)",
-            Self::Mp4Aac => "MP4 Audio (AAC)",
+            Self::Mp4Aac => "MP4 Audio",
             Self::Mp3 => "MP3",
             Self::Opus => "Opus",
         }
@@ -1161,6 +1161,42 @@ impl AudioOnlyFormat {
             Self::Mp3 => "mp3",
             Self::Opus => "opus",
         }
+    }
+}
+
+/// Audio codec for the Audio Only preset's MP4 format (Swift `AudioOnlyMP4Codec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioOnlyMp4Codec {
+    #[default]
+    Aac,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+}
+
+impl AudioOnlyMp4Codec {
+    pub const ALL: &'static [Self] = &[Self::Aac, Self::Pcm16, Self::Pcm24, Self::Pcm32];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aac => "AAC",
+            Self::Pcm16 => "PCM 16-bit",
+            Self::Pcm24 => "PCM 24-bit",
+            Self::Pcm32 => "PCM 32-bit",
+        }
+    }
+
+    pub fn ffmpeg_codec(self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+            Self::Pcm16 => "pcm_s16le",
+            Self::Pcm24 => "pcm_s24le",
+            Self::Pcm32 => "pcm_s32le",
+        }
+    }
+
+    pub fn requires_bitrate(self) -> bool {
+        self == Self::Aac
     }
 }
 
@@ -2100,6 +2136,14 @@ pub struct PresetOptions {
     /// AV1 preset settings (see `h264`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub av1: Option<WebCodecSettings>,
+    /// Audio Only bitrate for AAC, MP4 (AAC), MP3 and Opus. `None` in settings written when
+    /// Audio Only used the shared `audio_bitrate`; seeded from it on load. Read it through
+    /// [`PresetOptions::effective_audio_only_bitrate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_only_bitrate: Option<AudioBitrate>,
+    /// Audio codec for the Audio Only preset's MP4 format.
+    #[serde(default)]
+    pub audio_only_mp4_codec: AudioOnlyMp4Codec,
 }
 
 /// Parses a 6-digit hex RGB color string (`#RRGGBB` or `RRGGBB`) into `(r, g, b)`.
@@ -2236,11 +2280,22 @@ impl PresetOptions {
         self.set_shared_web_codec(shared);
     }
 
+    /// Post-load migrations for fields that used to fall back to the shared encoder fields.
+    pub fn migrate_after_load(&mut self) {
+        self.migrate_web_codec_settings();
+        self.audio_only_bitrate.get_or_insert(self.audio_bitrate);
+    }
+
+    /// Audio Only bitrate, falling back to the shared bitrate it used before it had its own.
+    pub fn effective_audio_only_bitrate(&self) -> AudioBitrate {
+        self.audio_only_bitrate.unwrap_or(self.audio_bitrate)
+    }
+
     /// Post-load migration: settings written before H.264, H.265 and AV1 had their own
     /// settings only have the shared fields, so seed each missing codec from them. Also
     /// resolves each codec's encoder to one available on this OS, as is done for the
     /// shared encoder, so a synced macOS VideoToolbox choice falls back to software.
-    pub fn migrate_web_codec_settings(&mut self) {
+    fn migrate_web_codec_settings(&mut self) {
         let shared = self.shared_web_codec();
         for slot in [&mut self.h264, &mut self.h265, &mut self.av1] {
             let codec = slot.get_or_insert(shared);
@@ -2429,6 +2484,8 @@ impl Default for PresetOptions {
             h264: Some(WebCodecSettings::default()),
             h265: Some(WebCodecSettings::default()),
             av1: Some(WebCodecSettings::default()),
+            audio_only_bitrate: Some(AudioBitrate::K192),
+            audio_only_mp4_codec: AudioOnlyMp4Codec::Aac,
         }
     }
 }
@@ -2495,6 +2552,9 @@ audio_bitrate = "K256"
         // The shared fields are kept for VP9 and the other presets that use them.
         assert_eq!(opts.quality, CodecQualityLevel::High);
         assert_eq!(opts.resolution_limit, CodecResolutionLimit::R1080);
+        // Audio Only used the shared bitrate before it had its own.
+        assert_eq!(opts.audio_only_bitrate, Some(AudioBitrate::K256));
+        assert_eq!(opts.audio_only_mp4_codec, AudioOnlyMp4Codec::Aac);
     }
 
     #[test]

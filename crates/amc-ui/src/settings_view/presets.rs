@@ -2752,6 +2752,64 @@ impl SettingsView {
                         .into_any_element(),
                     );
                 }
+                if opts.audio_only_format == AudioOnlyFormat::Mp4Aac {
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "Audio Codec",
+                            amc_core::AudioOnlyMp4Codec::ALL
+                                .iter()
+                                .copied()
+                                .map(|c| {
+                                    let b = Button::new(SharedString::from(format!("pmd-aomc-{c:?}")))
+                                        .xsmall()
+                                        .label(c.label());
+                                    let b = if opts.audio_only_mp4_codec == c {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.audio_only_mp4_codec = c;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                let uses_bitrate = match opts.audio_only_format {
+                    AudioOnlyFormat::Wav | AudioOnlyFormat::Flac => false,
+                    AudioOnlyFormat::Mp4Aac => opts.audio_only_mp4_codec.requires_bitrate(),
+                    AudioOnlyFormat::Aac | AudioOnlyFormat::Mp3 | AudioOnlyFormat::Opus => true,
+                };
+                if uses_bitrate {
+                    let current = opts.effective_audio_only_bitrate();
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "Bitrate",
+                            AudioBitrate::ALL
+                                .iter()
+                                .copied()
+                                .map(|br| {
+                                    let b = Button::new(SharedString::from(format!("pmd-aobr-{br:?}")))
+                                        .xsmall()
+                                        .label(br.label());
+                                    let b = if current == br { b.primary() } else { b.outline() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.audio_only_bitrate = Some(br);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
             }
             ExportPreset::AnimatedStill => {
                 detail_rows.push(

@@ -935,22 +935,33 @@ impl FfmpegCommandBuilder {
                     AudioOnlyFormat::Flac => {
                         args.extend(["-c:a".into(), "flac".into()]);
                     }
-                    AudioOnlyFormat::Aac | AudioOnlyFormat::Mp4Aac => {
+                    AudioOnlyFormat::Aac => {
                         args.extend([
                             "-c:a".into(),
                             "aac".into(),
                             "-b:a".into(),
-                            options.audio_bitrate.ffmpeg_value().into(),
+                            options.effective_audio_only_bitrate().ffmpeg_value().into(),
                             "-movflags".into(),
                             "+faststart".into(),
                         ]);
+                    }
+                    AudioOnlyFormat::Mp4Aac => {
+                        let codec = options.audio_only_mp4_codec;
+                        args.extend(["-c:a".into(), codec.ffmpeg_codec().into()]);
+                        if codec.requires_bitrate() {
+                            args.extend([
+                                "-b:a".into(),
+                                options.effective_audio_only_bitrate().ffmpeg_value().into(),
+                            ]);
+                        }
+                        args.extend(["-movflags".into(), "+faststart".into()]);
                     }
                     AudioOnlyFormat::Mp3 => {
                         args.extend([
                             "-c:a".into(),
                             "libmp3lame".into(),
                             "-b:a".into(),
-                            options.audio_bitrate.ffmpeg_value().into(),
+                            options.effective_audio_only_bitrate().ffmpeg_value().into(),
                         ]);
                     }
                     AudioOnlyFormat::Opus => {
@@ -958,7 +969,7 @@ impl FfmpegCommandBuilder {
                             "-c:a".into(),
                             "libopus".into(),
                             "-b:a".into(),
-                            options.audio_bitrate.ffmpeg_value().into(),
+                            options.effective_audio_only_bitrate().ffmpeg_value().into(),
                         ]);
                     }
                 }

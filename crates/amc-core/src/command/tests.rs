@@ -1828,3 +1828,45 @@ fn h264_h265_av1_and_vp9_each_read_their_own_encoder_settings() {
     assert_eq!(value_after(&vp9, "-crf"), CodecQualityLevel::Good.av1_crf().to_string());
     assert_eq!(value_after(&vp9, "-b:a"), "192k");
 }
+
+#[test]
+fn audio_only_uses_its_own_bitrate_and_mp4_codec() {
+    let build = |opts: &PresetOptions, out: &str| {
+        FfmpegCommandBuilder::build(
+            Path::new("/tmp/in.mov"),
+            Path::new(out),
+            ExportPreset::AudioOnly,
+            opts,
+            &TrimPlan::default(),
+            Some(10.0),
+        )
+        .unwrap()
+        .args
+    };
+    let has = |args: &[String], flag: &str, value: &str| {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    };
+
+    let mut opts = PresetOptions {
+        audio_only_format: AudioOnlyFormat::Aac,
+        audio_only_bitrate: Some(crate::preset::AudioBitrate::K320),
+        ..Default::default()
+    };
+    let m4a = build(&opts, "/tmp/out.m4a");
+    assert!(has(&m4a, "-b:a", "320k"), "{m4a:?}");
+
+    opts.audio_only_format = AudioOnlyFormat::Mp4Aac;
+    opts.audio_only_mp4_codec = crate::preset::AudioOnlyMp4Codec::Pcm24;
+    let mp4_pcm = build(&opts, "/tmp/out.mp4");
+    assert!(has(&mp4_pcm, "-c:a", "pcm_s24le"), "{mp4_pcm:?}");
+    assert!(!mp4_pcm.iter().any(|a| a == "-b:a"), "PCM takes no bitrate: {mp4_pcm:?}");
+
+    opts.audio_only_mp4_codec = crate::preset::AudioOnlyMp4Codec::Aac;
+    let mp4_aac = build(&opts, "/tmp/out.mp4");
+    assert!(has(&mp4_aac, "-c:a", "aac") && has(&mp4_aac, "-b:a", "320k"), "{mp4_aac:?}");
+
+    // Older settings without an Audio Only bitrate keep using the shared bitrate.
+    opts.audio_only_bitrate = None;
+    opts.audio_bitrate = crate::preset::AudioBitrate::K128;
+    assert!(has(&build(&opts, "/tmp/out.mp4"), "-b:a", "128k"));
+}

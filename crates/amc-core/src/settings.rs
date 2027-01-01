@@ -1534,7 +1534,7 @@ impl AppSettings {
             .preset_options
             .hardware_accel
             .effective_for_current_platform();
-        self.preset_options.migrate_web_codec_settings();
+        self.preset_options.migrate_after_load();
         if self.whisper_max_line_length < 16 {
             self.whisper_max_line_length = default_whisper_max_line_length();
         }
