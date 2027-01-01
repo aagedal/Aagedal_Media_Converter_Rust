@@ -1707,22 +1707,35 @@ impl MergePlan {
 
     /// Generates an FFmpeg concat demuxer manifest (`ffconcat version 1.0`).
     pub fn build_concat_list_content(&self) -> String {
+        self.build_concat_list_content_with_start_times(&[])
+    }
+
+    /// [`Self::build_concat_list_content`] for clips whose container timestamps don't start
+    /// at zero. Trims count from the start of the file, like `-ss` before `-i`, but concat
+    /// `inpoint`/`outpoint` are file timestamps, so `start_times[i]` (clip `i`'s container
+    /// start time; missing entries count as zero) is added to them.
+    pub fn build_concat_list_content_with_start_times(&self, start_times: &[f64]) -> String {
         let mut out = String::from("ffconcat version 1.0\n");
-        for clip in &self.clips {
+        for (idx, clip) in self.clips.iter().enumerate() {
             let escaped = clip
                 .path
                 .to_string_lossy()
                 .replace('\'', "'\\''");
+            let offset = start_times
+                .get(idx)
+                .copied()
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .unwrap_or(0.0);
             out.push_str(&format!("file '{escaped}'\n"));
             if let Some(start) = clip.trim.start
                 && start > 0.0005
             {
-                out.push_str(&format!("inpoint {start:.3}\n"));
+                out.push_str(&format!("inpoint {:.3}\n", start + offset));
             }
             if let Some(end) = clip.trim.end
                 && end > 0.0005
             {
-                out.push_str(&format!("outpoint {end:.3}\n"));
+                out.push_str(&format!("outpoint {:.3}\n", end + offset));
             }
         }
         out
@@ -2985,6 +2998,12 @@ mod tests {
         assert!(manifest.contains("inpoint 1.000"));
         assert!(manifest.contains("outpoint 4.000"));
         assert!((plan.total_duration() - 6.0).abs() < 1e-6);
+
+        // Concat in/out points are file timestamps: a clip whose container starts at 1.48 s
+        // (MTS) is cut 1.48 s later in file time, so the cut matches the 0-based trim.
+        let offset = plan.build_concat_list_content_with_start_times(&[1.48, 0.0]);
+        assert!(offset.contains("inpoint 2.480\noutpoint 5.480\n"), "{offset}");
+        assert_eq!(plan.build_concat_list_content_with_start_times(&[]), manifest);
     }
 
     #[test]
