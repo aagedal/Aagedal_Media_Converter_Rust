@@ -832,6 +832,8 @@ impl MergeView {
         self.clip_waveforms.retain(|p, _| active_paths.contains(p));
         self.clip_audio_meters.retain(|p, _| active_paths.contains(p));
         self.clip_keyframes.retain(|p, _| active_paths.contains(p));
+        // Forget requests with the indices, or a clip seen before is never scanned again.
+        self.keyframes_requested.retain(|p| active_paths.contains(p));
         self.visuals_requested.retain(|p| active_paths.contains(p));
         self.clip_audio_layouts.retain(|p, _| active_paths.contains(p));
         self.clip_stream_meters.retain(|(p, _), _| active_paths.contains(p));
