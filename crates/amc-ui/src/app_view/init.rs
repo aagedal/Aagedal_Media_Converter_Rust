@@ -622,10 +622,19 @@ impl ConverterAppView {
                 clips,
                 markers,
                 master_name,
+                loaded_item_ids,
             } => {
                 // A save from the unsaved-edits prompt that goes on to another timeline
                 // keeps the editor open.
                 let continues = this.merge_view.update(cx, |mv, _| mv.take_save_continues());
+                // Ids used outside this group: a save must never bring a clip the queue has
+                // moved elsewhere back into the group under the same id.
+                let taken_ids: HashSet<QueueItemId> = this
+                    .items
+                    .iter()
+                    .chain(this.groups.iter().filter(|g| g.id != *group_id).flat_map(|g| g.items.iter()))
+                    .map(|i| i.id)
+                    .collect();
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
                     if amc_core::merge::group_timeline_locked(group) {
                         // Swift disables the editor while the group encodes; never rewrite
@@ -637,10 +646,16 @@ impl ConverterAppView {
                         cx.notify();
                         return;
                     }
+                    // The editor's copy may predate queue changes (files added to the group,
+                    // clips dragged out of it) made while it was left open.
+                    let loaded: HashSet<QueueItemId> = loaded_item_ids.iter().copied().collect();
+                    let (clips, markers) = amc_core::merge::reconcile_timeline_save_with_group(
+                        group, clips, markers, &loaded, &taken_ids,
+                    );
                     amc_core::merge::apply_timeline_edits_to_group(
                         group,
-                        clips,
-                        markers,
+                        &clips,
+                        &markers,
                         master_name,
                     );
                     let new_ids: Vec<QueueItemId> = group

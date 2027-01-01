@@ -1617,6 +1617,60 @@ pub struct GroupTimelineSave {
     pub reset_item_ids: Vec<QueueItemId>,
 }
 
+/// Fits a Timeline Editor save to queue changes made since the editor loaded the group.
+///
+/// `loaded_ids` are the group's clip ids the editor started from and `taken_ids` the ids
+/// used outside the group. Editor clips the queue has since moved out of the group (or
+/// removed), pieces split from them, and clips whose id is now used elsewhere are left
+/// out, so a save never brings a moved clip back or duplicates an id. Group items the
+/// editor never saw (added in the queue meanwhile) are kept after the editor's clips.
+/// Markers are re-anchored to the clips that remain.
+pub fn reconcile_timeline_save_with_group(
+    group: &crate::group::EncodingGroup,
+    clips: &[MergeClip],
+    markers: &[TimelineMarker],
+    loaded_ids: &std::collections::HashSet<QueueItemId>,
+    taken_ids: &std::collections::HashSet<QueueItemId>,
+) -> (Vec<MergeClip>, Vec<TimelineMarker>) {
+    use std::collections::HashSet;
+    let group_ids: HashSet<QueueItemId> = group.items.iter().map(|i| i.id).collect();
+    let group_paths: HashSet<&Path> = group.items.iter().map(|i| i.source_path.as_path()).collect();
+    let removed_paths: HashSet<&Path> = clips
+        .iter()
+        .filter(|c| loaded_ids.contains(&c.id) && !group_ids.contains(&c.id))
+        .map(|c| c.path.as_path())
+        .filter(|p| !group_paths.contains(p))
+        .collect();
+    let mut kept: Vec<MergeClip> = clips
+        .iter()
+        .filter(|c| {
+            if group_ids.contains(&c.id) {
+                return true;
+            }
+            let left_group = loaded_ids.contains(&c.id);
+            let split_from_left = removed_paths.contains(c.path.as_path());
+            !left_group && !split_from_left && !taken_ids.contains(&c.id)
+        })
+        .cloned()
+        .collect();
+    let editor_ids: HashSet<QueueItemId> = clips.iter().map(|c| c.id).collect();
+    kept.extend(
+        group
+            .items
+            .iter()
+            .filter(|i| !loaded_ids.contains(&i.id) && !editor_ids.contains(&i.id))
+            .map(|i| {
+                MergeClip::from_metadata(i.id, i.source_path.clone(), i.trim.clone(), i.metadata.as_ref())
+            }),
+    );
+    let mut markers = markers.to_vec();
+    let unchanged = kept.len() == clips.len() && kept.iter().zip(clips).all(|(a, b)| a.id == b.id);
+    if !unchanged {
+        markers.retain_mut(|m| m.resync_to_clips(&kept));
+    }
+    (kept, markers)
+}
+
 /// Writes Timeline Editor clips, markers and name back into `group`.
 ///
 /// A merged output depends on every clip, the order, the markers and the group name, so any
@@ -2806,6 +2860,52 @@ mod tests {
             .iter()
             .map(|i| MergeClip::from_metadata(i.id, i.source_path.clone(), i.trim.clone(), None))
             .collect()
+    }
+
+    #[test]
+    fn stale_timeline_save_keeps_queue_changes_and_never_duplicates_ids() {
+        use std::collections::HashSet;
+        let mut group = done_group(false);
+        // The editor loaded a, b, c and split b.
+        let loaded = group_clips(&group);
+        let loaded_ids: HashSet<QueueItemId> = loaded.iter().map(|c| c.id).collect();
+        let mut clips = loaded.clone();
+        let mut b_tail = clips[1].clone();
+        b_tail.id = Uuid::new_v4();
+        b_tail.trim = TrimPlan { start: Some(2.0), end: None };
+        clips[1].trim = TrimPlan { start: None, end: Some(2.0) };
+        clips.insert(2, b_tail);
+        let added = Uuid::new_v4();
+        let mut from_disk = sample_clip("/tmp/new.mp4", 4.0);
+        from_disk.id = added;
+        clips.push(from_disk);
+
+        // Meanwhile the queue moved b out of the group and added d to it.
+        let b = group.items.remove(1);
+        let taken: HashSet<QueueItemId> = [b.id].into_iter().collect();
+        let d = crate::queue::QueueItem::new(PathBuf::from("/tmp/d.mp4"));
+        let d_id = d.id;
+        group.items.push(d);
+
+        let (saved, _) = reconcile_timeline_save_with_group(&group, &clips, &[], &loaded_ids, &taken);
+        let ids: Vec<QueueItemId> = saved.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![loaded[0].id, loaded[2].id, added, d_id]);
+
+        apply_timeline_edits_to_group(&mut group, &saved, &[], "");
+        let group_ids: HashSet<QueueItemId> = group.items.iter().map(|i| i.id).collect();
+        assert_eq!(group_ids.len(), group.items.len());
+        assert!(!group_ids.contains(&b.id), "the moved clip stays out of the group");
+        assert!(group_ids.contains(&d_id), "the clip added in the queue stays in the group");
+
+        // Nothing changed in the queue: the save is the editor's timeline as it is.
+        let group = done_group(true);
+        let clips = group_clips(&group);
+        let ids: HashSet<QueueItemId> = clips.iter().map(|c| c.id).collect();
+        let markers = vec![TimelineMarker::new(1.0, "Note")];
+        let (saved, saved_markers) =
+            reconcile_timeline_save_with_group(&group, &clips, &markers, &ids, &HashSet::new());
+        assert_eq!(saved, clips);
+        assert_eq!(saved_markers, markers);
     }
 
     #[test]

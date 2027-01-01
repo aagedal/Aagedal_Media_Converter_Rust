@@ -43,6 +43,9 @@ pub enum MergeEvent {
         clips: Vec<MergeClip>,
         markers: Vec<TimelineMarker>,
         master_name: String,
+        /// The group's clips as the editor last loaded or saved them, so the save can keep
+        /// queue changes made since (see `reconcile_timeline_save_with_group`).
+        loaded_item_ids: Vec<QueueItemId>,
     },
     Completed {
         output_path: PathBuf,
@@ -1460,11 +1463,17 @@ impl MergeView {
             return;
         };
         self.pause_playback(cx);
+        let loaded_item_ids = self
+            .group_baseline
+            .as_ref()
+            .map(|b| b.clips.iter().map(|c| c.id).collect())
+            .unwrap_or_default();
         cx.emit(MergeEvent::SaveGroupEdits {
             group_id,
             clips: self.clips.clone(),
             markers: self.markers.clone(),
             master_name: self.resolved_stem(cx),
+            loaded_item_ids,
         });
     }
 
