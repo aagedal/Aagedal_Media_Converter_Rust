@@ -552,7 +552,7 @@ impl SettingsView {
                                 .text_xs()
                                 .text_color(muted)
                                 .child(if self.settings.mcp_approved_folders.is_empty() {
-                                    "Approved Source Folders: Unrestricted (add folders to restrict agent read access)."
+                                    "Approved Source Folders: none. Agents can't read or convert any files until you add a folder."
                                 } else {
                                     "Approved Source Folders (agents may only read media inside these directories):"
                                 }),
