@@ -898,6 +898,8 @@ pub struct MpvPreviewView {
     resume_after_drag: bool,
     gain_dragging: bool,
     load_generation: u64,
+    /// Probed duration of the loaded clip (0 when unknown), used while mpv has none yet.
+    metadata_duration: f64,
     waveform_generation: u64,
     audio_asset_generation: u64,
     /// Display-only waveform enlargement set by the volume line while export is off (0…+24 dB).
@@ -1057,6 +1059,7 @@ impl MpvPreviewView {
             resume_after_drag: false,
             gain_dragging: false,
             load_generation: 0,
+            metadata_duration: 0.0,
             waveform_generation: 0,
             audio_asset_generation: 0,
             waveform_display_gain_db: 0.0,
@@ -1788,9 +1791,10 @@ impl MpvPreviewView {
         let start_pos = initial_seek_secs
             .filter(|t| t.is_finite() && *t >= 0.0)
             .or(trim.start);
+        self.metadata_duration = duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
         self.state = MpvState {
             position: start_pos.unwrap_or(0.0),
-            duration: duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
+            duration: self.metadata_duration,
             ..Default::default()
         };
 
@@ -2141,7 +2145,14 @@ impl MpvPreviewView {
 
     /// Frame-grid trim rules for the loaded clip (a 0.01 s grid for audio-only media).
     fn trim_editor(&self) -> TrimEditor {
-        TrimEditor::with_frame_rate(self.state.duration.max(0.0), self.trim_fps)
+        TrimEditor::with_frame_rate(self.known_duration().unwrap_or(0.0), self.trim_fps)
+    }
+
+    /// mpv's duration, or the probed one while mpv is still loading; `None` when neither is known.
+    fn known_duration(&self) -> Option<f64> {
+        [self.state.duration, self.metadata_duration]
+            .into_iter()
+            .find(|d| d.is_finite() && *d > 0.0)
     }
 
     /// Crop geometry in display units for the loaded clip (DAR-aware, rotation included).
