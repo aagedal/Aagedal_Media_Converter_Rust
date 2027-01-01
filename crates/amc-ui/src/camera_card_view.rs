@@ -141,6 +141,15 @@ impl Drop for CameraCardImportView {
 
 impl EventEmitter<CameraCardEvent> for CameraCardImportView {}
 
+/// Source files of the saved session's queue items and group clips.
+fn saved_session_source_paths(snap: &amc_core::LastSessionSnapshot) -> std::collections::HashSet<PathBuf> {
+    snap.items
+        .iter()
+        .chain(snap.groups.iter().flat_map(|g| g.items.iter()))
+        .map(|item| item.source_path.clone())
+        .collect()
+}
+
 impl CameraCardImportView {
     pub fn new(binaries: MediaBinaries, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let master_name_input = cx.new(|cx| {
@@ -153,14 +162,20 @@ impl CameraCardImportView {
                 cx.notify();
             }
         });
-        // Like Swift at launch: drop P2 rewraps no import has used for the retention period.
+        // Like Swift at launch: drop P2 rewraps no import has used for the retention period,
+        // but keep the ones the saved session still uses, since their card may be gone. The
+        // queue and its groups are still empty here; they come back from that session.
         let cache_dir = Self::p2_cache_dir();
         cx.background_executor()
             .spawn(async move {
+                let in_use = amc_core::LastSessionSnapshot::load()
+                    .map(|snap| saved_session_source_paths(&snap))
+                    .unwrap_or_default();
                 amc_media::camera_card::prune_p2_rewrap_cache(
                     &cache_dir,
                     std::time::SystemTime::now(),
                     amc_media::camera_card::P2_REWRAP_RETENTION,
+                    &in_use,
                 );
             })
             .detach();
