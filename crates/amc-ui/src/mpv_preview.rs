@@ -898,6 +898,8 @@ pub struct MpvPreviewView {
     resume_after_drag: bool,
     gain_dragging: bool,
     load_generation: u64,
+    /// Probed duration of the loaded clip (0 when unknown), used while mpv has none yet.
+    metadata_duration: f64,
     waveform_generation: u64,
     audio_asset_generation: u64,
     /// Display-only waveform enlargement set by the volume line while export is off (0…+24 dB).
@@ -1057,6 +1059,7 @@ impl MpvPreviewView {
             resume_after_drag: false,
             gain_dragging: false,
             load_generation: 0,
+            metadata_duration: 0.0,
             waveform_generation: 0,
             audio_asset_generation: 0,
             waveform_display_gain_db: 0.0,
@@ -1295,17 +1298,22 @@ impl MpvPreviewView {
         cx.notify();
     }
 
-    fn sync_mpv_export_gain(&self) {
-        let gain_db = if self.apply_gain_to_export && !self.loudness_active {
+    /// Gain playback hears: the export volume while it applies and loudness normalization does
+    /// not override it, else none (Swift `previewGain`).
+    fn playback_gain_db(&self) -> f64 {
+        if self.apply_gain_to_export && !self.loudness_active {
             self.export_gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB)
         } else {
             0.0
-        };
+        }
+    }
+
+    fn sync_mpv_export_gain(&self) {
         if let Some(player) = &self.player
             && let Ok(p) = player.lock()
         {
             let _ = p.set_volume(self.volume_pct);
-            let _ = p.set_volume_gain(gain_db);
+            let _ = p.set_volume_gain(self.playback_gain_db());
         }
     }
 
@@ -1627,6 +1635,7 @@ impl MpvPreviewView {
                 if let Some(adj) = &self.last_adjustments {
                     guard.apply_media_adjustments(adj);
                 }
+                let _ = guard.set_volume_gain(self.playback_gain_db());
             }
         }
         cx.notify();
@@ -1683,12 +1692,21 @@ impl MpvPreviewView {
 
     pub fn sync_adjustments(&mut self, adjustments: Option<&MediaAdjustments>) {
         self.last_adjustments = adjustments.cloned();
+        // The clip's export volume, as `set_export_gain_state` reads it, so an Inspector change
+        // is heard and moves the volume line.
+        self.export_gain_db = adjustments
+            .map(|a| a.audio_gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB))
+            .unwrap_or(0.0);
+        self.apply_gain_to_export = adjustments.is_some_and(MediaAdjustments::export_volume_on);
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
             let default_adj = MediaAdjustments::default();
             guard.apply_media_adjustments(adjustments.unwrap_or(&default_adj));
         }
+        // `apply_media_adjustments` plays `audio_gain_db` as is; loudness normalization and an
+        // off "Apply volume to export" must still silence it.
+        self.sync_mpv_export_gain();
     }
 
     pub fn set_track_counts(
@@ -1788,9 +1806,10 @@ impl MpvPreviewView {
         let start_pos = initial_seek_secs
             .filter(|t| t.is_finite() && *t >= 0.0)
             .or(trim.start);
+        self.metadata_duration = duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
         self.state = MpvState {
             position: start_pos.unwrap_or(0.0),
-            duration: duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
+            duration: self.metadata_duration,
             ..Default::default()
         };
 
@@ -1813,7 +1832,12 @@ impl MpvPreviewView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    trim.start,
+                    trim.end,
+                    self.known_duration(),
+                );
             }
         }
 
@@ -2017,7 +2041,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                trim.start,
+                trim.end,
+                self.known_duration(),
+            );
         }
         cx.notify();
     }
@@ -2038,7 +2067,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
         }
     }
 
@@ -2141,7 +2175,14 @@ impl MpvPreviewView {
 
     /// Frame-grid trim rules for the loaded clip (a 0.01 s grid for audio-only media).
     fn trim_editor(&self) -> TrimEditor {
-        TrimEditor::with_frame_rate(self.state.duration.max(0.0), self.trim_fps)
+        TrimEditor::with_frame_rate(self.known_duration().unwrap_or(0.0), self.trim_fps)
+    }
+
+    /// mpv's duration, or the probed one while mpv is still loading; `None` when neither is known.
+    fn known_duration(&self) -> Option<f64> {
+        [self.state.duration, self.metadata_duration]
+            .into_iter()
+            .find(|d| d.is_finite() && *d > 0.0)
     }
 
     /// Crop geometry in display units for the loaded clip (DAR-aware, rotation included).
@@ -2166,7 +2207,7 @@ impl MpvPreviewView {
         change: impl FnOnce(&CropEditor, &CropRect) -> CropRect,
         cx: &mut Context<Self>,
     ) {
-        let Some(item_id) = self.active_item_id else {
+        let Some(item_id) = self.active_item_id.filter(|_| self.has_video) else {
             return;
         };
         let editor = self.crop_editor();
@@ -2477,7 +2518,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                trim.start,
+                trim.end,
+                self.known_duration(),
+            );
         }
         cx.emit(MpvPreviewEvent::TrimChanged { item_id, trim });
         cx.notify();
@@ -2508,7 +2554,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, snapped.start, snapped.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                snapped.start,
+                snapped.end,
+                self.known_duration(),
+            );
         }
         cx.emit(MpvPreviewEvent::TrimChanged {
             item_id,
@@ -2631,7 +2682,7 @@ impl MpvPreviewView {
         let resolved = self
             .shortcuts
             .resolve(ShortcutScope::Preview, key, primary, alt, shift)
-            .filter(|cmd| !is_crop_tool_command(*cmd) || self.crop_editing)
+            .filter(|cmd| !is_crop_tool_command(*cmd) || (self.crop_editing && self.has_video))
             // Audio-only clips have no crop tool or still capture (Swift hides and disables them).
             .filter(|cmd| {
                 self.has_video
@@ -3031,6 +3082,10 @@ impl MpvPreviewView {
     /// Opens the crop controls without changing the crop (Swift `PreviewPlayerView` opens them in
     /// Free mode with a full-frame box; nothing is cropped until the box is edited).
     pub fn enter_crop_mode(&mut self, cx: &mut Context<Self>) {
+        // Audio-only clips have no crop tool, and nothing would show to close it again.
+        if !self.has_video {
+            return;
+        }
         self.crop_editing = true;
         cx.notify();
     }

@@ -85,6 +85,8 @@ pub struct FullscreenPlayerView {
     source_fps: f64,
     /// Video frame rate for the trim grid; `None` for audio-only or unknown-rate media.
     trim_fps: Option<f64>,
+    /// Probed duration of the current item (0 when unknown), used while mpv has none yet.
+    metadata_duration: f64,
     source_dimensions: Option<(u32, u32)>,
     crop: Option<CropRect>,
     adjustments: Option<MediaAdjustments>,
@@ -211,9 +213,10 @@ impl FullscreenPlayerView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let metadata_duration = duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
         let initial_state = MpvState {
             position: trim.start.unwrap_or(0.0),
-            duration: duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
+            duration: metadata_duration,
             paused: false,
             ..Default::default()
         };
@@ -238,6 +241,7 @@ impl FullscreenPlayerView {
             title,
             source_fps,
             trim_fps,
+            metadata_duration,
             source_dimensions: None,
             crop: None,
             adjustments: None,
@@ -955,7 +959,12 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
         }
     }
 
@@ -995,7 +1004,14 @@ impl FullscreenPlayerView {
 
     /// Frame-grid trim rules for the current item (a 0.01 s grid for audio-only media).
     fn trim_editor(&self) -> TrimEditor {
-        TrimEditor::with_frame_rate(self.state.duration.max(0.0), self.trim_fps)
+        TrimEditor::with_frame_rate(self.known_duration().unwrap_or(0.0), self.trim_fps)
+    }
+
+    /// mpv's duration, or the probed one while mpv is still loading; `None` when neither is known.
+    fn known_duration(&self) -> Option<f64> {
+        [self.state.duration, self.metadata_duration]
+            .into_iter()
+            .find(|d| d.is_finite() && *d > 0.0)
     }
 
     fn finish_timeline_drag(&mut self, cx: &mut Context<Self>) {
@@ -1132,7 +1148,16 @@ impl FullscreenPlayerView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    self.trim.start,
+                    self.trim.end,
+                    self.known_duration(),
+                );
+                // Loading resets mpv's filters and gain, so re-apply the clip's adjustments.
+                if let Some(adj) = &self.adjustments {
+                    guard.apply_media_adjustments(adj);
+                }
             }
         }
         self
@@ -1147,7 +1172,16 @@ impl FullscreenPlayerView {
                 && let Ok(mut guard) = player.lock()
             {
                 let _ = guard.load_file_at(&self.path, Some(secs));
-                let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    self.trim.start,
+                    self.trim.end,
+                    self.known_duration(),
+                );
+                // Loading resets mpv's filters and gain, so re-apply the clip's adjustments.
+                if let Some(adj) = &self.adjustments {
+                    guard.apply_media_adjustments(adj);
+                }
             }
         }
         self
@@ -1468,10 +1502,11 @@ impl FullscreenPlayerView {
         self.keyframes = KeyframeIndex::default();
         self.peak_hold_db = [METER_FLOOR_DB; MAX_METER_CHANNELS];
         self.state.position = self.trim.start.unwrap_or(0.0);
-        self.state.duration = entry
+        self.metadata_duration = entry
             .duration
             .filter(|d| d.is_finite() && *d > 0.0)
             .unwrap_or(0.0);
+        self.state.duration = self.metadata_duration;
 
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
@@ -1479,7 +1514,12 @@ impl FullscreenPlayerView {
             let _ = guard.load_file_at(&self.path, self.trim.start);
             let _ = guard.set_audio_track(None);
             let _ = guard.set_subtitle_track(None);
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
             let eff_adj = self.adjustments.clone().unwrap_or_default();
             guard.apply_media_adjustments(&eff_adj);
         }
@@ -1508,7 +1548,12 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
         }
         if let Some(cb) = &self.on_trim_changed {
             cb(self.item_id, self.trim.clone());

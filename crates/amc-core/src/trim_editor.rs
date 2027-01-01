@@ -3,6 +3,9 @@
 //!
 //! Times are in seconds. `step` is the snapping grid (one frame for video) and also the shortest
 //! range allowed, so a trim can never collapse to zero length.
+//!
+//! A duration of zero means it is not known yet (the player is still loading, or the media has
+//! none). Times are then bounded only at zero, so a trim point is never pulled to the start.
 
 /// Slack for comparisons against the one-step minimum, so a range built on the frame grid is not
 /// rejected because of floating-point rounding (for example `5.0 - 4.96` is just below `0.04`).
@@ -47,13 +50,22 @@ impl TrimEditor {
         self.duration
     }
 
+    /// Latest time a point may sit at: the duration, or no limit while it is unknown.
+    fn end_limit(&self) -> f64 {
+        if self.duration > 0.0 {
+            self.duration
+        } else {
+            f64::INFINITY
+        }
+    }
+
     pub fn step(&self) -> f64 {
         self.step
     }
 
     /// Shortest allowed range; never more than the whole duration.
     pub fn minimum_length(&self) -> f64 {
-        self.step.min(self.duration)
+        self.step.min(self.end_limit())
     }
 
     pub fn snap(&self, time: f64) -> f64 {
@@ -62,7 +74,7 @@ impl TrimEditor {
 
     pub fn clamped_time(&self, time: f64) -> f64 {
         let time = if time.is_finite() { time } else { 0.0 };
-        time.max(0.0).min(self.duration)
+        time.max(0.0).min(self.end_limit())
     }
 
     /// Start handle moved to `time`, snapped and kept at least one step before `end`.
@@ -75,15 +87,15 @@ impl TrimEditor {
     /// End handle moved to `time`, snapped and kept at least one step after `start`.
     pub fn end(&self, time: f64, start: f64) -> f64 {
         self.snap(time)
-            .min(self.duration)
-            .max(self.duration.min(start + self.minimum_length()))
+            .min(self.end_limit())
+            .max(self.end_limit().min(start + self.minimum_length()))
     }
 
     /// Grows (positive) or shrinks (negative) both ends by the same snapped amount. Growth stops
     /// when either end reaches the media bounds, so the range stays centered on the original.
     pub fn symmetric(&self, start: f64, end: f64, growth: f64) -> (f64, f64) {
         // Limits are whole steps, so a range on the grid stays on it when it hits a limit.
-        let max_growth = self.whole_steps(start.min(self.duration - end));
+        let max_growth = self.whole_steps(start.min(self.end_limit() - end));
         let min_growth = -self.whole_steps(((end - start) - self.minimum_length()) / 2.0);
         let applied = self.snap(growth).max(min_growth).min(max_growth);
         (start - applied, end + applied)
@@ -100,7 +112,7 @@ impl TrimEditor {
 
     /// Moves the whole range by a snapped offset, keeping its length exactly.
     pub fn slid(&self, start: f64, end: f64, offset: f64) -> (f64, f64) {
-        let applied = self.snap(offset).max(-start).min(self.duration - end);
+        let applied = self.snap(offset).max(-start).min(self.end_limit() - end);
         (start + applied, end + applied)
     }
 
@@ -111,7 +123,7 @@ impl TrimEditor {
         let mut start = anchor.min(snapped);
         let mut end = anchor.max(snapped);
         if end - start < self.minimum_length() {
-            end = self.duration.min(start + self.minimum_length());
+            end = self.end_limit().min(start + self.minimum_length());
             start = (end - self.minimum_length()).max(0.0);
         }
         (start, end)
@@ -126,7 +138,7 @@ impl TrimEditor {
     /// Trim end as stored on the item: `None` within half a step of the end.
     pub fn stored_end(&self, time: f64) -> Option<f64> {
         let time = self.clamped_time(time);
-        (time <= self.duration - self.step / 2.0).then_some(time)
+        (time <= self.end_limit() - self.step / 2.0).then_some(time)
     }
 
     /// Sets the in-point at `time` (I key, or a timeline write). An in-point at or after the
@@ -134,7 +146,7 @@ impl TrimEditor {
     pub fn setting_in(&self, time: f64, end: Option<f64>) -> (Option<f64>, Option<f64>) {
         let start = self
             .clamped_time(time)
-            .min((self.duration - self.minimum_length()).max(0.0));
+            .min((self.end_limit() - self.minimum_length()).max(0.0));
         let stored_start = self.stored_start(start);
         match end {
             Some(end) if end - start >= self.minimum_length() - EPSILON => {
@@ -149,7 +161,7 @@ impl TrimEditor {
     pub fn setting_out(&self, time: f64, start: Option<f64>) -> (Option<f64>, Option<f64>) {
         let end = self
             .clamped_time(time)
-            .max(self.duration.min(self.minimum_length()));
+            .max(self.end_limit().min(self.minimum_length()));
         let stored_end = self.stored_end(end);
         match start {
             Some(start) if end - start >= self.minimum_length() - EPSILON => {
@@ -167,7 +179,7 @@ impl TrimEditor {
         end: f64,
         current: (Option<f64>, Option<f64>),
     ) -> (Option<f64>, Option<f64>) {
-        let current_end = current.1.unwrap_or(self.duration);
+        let current_end = current.1.unwrap_or(self.end_limit());
         if start >= current_end {
             let (_, end) = self.setting_out(end, current.0);
             self.setting_in(start, end)
@@ -337,6 +349,26 @@ mod tests {
         let (start, end) = editor().setting_out(0.0, None);
         assert_eq!(start, None);
         close_opt(end, 0.04);
+    }
+
+    #[test]
+    fn an_unknown_duration_never_pulls_points_to_the_start() {
+        // While the player loads (duration 0), I/O must not clamp to 0 and erase the trim.
+        let e = TrimEditor::with_frame_rate(0.0, Some(25.0));
+        close(e.minimum_length(), 0.04);
+        assert_eq!(e.setting_out(5.0, Some(2.0)), (Some(2.0), Some(5.0)));
+        assert_eq!(e.setting_in(2.0, Some(5.0)), (Some(2.0), Some(5.0)));
+        // A point past any real end is kept, since the end is not known.
+        assert_eq!(e.setting_out(600.0, None), (None, Some(600.0)));
+        assert_eq!(e.setting_in(600.0, None), (Some(600.0), None));
+        // Crossing the other point still clears it, as with a known duration.
+        assert_eq!(e.setting_out(1.0, Some(2.0)), (None, Some(1.0)));
+        assert_eq!(e.setting_in(6.0, Some(5.0)), (Some(6.0), None));
+        // Whole-range writes keep both points too.
+        assert_eq!(
+            e.setting_range(6.0, 8.0, (Some(1.0), Some(3.0))),
+            (Some(6.0), Some(8.0))
+        );
     }
 
     #[test]
