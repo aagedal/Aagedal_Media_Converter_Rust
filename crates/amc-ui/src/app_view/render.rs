@@ -2501,11 +2501,16 @@ impl Render for ConverterAppView {
                                                         )),
                                                 )
                                                 .when_some(
-                                                    self.last_session
-                                                        .clone()
-                                                        .filter(|s| s.existing_clip_count() > 0),
+                                                    // Not while this session's own P2 drop is
+                                                    // being prepared: that drop is saved too.
+                                                    self.last_session.clone().filter(|s| {
+                                                        self.unprepared_p2_drop_paths().is_empty()
+                                                            && (s.existing_clip_count() > 0
+                                                                || !s.existing_pending_imports().is_empty())
+                                                    }),
                                                     |el, snap| {
-                                                        let cnt = snap.existing_clip_count();
+                                                        let cnt = snap.existing_clip_count()
+                                                            + snap.existing_pending_imports().len();
                                                         el.child(
                                                             div().mt_4().child(
                                                                 Button::new("empty-restore-session")

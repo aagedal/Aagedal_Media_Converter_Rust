@@ -1531,6 +1531,10 @@ pub struct LastSessionSnapshot {
     /// shows the groups first, as it used to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<crate::queue_order::SavedQueueSlot>,
+    /// Dropped files still waiting for their P2 clips to be prepared when the session was
+    /// saved. Watch-folder files among them aren't picked up again, so a restore adds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_imports: Vec<PathBuf>,
 }
 
 impl LastSessionSnapshot {
@@ -1554,7 +1558,19 @@ impl LastSessionSnapshot {
             items: items.iter().map(SavedQueueItem::from_queue_item).collect(),
             groups: groups.iter().map(SavedEncodingGroup::from_group).collect(),
             order: Vec::new(),
+            pending_imports: Vec::new(),
         }
+    }
+
+    /// Records dropped files still waiting to be prepared (see `pending_imports`).
+    pub fn with_pending_imports(mut self, paths: Vec<PathBuf>) -> Self {
+        self.pending_imports = paths;
+        self
+    }
+
+    /// The waiting dropped files (see `pending_imports`) that still exist.
+    pub fn existing_pending_imports(&self) -> Vec<PathBuf> {
+        self.pending_imports.iter().filter(|p| p.exists()).cloned().collect()
     }
 
     /// Records the queue order, as rows of `items` and `groups` given to
@@ -1944,6 +1960,25 @@ mod tests {
                 SavedQueueSlot::Item(0),
             ]
         );
+    }
+
+    #[test]
+    fn last_session_snapshot_keeps_p2_files_still_to_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let card_file = dir.path().join("0001AB.MXF");
+        std::fs::write(&card_file, b"x").unwrap();
+        let gone = dir.path().join("0002AB.MXF");
+        let snap = LastSessionSnapshot::from_queue_and_groups(ExportPreset::H264, &[], &[])
+            .with_pending_imports(vec![card_file.clone(), gone]);
+        let path = dir.path().join("last_session.json");
+        snap.save_to(&path).unwrap();
+        let loaded = LastSessionSnapshot::load_from(&path).unwrap();
+        assert_eq!(loaded.existing_pending_imports(), vec![card_file]);
+
+        // Snapshots saved before there were any have none.
+        let old = r#"{"saved_at_utc": 1, "selected_preset": null, "items": []}"#;
+        let old: LastSessionSnapshot = serde_json::from_str(old).unwrap();
+        assert!(old.pending_imports.is_empty());
     }
 
     #[test]

@@ -448,6 +448,9 @@ pub struct ConverterAppView {
     p2_import_generation: u64,
     /// P2 drops waiting for the preparation in progress to end.
     p2_pending_drops: std::collections::VecDeque<queue::PendingP2Drop>,
+    /// The dropped files of the P2 preparation in progress, saved with the session until
+    /// it ends (see `LastSessionSnapshot::pending_imports`).
+    p2_in_flight_sources: Vec<PathBuf>,
     group_created_toast: Option<(EncodingGroupId, String)>,
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,
@@ -703,7 +706,8 @@ impl ConverterAppView {
             .filter(|i| !i.is_downloading())
             .cloned()
             .collect();
-        if persistable_items.is_empty() && self.groups.is_empty() {
+        let pending_imports = self.unprepared_p2_drop_paths();
+        if persistable_items.is_empty() && self.groups.is_empty() && pending_imports.is_empty() {
             LastSessionSnapshot::clear_saved();
             self.last_session = None;
             return;
@@ -713,7 +717,8 @@ impl ConverterAppView {
             &persistable_items,
             &self.groups,
         )
-        .with_order(&order, &persistable_items, &self.groups);
+        .with_order(&order, &persistable_items, &self.groups)
+        .with_pending_imports(pending_imports);
         let _ = snap.save();
         self.last_session = Some(snap);
     }
@@ -787,6 +792,15 @@ impl ConverterAppView {
         }
         for id in &added_ids {
             self.spawn_probe_and_thumbnail(*id, cx);
+        }
+        // Files whose P2 clips weren't prepared before the app quit (see `pending_imports`).
+        let pending_imports: Vec<PathBuf> = snap
+            .existing_pending_imports()
+            .into_iter()
+            .filter(|p| !self.unprepared_p2_drop_paths().contains(p))
+            .collect();
+        if !pending_imports.is_empty() {
+            self.enqueue_paths(pending_imports, cx);
         }
         self.persist_last_session();
         self.status_notice = Some(if restored_groups > 0 {

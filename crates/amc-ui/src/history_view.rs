@@ -1758,6 +1758,13 @@ impl HistoryView {
         let total_clips = snap.total_clip_count();
         let selected_clip_count = selected_items.len()
             + selected_groups.iter().map(|g| g.items.len()).sum::<usize>();
+        // Dropped files whose P2 clips weren't prepared before the app quit; they're added
+        // with any restore.
+        let pending_imports = snap
+            .pending_imports
+            .iter()
+            .filter(|p| crate::cached_path_exists(p))
+            .count();
         let restore_snap = LastSessionSnapshot {
             saved_at_utc: snap.saved_at_utc,
             selected_preset: snap.selected_preset,
@@ -1768,6 +1775,7 @@ impl HistoryView {
                 &kept_items,
                 &kept_groups,
             ),
+            pending_imports: snap.pending_imports.clone(),
         };
         let item_count = snap.items.len();
         let group_count = snap.groups.len();
@@ -1807,12 +1815,19 @@ impl HistoryView {
                                     .text_xs()
                                     .text_color(muted)
                                     .child(format!(
-                                        "Saved at {} UTC · Preset: {} · {} missing",
+                                        "Saved at {} UTC · Preset: {} · {} missing{}",
                                         format_utc_timestamp(snap.saved_at_utc),
                                         snap.selected_preset
                                             .map(|p| p.display_name())
                                             .unwrap_or("Default"),
-                                        all_missing.len()
+                                        all_missing.len(),
+                                        if pending_imports > 0 {
+                                            format!(
+                                                " · {pending_imports} P2 card file(s) still to prepare"
+                                            )
+                                        } else {
+                                            String::new()
+                                        }
                                     )),
                             ),
                     )
@@ -1867,7 +1882,7 @@ impl HistoryView {
                                     .label(format!("Restore Selected ({selected_clip_count})"))
                                     .small()
                                     .primary()
-                                    .disabled(selected_clip_count == 0)
+                                    .disabled(selected_clip_count == 0 && pending_imports == 0)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(HistoryEvent::RestoreSession(restore_snap.clone()));
                                     })),

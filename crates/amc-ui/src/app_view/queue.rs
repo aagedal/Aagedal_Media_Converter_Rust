@@ -1689,6 +1689,7 @@ impl ConverterAppView {
         if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
             self.resolve_p2_drop(
                 plan,
+                expanded_paths,
                 move |this, resolved, cx| {
                     let mut by_path: HashMap<PathBuf, (Option<amc_core::ImageSequenceImport>, Option<String>)> =
                         expanded.into_iter().map(|(p, seq, stem)| (p, (seq, stem))).collect();
@@ -1808,9 +1809,13 @@ impl ConverterAppView {
     /// shots in place of their card files, to `finish`. Problems show in the failure capsule.
     /// One drop is prepared at a time; a drop made meanwhile (ordinary files and all) waits
     /// for its turn, so nothing is lost, not even watch-folder files the scanner has marked.
+    ///
+    /// `sources` are the drop's files; until they're added they're saved with the session,
+    /// so watch-folder files aren't lost if the app quits first.
     fn resolve_p2_drop(
         &mut self,
         plan: amc_media::camera_card::P2DropPlan,
+        sources: Vec<PathBuf>,
         finish: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -1823,14 +1828,26 @@ impl ConverterAppView {
         if self.p2_import_cancel.is_some() {
             self.p2_pending_drops.push_back(PendingP2Drop {
                 plan,
+                sources,
                 finish: Box::new(finish),
             });
+            self.persist_last_session();
             self.status_notice =
                 Some("These P2 clips will be prepared when the ones in progress are done.".into());
             cx.notify();
             return;
         }
-        self.start_p2_preparation(plan, Box::new(finish), cx);
+        self.start_p2_preparation(plan, sources, Box::new(finish), cx);
+    }
+
+    /// The dropped files of P2 drops being prepared or waiting to be, which aren't in the
+    /// queue yet.
+    pub(super) fn unprepared_p2_drop_paths(&self) -> Vec<PathBuf> {
+        self.p2_in_flight_sources
+            .iter()
+            .chain(self.p2_pending_drops.iter().flat_map(|drop| drop.sources.iter()))
+            .cloned()
+            .collect()
     }
 
     /// The P2 overlay's Cancel: stops the preparation in progress (shots it finished and the
@@ -1840,7 +1857,10 @@ impl ConverterAppView {
             flag.store(true, Ordering::Relaxed);
         }
         self.p2_import_progress = None;
+        // What the cancelled preparation finished is still added; the rest was let go.
+        self.p2_in_flight_sources.clear();
         self.start_next_p2_drop(cx);
+        self.persist_last_session();
         cx.notify();
     }
 
@@ -1848,13 +1868,14 @@ impl ConverterAppView {
         if self.p2_import_cancel.is_none()
             && let Some(next) = self.p2_pending_drops.pop_front()
         {
-            self.start_p2_preparation(next.plan, next.finish, cx);
+            self.start_p2_preparation(next.plan, next.sources, next.finish, cx);
         }
     }
 
     fn start_p2_preparation(
         &mut self,
         plan: amc_media::camera_card::P2DropPlan,
+        sources: Vec<PathBuf>,
         finish: P2DropFinish,
         cx: &mut Context<Self>,
     ) {
@@ -1866,6 +1887,8 @@ impl ConverterAppView {
         let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
         self.p2_import_cancel = Some(cancel.clone());
         self.p2_import_progress = Some((0.0, "Preparing P2 clips…".into()));
+        self.p2_in_flight_sources = sources;
+        self.persist_last_session();
         cx.notify();
         let binaries = self.binaries.clone();
         let cache_dir = crate::camera_card_view::CameraCardImportView::p2_cache_dir();
@@ -1936,6 +1959,8 @@ impl ConverterAppView {
                 if current {
                     view.p2_import_progress = None;
                     view.p2_import_cancel = None;
+                    // `finish` adds them and saves the session without them.
+                    view.p2_in_flight_sources.clear();
                 }
                 if current || !notes.is_empty() {
                     view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
@@ -1944,6 +1969,7 @@ impl ConverterAppView {
                 if current {
                     view.start_next_p2_drop(cx);
                 }
+                view.persist_last_session();
             });
         })
         .detach();
@@ -2135,6 +2161,7 @@ impl ConverterAppView {
         if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
             self.resolve_p2_drop(
                 plan,
+                expanded_paths,
                 move |this, resolved, cx| {
                     let mut by_path: HashMap<PathBuf, amc_media::camera_card::DroppedMediaEntry> =
                         expanded.into_iter().map(|e| (e.path.clone(), e)).collect();
@@ -2888,6 +2915,7 @@ type P2DropFinish = Box<dyn FnOnce(&mut ConverterAppView, Vec<PathBuf>, &mut Con
 /// A P2 drop waiting for the preparation in progress to end (see `resolve_p2_drop`).
 pub(super) struct PendingP2Drop {
     plan: amc_media::camera_card::P2DropPlan,
+    sources: Vec<PathBuf>,
     finish: P2DropFinish,
 }
 

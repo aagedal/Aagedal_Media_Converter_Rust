@@ -269,8 +269,6 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
 These are smaller problems that reviewers noticed and that weren't fixed on the parity branch.
 
-- **P2 import:**
-  - A P2 drop waiting behind another preparation is kept only in memory. If the app quits first, those watch-folder files are lost.
 - **Shortcuts:** the Alt+click row actions may be taken by window managers that move windows with Alt+drag (Xfce, Openbox, KDE Plasma 5).
 - **Untested platforms:**
   - The Windows local-time code, used for scheduling and date patterns, has only been type-checked.
