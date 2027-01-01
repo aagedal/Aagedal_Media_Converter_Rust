@@ -1253,6 +1253,7 @@ impl MpvPlayer {
     ) -> Result<(), MpvError> {
         let s = path.to_string_lossy().into_owned();
         let _ = self.set_ab_loop(None, None);
+        let _ = self.set_property_str("loop-file", "no");
         let _ = self.set_speed(1.0);
         let _ = self.set_reverse(false);
         let _ = self.set_property_str("aid", "auto");
@@ -1439,6 +1440,23 @@ impl MpvPlayer {
             None => self.set_property_str("ab-loop-b", "no")?,
         }
         Ok(())
+    }
+
+    /// Preview loop: with `enabled`, loops `start..end` when either point is set and the whole
+    /// file otherwise (Swift `VideoItem.loopPlayback`); without it, plays through.
+    pub fn set_playback_loop(
+        &self,
+        enabled: bool,
+        start: Option<f64>,
+        end: Option<f64>,
+    ) -> Result<(), MpvError> {
+        let trimmed = start.is_some() || end.is_some();
+        if enabled && trimmed {
+            self.set_ab_loop(start, end)?;
+        } else {
+            self.set_ab_loop(None, None)?;
+        }
+        self.set_property_str("loop-file", if enabled && !trimmed { "inf" } else { "no" })
     }
 
     pub fn set_muted(&self, muted: bool) -> Result<(), MpvError> {

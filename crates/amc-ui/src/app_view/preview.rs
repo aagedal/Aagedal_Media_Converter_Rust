@@ -35,6 +35,7 @@ impl ConverterAppView {
                 .and_then(|v| v.oriented_dimensions());
             let dur = item.metadata.as_ref().and_then(|m| m.duration);
             let trim = item.trim.clone();
+            let loop_playback = item.loop_playback;
             let crop = item.crop.clone();
             let adjustments = item.adjustments.clone();
             let audio_tracks = item
@@ -171,6 +172,7 @@ impl ConverterAppView {
                 preview.set_audio_track_channels(audio_track_channels, cx);
                 preview.set_track_labels(audio_labels, sub_labels, cx);
                 preview.set_has_video(has_video, cx);
+                preview.set_loop_playback(loop_playback);
                 preview.load_item_at(
                     id,
                     &path,
@@ -418,6 +420,7 @@ impl ConverterAppView {
                     .unwrap_or(8) as u8,
                 has_video: q.image_sequence.is_some()
                     || q.metadata.as_ref().is_none_or(|m| m.has_video()),
+                loop_playback: q.loop_playback,
             })
             .collect();
         let playlist_idx_fs = playlist_fs
@@ -434,6 +437,11 @@ impl ConverterAppView {
         let pos_sync_cb: Arc<dyn Fn(QueueItemId, f64) + Send + Sync> =
             Arc::new(move |id, pos_secs| {
                 let _ = pos_tx.send((id, pos_secs));
+            });
+        let (loop_tx, loop_rx) = mpsc::channel::<(QueueItemId, bool)>();
+        let loop_sync_cb: crate::fullscreen_player::LoopSyncCallback =
+            Arc::new(move |id, loop_playback| {
+                let _ = loop_tx.send((id, loop_playback));
             });
         let (vol_tx, vol_rx) = mpsc::channel::<(f64, bool)>();
         let vol_sync_cb: Arc<dyn Fn(f64, bool) + Send + Sync> =
@@ -481,6 +489,17 @@ impl ConverterAppView {
                         if view.selected_item_id == Some(pos_id) {
                             view.mpv_preview.update(cx, |pv, cx| {
                                 pv.seek_absolute(pos_secs, cx);
+                            });
+                        }
+                    });
+                }
+                let loop_changes: Vec<(QueueItemId, bool)> = loop_rx.try_iter().collect();
+                if !loop_changes.is_empty() {
+                    let _ = this.update(cx, |view, cx| {
+                        for (id, loop_playback) in loop_changes {
+                            view.set_item_loop_playback(id, loop_playback, cx);
+                            view.mpv_preview.update(cx, |pv, cx| {
+                                pv.sync_loop_playback(id, loop_playback, cx);
                             });
                         }
                     });
@@ -552,6 +571,7 @@ impl ConverterAppView {
                     sub_tracks,
                 )
                 .with_has_video(has_video_fs)
+                .with_loop_sync(loop_sync_cb)
                 .with_track_labels(audio_track_labels, subtitle_track_labels)
                 .with_audio_track_channels(audio_track_channels_fs, cx)
                 .with_initial_position(handoff_pos_secs);
@@ -589,6 +609,21 @@ impl ConverterAppView {
                 }
             })
         });
+    }
+
+    /// Stores the per-item loop flag toggled in the trim view or the fullscreen player.
+    pub(super) fn set_item_loop_playback(
+        &mut self,
+        item_id: QueueItemId,
+        loop_playback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.find_item_mut(item_id)
+            && item.loop_playback != loop_playback
+        {
+            item.loop_playback = loop_playback;
+            cx.notify();
+        }
     }
 
     pub(super) fn take_item_screenshot(

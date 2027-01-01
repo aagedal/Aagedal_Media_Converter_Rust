@@ -38,6 +38,8 @@ enum FullscreenTrackMenu {
 pub type TrimSyncCallback = Arc<dyn Fn(QueueItemId, TrimPlan) + Send + Sync>;
 pub type PositionSyncCallback = Arc<dyn Fn(QueueItemId, f64) + Send + Sync>;
 pub type VolumeSyncCallback = Arc<dyn Fn(f64, bool) + Send + Sync>;
+/// Reports per-item loop toggles back to the queue.
+pub type LoopSyncCallback = Arc<dyn Fn(QueueItemId, bool) + Send + Sync>;
 
 /// Lightweight playlist entry for stepping through queue/group clips inside Fullscreen Player
 /// (ported from Swift `FullscreenPlayerView.swift`).
@@ -61,6 +63,8 @@ pub struct FullscreenPlaylistItem {
     pub bit_depth: u8,
     /// False for audio-only media (black viewport, no still capture).
     pub has_video: bool,
+    /// Per-item loop flag (Swift `VideoItem.loopPlayback`).
+    pub loop_playback: bool,
 }
 
 pub struct FullscreenPlayerView {
@@ -108,6 +112,7 @@ pub struct FullscreenPlayerView {
     last_drag_target: Option<f64>,
     resume_after_drag: bool,
     loop_enabled: bool,
+    on_loop_changed: Option<LoopSyncCallback>,
     show_audio_meter: bool,
     timecode_mode: TimecodeDisplayMode,
     player: Option<Arc<Mutex<MpvPlayer>>>,
@@ -197,7 +202,6 @@ impl FullscreenPlayerView {
                 if let Err(err) = p.load_file_at(&path, trim.start) {
                     (Some(Arc::new(Mutex::new(p))), Some(err.to_string()))
                 } else {
-                    let _ = p.set_ab_loop(trim.start, trim.end);
                     (Some(Arc::new(Mutex::new(p))), None)
                 }
             }
@@ -260,7 +264,8 @@ impl FullscreenPlayerView {
             pending_scrub: Arc::new(Mutex::new(PendingScrubState::default())),
             last_drag_target: None,
             resume_after_drag: false,
-            loop_enabled: true,
+            loop_enabled: false,
+            on_loop_changed: None,
             show_audio_meter: true,
             timecode_mode: TimecodeDisplayMode::Smpte,
             player,
@@ -726,6 +731,7 @@ impl FullscreenPlayerView {
                         view.pending_playlist_load = false;
                     }
                     if view.auto_next
+                        && !view.loop_enabled
                         && view.playlist.len() > 1
                         && !view.state.paused
                         && view.state.file_loaded
@@ -926,21 +932,37 @@ impl FullscreenPlayerView {
 
     fn toggle_loop(&mut self, cx: &mut Context<Self>) {
         self.loop_enabled = !self.loop_enabled;
+        self.apply_playback_loop();
+        if let Some(slot) = self.playlist.get_mut(self.playlist_index)
+            && slot.item_id == self.item_id
+        {
+            slot.loop_playback = self.loop_enabled;
+        }
+        if let Some(cb) = &self.on_loop_changed {
+            cb(self.item_id, self.loop_enabled);
+        }
+        self.notice = Some(if self.loop_enabled {
+            "Loop: On".into()
+        } else {
+            "Loop: Off".into()
+        });
+        cx.notify();
+    }
+
+    /// Loops the trim range, or the whole file when untrimmed, while the item's loop flag is on.
+    /// A looping item also holds Auto Next (Swift `handlePlaybackDidFinish`).
+    fn apply_playback_loop(&self) {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled && !self.auto_next {
-                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
+            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
         }
-        self.notice = Some(if self.loop_enabled {
-            "Trim Loop: On".into()
-        } else {
-            "Trim Loop: Off".into()
-        });
-        cx.notify();
+    }
+
+    /// Reports loop toggles back to the queue item.
+    pub fn with_loop_sync(mut self, on_loop_changed: LoopSyncCallback) -> Self {
+        self.on_loop_changed = Some(on_loop_changed);
+        self
     }
 
     fn update_timeline_drag(&mut self, rel_frac: f64, cx: &mut Context<Self>) {
@@ -1110,7 +1132,7 @@ impl FullscreenPlayerView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
+                let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
             }
         }
         self
@@ -1125,7 +1147,7 @@ impl FullscreenPlayerView {
                 && let Ok(mut guard) = player.lock()
             {
                 let _ = guard.load_file_at(&self.path, Some(secs));
-                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
+                let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
             }
         }
         self
@@ -1361,6 +1383,14 @@ impl FullscreenPlayerView {
         self.playlist_index = current_index.min(self.playlist.len().saturating_sub(1));
         self.source_timecode = source_timecode;
         self.on_position_sync = on_position_sync;
+        if let Some(entry) = self
+            .playlist
+            .get(self.playlist_index)
+            .filter(|e| e.item_id == self.item_id)
+        {
+            self.loop_enabled = entry.loop_playback;
+            self.apply_playback_loop();
+        }
         cx.notify();
     }
 
@@ -1397,6 +1427,7 @@ impl FullscreenPlayerView {
         }
         if let Some(slot) = self.playlist.get_mut(self.playlist_index) {
             slot.trim = self.trim.clone();
+            slot.loop_playback = self.loop_enabled;
         }
         let entry = self.playlist[next_idx].clone();
         self.playlist_index = next_idx;
@@ -1417,6 +1448,7 @@ impl FullscreenPlayerView {
         self.crop = entry.crop;
         self.adjustments = entry.adjustments.clone();
         self.trim = entry.trim.clone();
+        self.loop_enabled = entry.loop_playback;
         self.audio_track_count = entry.audio_track_count;
         self.audio_track_labels = entry.audio_track_labels;
         self.audio_track_channels = entry.audio_track_channels;
@@ -1447,11 +1479,7 @@ impl FullscreenPlayerView {
             let _ = guard.load_file_at(&self.path, self.trim.start);
             let _ = guard.set_audio_track(None);
             let _ = guard.set_subtitle_track(None);
-            let enable_ab = self.loop_enabled && !self.auto_next;
-            let _ = guard.set_ab_loop(
-                if enable_ab { self.trim.start } else { None },
-                if enable_ab { self.trim.end } else { None },
-            );
+            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
             let eff_adj = self.adjustments.clone().unwrap_or_default();
             guard.apply_media_adjustments(&eff_adj);
         }
@@ -1480,18 +1508,7 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_ab_loop(
-                if self.loop_enabled && !self.auto_next {
-                    self.trim.start
-                } else {
-                    None
-                },
-                if self.loop_enabled && !self.auto_next {
-                    self.trim.end
-                } else {
-                    None
-                },
-            );
+            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
         }
         if let Some(cb) = &self.on_trim_changed {
             cb(self.item_id, self.trim.clone());

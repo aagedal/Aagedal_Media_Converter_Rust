@@ -285,6 +285,11 @@ pub enum MpvPreviewEvent {
         item_id: QueueItemId,
         gain_db: f64,
     },
+    /// The per-item loop flag changed (Swift `VideoItem.loopPlayback`).
+    LoopPlaybackChanged {
+        item_id: QueueItemId,
+        loop_playback: bool,
+    },
 }
 
 /// Renders a compact broadcast multi-channel (1–8 ch) dBFS VU meter with peak-hold ticks.
@@ -763,7 +768,7 @@ impl MpvPreviewView {
             show_spectrum: false,
             show_session_lufs: false,
             show_audio_meter: true,
-            loop_enabled: true,
+            loop_enabled: false,
             timecode_mode: TimecodeDisplayMode::Smpte,
             source_timecode: None,
             chapters: Vec::new(),
@@ -1409,11 +1414,7 @@ impl MpvPreviewView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                if self.loop_enabled {
-                    let _ = guard.set_ab_loop(trim.start, trim.end);
-                } else {
-                    let _ = guard.set_ab_loop(None, None);
-                }
+                let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
             }
         }
 
@@ -1621,26 +1622,49 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled {
-                let _ = guard.set_ab_loop(trim.start, trim.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
+            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
         }
         cx.notify();
     }
 
     fn toggle_loop(&mut self, cx: &mut Context<Self>) {
         self.loop_enabled = !self.loop_enabled;
+        self.apply_playback_loop();
+        if let Some(item_id) = self.active_item_id {
+            cx.emit(MpvPreviewEvent::LoopPlaybackChanged {
+                item_id,
+                loop_playback: self.loop_enabled,
+            });
+        }
+        cx.notify();
+    }
+
+    fn apply_playback_loop(&self) {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled {
-                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
+            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
         }
+    }
+
+    /// Sets the loop flag of the next loaded clip (Swift `VideoItem.loopPlayback`). Call before
+    /// [`Self::load_item_at`].
+    pub fn set_loop_playback(&mut self, loop_playback: bool) {
+        self.loop_enabled = loop_playback;
+    }
+
+    /// Applies a loop change made elsewhere (the fullscreen player) to the loaded clip.
+    pub fn sync_loop_playback(
+        &mut self,
+        item_id: QueueItemId,
+        loop_playback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_item_id != Some(item_id) || self.loop_enabled == loop_playback {
+            return;
+        }
+        self.loop_enabled = loop_playback;
+        self.apply_playback_loop();
         cx.notify();
     }
 
@@ -2054,11 +2078,7 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled {
-                let _ = guard.set_ab_loop(trim.start, trim.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
+            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
         }
         cx.emit(MpvPreviewEvent::TrimChanged { item_id, trim });
         cx.notify();
@@ -2086,11 +2106,10 @@ impl MpvPreviewView {
         let dur = (self.state.duration > 0.0).then_some(self.state.duration);
         let snapped = self.keyframes.snap_trim_lossless(&self.trim, dur);
         self.trim = snapped.clone();
-        if self.loop_enabled
-            && let Some(player) = &self.player
+        if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_ab_loop(snapped.start, snapped.end);
+            let _ = guard.set_playback_loop(self.loop_enabled, snapped.start, snapped.end);
         }
         cx.emit(MpvPreviewEvent::TrimChanged {
             item_id,
