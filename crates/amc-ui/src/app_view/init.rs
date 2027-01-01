@@ -1064,7 +1064,8 @@ impl ConverterAppView {
                                 }
                             }
                             this.persist_last_session();
-                            if auto_encode {
+                            // A cancelled rewrap adds nothing and must not start the queue.
+                            if auto_encode && !added.is_empty() {
                                 this.schedule_auto_encode_after_probe(added, None, cx);
                             }
                             cx.notify();

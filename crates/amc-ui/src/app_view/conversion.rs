@@ -242,7 +242,13 @@ impl ConverterAppView {
                         view.enqueue_paths_then(
                             new_files,
                             move |view, added, cx| {
-                                if auto_convert {
+                                // Re-check at add time: a P2 rewrap can take minutes, and a
+                                // cancelled one adds nothing, which must not start the queue.
+                                if auto_convert
+                                    && !added.is_empty()
+                                    && view.settings.watch_folder_enabled
+                                    && view.settings.watch_folder_auto_convert
+                                {
                                     view.schedule_auto_encode_after_probe(added, None, cx);
                                 }
                             },
