@@ -2730,7 +2730,93 @@ impl SettingsView {
             cx,
         );
 
-        div().flex().flex_col().gap_3().child(capture_card).into_any_element()
+        // Swift parity: Output Folder section with Show / Change / Reset (ScreenCaptureSettingsView.swift:92-128).
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let capture_dir = self.capture_output_dir();
+        let capture_dir_is_custom = self
+            .settings
+            .capture
+            .output_dir
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty());
+        let capture_folder_card = self.section_box(
+            "Output Folder",
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_xs().text_color(muted).child("Capture Output Folder"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(fg)
+                                .child(if capture_dir_is_custom {
+                                    capture_dir.display().to_string()
+                                } else {
+                                    format!("Default ({})", capture_dir.display())
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("s-cap-dir-reveal")
+                                .ghost()
+                                .xsmall()
+                                .label(REVEAL_FOLDER_LABEL)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let dir = this.capture_output_dir();
+                                    this.reveal_folder(&dir, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("s-cap-dir-pick")
+                                .outline()
+                                .xsmall()
+                                .label("Choose…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_folder(
+                                        "Choose Screen Capture Output Folder",
+                                        FolderTarget::Capture,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(capture_dir_is_custom, |el| {
+                            el.child(
+                                Button::new("s-cap-dir-reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Reset to Default")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.capture.output_dir = None;
+                                        this.commit(cx);
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(capture_card)
+            .child(capture_folder_card)
+            .into_any_element()
     }
 
     pub(super) fn export_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {

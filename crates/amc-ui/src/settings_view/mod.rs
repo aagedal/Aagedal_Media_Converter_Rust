@@ -1784,6 +1784,16 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Screen capture output folder, resolving "not set" to the default as the Capture page does.
+    fn capture_output_dir(&self) -> PathBuf {
+        self.settings
+            .capture
+            .output_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(amc_core::default_capture_dir)
+    }
+
     /// Opens `dir` in the platform file manager. A missing folder is created first, as the
     /// app would on first use anyway.
     fn reveal_folder(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
@@ -1809,6 +1819,7 @@ impl SettingsView {
                 .clone()
                 .or_else(|| Some(self.settings.output_dir.clone())),
             FolderTarget::SettingsSync => self.settings.settings_sync_folder.clone(),
+            FolderTarget::Capture => Some(self.capture_output_dir()),
         };
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -1860,6 +1871,9 @@ impl SettingsView {
                         }
                         FolderTarget::SettingsSync => {
                             view.settings.settings_sync_folder = Some(dir);
+                        }
+                        FolderTarget::Capture => {
+                            view.settings.capture.output_dir = Some(dir);
                         }
                     }
                     view.commit(cx);
@@ -1973,6 +1987,7 @@ enum FolderTarget {
     Wav2Vec2Model,
     Screenshot,
     SettingsSync,
+    Capture,
 }
 
 impl Render for SettingsView {
