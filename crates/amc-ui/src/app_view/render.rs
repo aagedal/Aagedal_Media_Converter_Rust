@@ -1687,7 +1687,10 @@ impl Render for ConverterAppView {
                                     .child({
                                         let merge_sc = shortcut_label(ShortcutCommand::ToggleMerge);
                                         let merge_available = merge_clips_state.is_available();
-                                        let merge_on = merge_clips_active;
+                                        // While a clip's metadata loads, the toggle keeps its
+                                        // state and can still be turned off.
+                                        let merge_on = self.merge_clips_enabled;
+                                        let merge_clickable = merge_available || merge_on;
                                         let tip = format!(
                                             "Merge Clips ({merge_sc})\n{}\n{MERGE_CLIPS_HELP}",
                                             merge_clips_state.status_line(self.merge_clips_enabled)
@@ -1705,7 +1708,7 @@ impl Render for ConverterAppView {
                                                     .border(design::HAIRLINE)
                                                     .border_color(design::c_rgba(0x4ade8066))
                                             })
-                                            .when(merge_available, |el| {
+                                            .when(merge_clickable, |el| {
                                                 el.hover(|s| s.bg(design::surface::CAPSULE_HOVER))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
