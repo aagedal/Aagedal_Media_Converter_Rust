@@ -24,7 +24,8 @@ use crate::metadata::MediaMetadata;
 use crate::metadata_edit::{MetadataEdits, TimecodeMode, offset_timecode_by_seconds};
 use crate::mxf_broadcast::StreamCopyEndCut;
 use crate::preset::{
-    AudioOnlyFormat, DnxHrContainer, ExportPreset, HardwareAccel, PresetOptions, ProxyCodec,
+    AudioBitrate, AudioOnlyFormat, DnxHrContainer, ExportPreset, HardwareAccel, PresetOptions,
+    ProxyCodec,
 };
 use crate::subtitle_routing::{SubtitleRoutingConfig, SubtitleTrackRoute, SubtitleTrackSource};
 use crate::subtitles::{
@@ -341,7 +342,12 @@ impl FfmpegCommandBuilder {
     ) -> Result<FfmpegCommand, CommandBuildError> {
         // H.264, H.265 and AV1 keep their own encoder settings; put them in the shared
         // fields so every helper below reads the selected codec's values.
-        let resolved_options = options.resolved_for(preset);
+        let mut resolved_options = options.resolved_for(preset);
+        if preset.custom_slot_index().is_some() {
+            // Custom presets have no audio bitrate setting. When their audio copy is switched
+            // to AAC (for loudness, say), use the bitrate Stream Copy's audio routing uses.
+            resolved_options.to_mut().audio_bitrate = AudioBitrate::K256;
+        }
         let options: &PresetOptions = &resolved_options;
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
         let raw_trimmed_duration = trim.effective_duration(source_duration);
