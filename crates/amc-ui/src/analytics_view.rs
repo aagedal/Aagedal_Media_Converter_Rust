@@ -791,7 +791,11 @@ impl AnalyticsView {
         self.is_running = false;
         self.cancel_flag = None;
         self.running_item = None;
-        if self.generation == run_gen {
+        // The generation changes on every selection change, so also match by clip: leaving
+        // the clip and coming back while the job runs must still show its result.
+        let shown = self.generation == run_gen
+            || run_item.is_some_and(|id| self.results_owner() == Some(id));
+        if shown {
             let mut set = self.take_results();
             apply(&mut set);
             self.put_results(set);
