@@ -428,7 +428,7 @@ impl ConverterAppView {
                 amc_core::format_wall_clock_with_day(
                     start,
                     now_utc_secs(),
-                    crate::capture_view::local_utc_offset_secs(),
+                    &amc_core::local_utc_offset_at,
                 )
             )),
             Ok(None) => None,
@@ -1542,7 +1542,7 @@ impl ConverterAppView {
         amc_core::parse_wall_clock_hhmm_to_delay_secs(
             &raw,
             now,
-            crate::capture_view::local_utc_offset_secs(),
+            &amc_core::local_utc_offset_at,
         )
         .map(|delay| Some((delay, now + delay)))
         .ok_or_else(|| "Enter the start as a 24-hour time, like 14:30.".to_string())

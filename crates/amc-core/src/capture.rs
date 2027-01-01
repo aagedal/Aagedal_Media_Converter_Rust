@@ -1121,23 +1121,34 @@ fn unix_secs_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     (year, m, d, hour, min, sec)
 }
 
-/// Local wall-clock `"HH:MM"` for a UTC epoch, given the local offset east of UTC.
-pub fn format_wall_clock_hhmm(epoch_secs: u64, utc_offset_secs: i64) -> String {
-    let local = (epoch_secs as i64).saturating_add(utc_offset_secs).rem_euclid(86_400);
+/// Seconds since 1970-01-01 00:00 local for a UTC epoch, with the offset in effect then.
+fn local_secs(epoch_secs: u64, utc_offset_at: &dyn Fn(i64) -> i64) -> i64 {
+    let t = epoch_secs as i64;
+    t.saturating_add(utc_offset_at(t))
+}
+
+/// Local wall-clock `"HH:MM"` for a UTC epoch. `utc_offset_at` gives the local offset east
+/// of UTC at an instant (e.g. [`crate::local_utc_offset_at`]).
+pub fn format_wall_clock_hhmm(epoch_secs: u64, utc_offset_at: &dyn Fn(i64) -> i64) -> String {
+    let local = local_secs(epoch_secs, utc_offset_at).rem_euclid(86_400);
     format!("{:02}:{:02}", local / 3600, (local % 3600) / 60)
 }
 
 /// `"HH:MM"` when `epoch_secs` falls on the same local day as `now_epoch_secs`, `"tomorrow
 /// HH:MM"` on the next day, otherwise `"YYYY-MM-DD HH:MM"` (Swift formats non-today starts
-/// with a relative medium date).
-pub fn format_wall_clock_with_day(epoch_secs: u64, now_epoch_secs: u64, utc_offset_secs: i64) -> String {
-    let local_day = |t: u64| ((t as i64).saturating_add(utc_offset_secs)).div_euclid(86_400);
-    let hhmm = format_wall_clock_hhmm(epoch_secs, utc_offset_secs);
+/// with a relative medium date). Each instant uses the offset in effect at it.
+pub fn format_wall_clock_with_day(
+    epoch_secs: u64,
+    now_epoch_secs: u64,
+    utc_offset_at: &dyn Fn(i64) -> i64,
+) -> String {
+    let local_day = |t: u64| local_secs(t, utc_offset_at).div_euclid(86_400);
+    let hhmm = format_wall_clock_hhmm(epoch_secs, utc_offset_at);
     match local_day(epoch_secs) - local_day(now_epoch_secs) {
         0 => hhmm,
         1 => format!("tomorrow {hhmm}"),
         _ => {
-            let local = (epoch_secs as i64).saturating_add(utc_offset_secs).max(0) as u64;
+            let local = local_secs(epoch_secs, utc_offset_at).max(0) as u64;
             let (y, mo, d, _, _, _) = unix_secs_to_utc_parts(local);
             format!("{y:04}-{mo:02}-{d:02} {hhmm}")
         }
@@ -1215,30 +1226,33 @@ impl ScheduledCapture {
     }
 }
 
-/// Parses a 24-hour wall-clock `"HH:MM"` string into a delay in seconds from `now_epoch_secs`
-/// given `utc_offset_secs` (local seconds east of UTC). If the time has already passed today,
-/// schedules for the same clock time tomorrow.
+/// Parses a 24-hour wall-clock `"HH:MM"` string into a delay in seconds from `now_epoch_secs`.
+/// `utc_offset_at` gives the local offset east of UTC at an instant (e.g.
+/// [`crate::local_utc_offset_at`]), so a start across a daylight saving change still fires at
+/// that clock time. If the time has already passed today, schedules for the same clock time
+/// tomorrow.
 pub fn parse_wall_clock_hhmm_to_delay_secs(
     hhmm: &str,
     now_epoch_secs: u64,
-    utc_offset_secs: i64,
+    utc_offset_at: &dyn Fn(i64) -> i64,
 ) -> Option<u64> {
     let trimmed = hhmm.trim();
     let (h_str, m_str) = trimmed.split_once(':')?;
-    let h: u64 = h_str.trim().parse().ok()?;
-    let m: u64 = m_str.trim().parse().ok()?;
-    if h >= 24 || m >= 60 {
+    let h: i64 = h_str.trim().parse().ok()?;
+    let m: i64 = m_str.trim().parse().ok()?;
+    if !(0..24).contains(&h) || !(0..60).contains(&m) {
         return None;
     }
-    let target_tod = h * 3600 + m * 60;
-    let local_now = (now_epoch_secs as i64).saturating_add(utc_offset_secs);
-    let current_tod = local_now.rem_euclid(86_400) as u64;
-    let delay = if target_tod > current_tod {
-        target_tod - current_tod
-    } else {
-        86_400 - current_tod + target_tod
+    let now = now_epoch_secs as i64;
+    let today = local_secs(now_epoch_secs, utc_offset_at).div_euclid(86_400);
+    let start_on = |day: i64| {
+        crate::local_time::local_wall_to_utc(day * 86_400 + h * 3600 + m * 60, utc_offset_at)
     };
-    Some(delay.max(1))
+    let mut start = start_on(today);
+    if start <= now {
+        start = start_on(today + 1);
+    }
+    Some((start - now).max(1) as u64)
 }
 
 /// Ordered, non-overlapping queue of scheduled screen captures with disk persistence.
@@ -1436,17 +1450,53 @@ mod tests {
     fn formats_wall_clock_times_with_day() {
         // 2027-01-01 00:00:00 UTC = 1798761600
         let midnight = 1_798_761_600;
-        assert_eq!(format_wall_clock_hhmm(midnight + 14 * 3600 + 30 * 60, 0), "14:30");
-        assert_eq!(format_wall_clock_hhmm(midnight, 3600), "01:00");
-        assert_eq!(format_wall_clock_hhmm(midnight, -3600), "23:00");
+        let utc = |_| 0;
+        assert_eq!(format_wall_clock_hhmm(midnight + 14 * 3600 + 30 * 60, &utc), "14:30");
+        assert_eq!(format_wall_clock_hhmm(midnight, &|_| 3600), "01:00");
+        assert_eq!(format_wall_clock_hhmm(midnight, &|_| -3600), "23:00");
         let now = midnight + 10 * 3600;
-        assert_eq!(format_wall_clock_with_day(now + 3600, now, 0), "11:00");
-        assert_eq!(format_wall_clock_with_day(now + 86_400, now, 0), "tomorrow 10:00");
-        assert_eq!(format_wall_clock_with_day(now + 3 * 86_400, now, 0), "2027-01-04 10:00");
+        assert_eq!(format_wall_clock_with_day(now + 3600, now, &utc), "11:00");
+        assert_eq!(format_wall_clock_with_day(now + 86_400, now, &utc), "tomorrow 10:00");
+        assert_eq!(format_wall_clock_with_day(now + 3 * 86_400, now, &utc), "2027-01-04 10:00");
         // Local offset moves the day boundary: 23:30 UTC is the next day at UTC+1.
         assert_eq!(
-            format_wall_clock_with_day(midnight + 23 * 3600 + 1800, now, 3600),
+            format_wall_clock_with_day(midnight + 23 * 3600 + 1800, now, &|_| 3600),
             "tomorrow 00:30"
+        );
+        // Across the spring-forward change each instant uses its own offset: 2027-03-28
+        // 07:00 UTC is 09:00 CEST, though it is 23:30 CET when this is shown.
+        let oslo = crate::local_time::tests::oslo_2027;
+        let before_change = 1_806_186_600; // 2027-03-27 22:30 UTC = 23:30 CET
+        assert_eq!(
+            format_wall_clock_with_day(1_806_217_200, before_change, &oslo),
+            "tomorrow 09:00"
+        );
+    }
+
+    #[test]
+    fn wall_clock_start_across_a_dst_change_fires_at_that_clock_time() {
+        let oslo = crate::local_time::tests::oslo_2027;
+        // 2027-03-27 23:30 CET: "09:00" is 09:00 CEST the next morning, 8.5 h away.
+        let before_spring = 1_806_186_600;
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("09:00", before_spring, &oslo),
+            Some(8 * 3600 + 1800)
+        );
+        // Later the same evening is still today.
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("23:45", before_spring, &oslo),
+            Some(900)
+        );
+        // 2027-10-30 23:30 CEST: "09:00" is 09:00 CET, 10.5 h away.
+        let before_autumn = 1_824_931_800; // 2027-10-30 21:30 UTC
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("09:00", before_autumn, &oslo),
+            Some(10 * 3600 + 1800)
+        );
+        // The current minute has passed: the same time tomorrow.
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("10:00", 1_798_797_600, &|_| 0),
+            Some(86_400)
         );
     }
 
@@ -1521,8 +1571,8 @@ mod tests {
         assert!(!req.backend_warnings().is_empty());
 
         // Wall-clock HH:MM parser
-        assert_eq!(parse_wall_clock_hhmm_to_delay_secs("01:30", 3600, 0), Some(1800));
-        assert!(parse_wall_clock_hhmm_to_delay_secs("25:00", 3600, 0).is_none());
+        assert_eq!(parse_wall_clock_hhmm_to_delay_secs("01:30", 3600, &|_| 0), Some(1800));
+        assert!(parse_wall_clock_hhmm_to_delay_secs("25:00", 3600, &|_| 0).is_none());
 
         // ScheduledCaptureQueue disk persistence with settings snapshot
         let dir = tempfile::tempdir().unwrap();

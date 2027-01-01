@@ -769,7 +769,7 @@ pub fn render_queue_card(
                         amc_core::format_wall_clock_with_day(
                             start,
                             now,
-                            crate::capture_view::local_utc_offset_secs(),
+                            &amc_core::local_utc_offset_at,
                         )
                     ),
                     None => "Waiting for the stream to start".to_string(),

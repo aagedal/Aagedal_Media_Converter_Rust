@@ -19,6 +19,7 @@ pub mod group;
 pub mod history;
 pub mod i18n;
 pub mod keyframes;
+pub mod local_time;
 pub mod loudness;
 pub mod marker_export;
 pub mod merge;
@@ -146,6 +147,7 @@ pub use history::{
 };
 pub use i18n::{UiKey, UiLanguage, tr};
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
+pub use local_time::{local_utc_offset_at, local_wall_to_utc};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, LoudnessTimelineSample,
     MediaAnalysisReport, PlaybackLoudnessMeter, PlaybackLoudnessSnapshot, PsnrSummary,
