@@ -869,10 +869,46 @@ impl MergeView {
             self.mode = MergeMode::Reencode;
         }
         self.schedule_clip_visuals(cx);
+        self.probe_clips_without_duration(cx);
         if !self.clips.is_empty() {
             self.seek_sequence(0.0, false, cx);
         }
         cx.notify();
+    }
+
+    /// Probes clips loaded before their metadata was known (a capture or queue item still
+    /// being probed, or a load that waited behind the unsaved-edits prompt), so they don't
+    /// show as one-second clips.
+    fn probe_clips_without_duration(&mut self, cx: &mut Context<Self>) {
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let paths: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .filter(|c| c.source_duration.is_none_or(|d| !d.is_finite() || d <= 0.0))
+            .filter(|c| seen.insert(c.path.clone()))
+            .map(|c| c.path.clone())
+            .collect();
+        for path in paths {
+            let ffprobe = ffprobe.clone();
+            cx.spawn(async move |this, cx| {
+                let probe_path = path.clone();
+                let meta = cx
+                    .background_executor()
+                    .spawn(async move { probe_file(&ffprobe, &probe_path).ok() })
+                    .await;
+                let Some(meta) = meta else {
+                    return;
+                };
+                let probed = MergeClip::from_metadata(Uuid::new_v4(), path.clone(), TrimPlan::default(), Some(&meta));
+                let _ = this.update(cx, |view, cx| {
+                    view.update_clip_metadata_by_path(&path, &probed, cx);
+                });
+            })
+            .detach();
+        }
     }
 
     fn schedule_clip_visuals(&mut self, cx: &mut Context<Self>) {

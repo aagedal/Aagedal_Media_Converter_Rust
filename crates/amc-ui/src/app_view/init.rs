@@ -1074,8 +1074,6 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 CaptureEvent::OpenInTimeline(path) => {
-                    let path_bg = path.clone();
-                    let ffprobe_bg = this.binaries.ffprobe.clone();
                     let bins = this.binaries.clone();
                     let out_dir = this.settings.output_dir.clone();
                     let opts = this.settings.preset_options.clone();
@@ -1084,17 +1082,18 @@ impl ConverterAppView {
                         .and_then(|s| s.to_str())
                         .unwrap_or("ScreenCapture")
                         .to_string();
-                    let clip_initial = MergeClip::from_metadata(
+                    // Unprobed: the editor probes clips without a duration when it loads
+                    // them, which may wait behind its unsaved-edits prompt.
+                    let clip = MergeClip::from_metadata(
                         uuid::Uuid::new_v4(),
                         path.clone(),
                         TrimPlan::default(),
                         None,
                     );
-                    let clip_id = clip_initial.id;
                     this.merge_view.update(cx, |mv, cx| {
                         mv.sync_config(bins, out_dir, opts, cx);
                         mv.load_from_camera_card(
-                            vec![clip_initial],
+                            vec![clip],
                             stem,
                             ExportPreset::H264,
                             amc_core::MergeMode::StreamCopy,
@@ -1104,35 +1103,6 @@ impl ConverterAppView {
                     });
                     this.active_page = ActivePage::Merge;
                     cx.notify();
-
-                    if let Some(ffprobe) = ffprobe_bg {
-                        let path_for_clip = path_bg.clone();
-                        cx.spawn(async move |this, cx| {
-                            let meta = cx
-                                .background_executor()
-                                .spawn(async move { probe_file(&ffprobe, &path_bg).ok() })
-                                .await;
-                            if let Some(meta) = meta {
-                                let probed_clip = MergeClip::from_metadata(
-                                    clip_id,
-                                    path_for_clip.clone(),
-                                    TrimPlan::default(),
-                                    Some(&meta),
-                                );
-                                let _ = this.update(cx, |view, cx| {
-                                    view.merge_view.update(cx, |mv, cx| {
-                                        mv.update_clip_metadata_by_path(
-                                            &path_for_clip,
-                                            &probed_clip,
-                                            cx,
-                                        );
-                                    });
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                    }
                 }
                 CaptureEvent::SettingsChanged(cap_settings) => {
                     this.settings.capture = cap_settings.clone();
