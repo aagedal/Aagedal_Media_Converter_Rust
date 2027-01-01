@@ -7,6 +7,7 @@ use amc_core::{
     format_bitrate, format_duration, format_timecode, suggest_non_silent_trim,
 };
 use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
+use amc_core::{AnalysisPresentation, audio_peak_report_json, loudness_report_json, silence_report_json};
 use amc_media::{
     AnalyticsError, CancelFlag, LoudnessAudioSelector, MediaBinaries, QualityMetricsSelection,
     analyze_audio_peaks_with_options, analyze_audio_phase_with_selector, analyze_bitrate_stream,
@@ -17,7 +18,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -55,6 +56,59 @@ struct AnalyticsResultSet {
     audio_phase_result: Option<AudioPhaseReport>,
     video_events_result: Option<VideoEventReport>,
     scene_cut_thumbnails: Vec<Option<Arc<RenderImage>>>,
+    report_contexts: ReportContexts,
+}
+
+/// What a finished audio analysis measured, for its versioned JSON export (Swift
+/// `AnalyticsExporter`): the file, when, and which programs.
+#[derive(Debug, Clone)]
+struct ReportContext {
+    file_name: String,
+    file_stem: String,
+    timestamp_secs: u64,
+    /// One per measured program (one per loudness card; one for silence and peaks).
+    presentations: Vec<AnalysisPresentation>,
+    /// Silence threshold (dBFS) and minimum duration (s) used for the scan.
+    silence_settings: Option<(f64, f64)>,
+}
+
+impl ReportContext {
+    fn new(path: &Path, presentations: Vec<AnalysisPresentation>) -> Self {
+        let name = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        Self {
+            file_name: name(path.file_name()),
+            file_stem: name(path.file_stem()),
+            timestamp_secs: amc_core::now_utc_secs(),
+            presentations,
+            silence_settings: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReportContexts {
+    loudness: Option<ReportContext>,
+    silence: Option<ReportContext>,
+    peaks: Option<ReportContext>,
+}
+
+/// Which per-analysis JSON report to export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnalysisReportKind {
+    Loudness,
+    Silence,
+    Peaks,
+}
+
+/// The program a selector reads. The default stream is reported as track 0 (the first audio
+/// stream), which is what `[0:a]` and single-stream files use.
+fn selector_presentation(selector: &LoudnessAudioSelector) -> AnalysisPresentation {
+    match selector {
+        LoudnessAudioSelector::Default => AnalysisPresentation::Track(0),
+        LoudnessAudioSelector::StreamIndex(i) => AnalysisPresentation::Track(*i),
+        LoudnessAudioSelector::MonoPair(l, r) => AnalysisPresentation::Stereo([*l, *r]),
+        LoudnessAudioSelector::Surround51(six) => AnalysisPresentation::Surround51(*six),
+    }
 }
 
 impl AnalyticsResultSet {
@@ -327,6 +381,8 @@ pub struct AnalyticsView {
     /// Channel RMS difference that counts as imbalanced (Swift default 6 dB).
     audio_peak_imbalance_threshold: f64,
     audio_peak_result: Option<AudioPeakReport>,
+    /// Export context of the visible Loudness, Silence and Peaks results.
+    report_contexts: ReportContexts,
     audio_phase_result: Option<AudioPhaseReport>,
     /// Analyze pickers for Silence, Peaks and Phase.
     silence_audio: AudioTargetPicker,
@@ -438,6 +494,7 @@ impl AnalyticsView {
             audio_peak_tp_threshold: -1.0,
             audio_peak_imbalance_threshold: 6.0,
             audio_peak_result: None,
+            report_contexts: ReportContexts::default(),
             audio_phase_result: None,
             silence_audio: AudioTargetPicker::defaults(&[], false),
             peak_audio: AudioTargetPicker::defaults(&[], false),
@@ -627,6 +684,7 @@ impl AnalyticsView {
         self.bitrate_encoded_result = None;
         self.bitrate_selected_bucket = None;
         self.audio_peak_result = None;
+        self.report_contexts = ReportContexts::default();
         self.audio_phase_result = None;
         self.video_events_result = None;
         self.scene_cut_thumbnails.clear();
@@ -656,6 +714,7 @@ impl AnalyticsView {
             audio_phase_result: self.audio_phase_result.take(),
             video_events_result: self.video_events_result.take(),
             scene_cut_thumbnails: std::mem::take(&mut self.scene_cut_thumbnails),
+            report_contexts: std::mem::take(&mut self.report_contexts),
         }
     }
 
@@ -673,6 +732,7 @@ impl AnalyticsView {
         self.audio_phase_result = set.audio_phase_result;
         self.video_events_result = set.video_events_result;
         self.scene_cut_thumbnails = set.scene_cut_thumbnails;
+        self.report_contexts = set.report_contexts;
     }
 
     /// Moves the visible results into the cache of the clip they belong to. Call before the
@@ -995,6 +1055,9 @@ impl AnalyticsView {
             programs
         };
         let cfg = LoudnessConfig::for_target(self.target_preset);
+        let report_path = path.clone();
+        let presentations: Vec<AnalysisPresentation> =
+            programs.iter().map(|(_, sel)| selector_presentation(sel)).collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         let run_item = self.results_owner();
@@ -1040,6 +1103,7 @@ impl AnalyticsView {
                         r.loudness_result = reports.first().map(|(_, m)| m.clone());
                         r.loudness_reports = reports;
                         r.loudness_active = 0;
+                        r.report_contexts.loudness = Some(ReportContext::new(&report_path, presentations));
                     }
                 }) {
                     view.notice = notice;
@@ -1075,6 +1139,8 @@ impl AnalyticsView {
         };
         let noise_db = self.silence_noise_db;
         let min_dur = self.silence_min_duration;
+        let mut context = ReportContext::new(&path, vec![selector_presentation(&selector)]);
+        context.silence_settings = Some((noise_db, min_dur));
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         let run_item = self.results_owner();
@@ -1102,6 +1168,8 @@ impl AnalyticsView {
                 if view.finish_job(run_gen, run_item, |r| {
                     if let Some(intervals) = value {
                         r.silence_results = Some(intervals);
+                        context.timestamp_secs = amc_core::now_utc_secs();
+                        r.report_contexts.silence = Some(context);
                     }
                 }) {
                     view.notice = notice;
@@ -1487,6 +1555,7 @@ impl AnalyticsView {
         };
         let peak_th = self.audio_peak_threshold_dbfs;
         let true_peak_th = self.audio_peak_true_peak.then_some(self.audio_peak_tp_threshold);
+        let context = ReportContext::new(&path, vec![selector_presentation(&selector)]);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         let run_item = self.results_owner();
@@ -1516,6 +1585,7 @@ impl AnalyticsView {
                 if view.finish_job(run_gen, run_item, |r| {
                     if let Some(report) = value {
                         r.audio_peak_result = Some(report);
+                        r.report_contexts.peaks = Some(ReportContext { timestamp_secs: amc_core::now_utc_secs(), ..context });
                     }
                 }) {
                     view.notice = notice;
@@ -1687,6 +1757,71 @@ impl AnalyticsView {
             audio_phase: if inc_audio_phase { self.audio_phase_result.clone() } else { None },
             video_events: if inc_video_events { self.video_events_result.clone() } else { None },
         }
+    }
+
+    /// Whether the card has a finished result with its export context.
+    fn can_export_report(&self, kind: AnalysisReportKind) -> bool {
+        match kind {
+            AnalysisReportKind::Loudness => {
+                self.report_contexts.loudness.as_ref().is_some_and(|c| c.presentations.len() == self.loudness_reports.len())
+                    && !self.loudness_reports.is_empty()
+            }
+            AnalysisReportKind::Silence => self.report_contexts.silence.is_some() && self.silence_results.is_some(),
+            AnalysisReportKind::Peaks => self.report_contexts.peaks.is_some() && self.audio_peak_result.is_some(),
+        }
+    }
+
+    /// Saves one analysis as Swift's versioned JSON report (`<file>_loudness.json`,
+    /// `<file>_audio_silence.json`, `<file>_audio_peaks.json`).
+    fn export_analysis_report(&mut self, kind: AnalysisReportKind, cx: &mut Context<Self>) {
+        let contexts = &self.report_contexts;
+        let built = match kind {
+            AnalysisReportKind::Loudness => contexts.loudness.as_ref().map(|c| {
+                let results: Vec<(AnalysisPresentation, &LoudnessMeasurement)> =
+                    c.presentations.iter().copied().zip(self.loudness_reports.iter().map(|(_, m)| m)).collect();
+                (format!("{}_loudness.json", c.file_stem), loudness_report_json(&results, &c.file_name, c.timestamp_secs))
+            }),
+            AnalysisReportKind::Silence => contexts.silence.as_ref().zip(self.silence_results.as_ref()).map(|(c, intervals)| {
+                let (threshold, min_dur) = c.silence_settings.unwrap_or((self.silence_noise_db, self.silence_min_duration));
+                let presentation = c.presentations.first().copied().unwrap_or(AnalysisPresentation::Track(0));
+                (
+                    format!("{}_audio_silence.json", c.file_stem),
+                    silence_report_json(presentation, threshold, min_dur, intervals, &c.file_name, c.timestamp_secs),
+                )
+            }),
+            AnalysisReportKind::Peaks => contexts.peaks.as_ref().zip(self.audio_peak_result.as_ref()).map(|(c, report)| {
+                let presentation = c.presentations.first().copied().unwrap_or(AnalysisPresentation::Track(0));
+                (
+                    format!("{}_audio_peaks.json", c.file_stem),
+                    audio_peak_report_json(report, presentation, self.audio_peak_imbalance_threshold, &c.file_name, c.timestamp_secs),
+                )
+            }),
+        };
+        match built {
+            Some((name, Ok(json))) => self.save_text_export(name, json, cx),
+            Some((_, Err(reason))) => {
+                self.notice = Some(format!("Export failed: {reason}"));
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    fn report_export_button(&self, kind: AnalysisReportKind, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = match kind {
+            AnalysisReportKind::Loudness => "an-report-loudness",
+            AnalysisReportKind::Silence => "an-report-silence",
+            AnalysisReportKind::Peaks => "an-report-peaks",
+        };
+        self.can_export_report(kind).then(|| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .label("Export JSON")
+                .tooltip("Save this analysis as a versioned JSON report")
+                .on_click(cx.listener(move |this, _, _, cx| this.export_analysis_report(kind, cx)))
+                .into_any_element()
+        })
     }
 
     fn save_text_export(&mut self, default_name: String, contents: String, cx: &mut Context<Self>) {
@@ -2269,8 +2404,8 @@ impl AnalyticsView {
             if db <= -119.9 { format!("−∞ {unit}") } else { format!("{db:.1} {unit}") }
         };
         let (intervals, unit) = match tp {
-            Some(t) => (&t.intervals, "dBTP"),
-            None => (&p.clipped_intervals, "dBFS"),
+            Some(t) => (&t.channel_intervals, "dBTP"),
+            None => (&p.channel_intervals, "dBFS"),
         };
         let seek_item = self.selected_item_id;
         div()
@@ -2354,7 +2489,8 @@ impl AnalyticsView {
                         }
                     }))
                     .child(cell(160.0, format!("{} – {}", format_duration(iv.start_secs), format_duration(iv.end_secs)), false))
-                    .child(cell(100.0, level(iv.max_peak_dbfs, unit), false))
+                    .child(cell(120.0, peak_channel_name(iv.channel, count), false))
+                    .child(cell(100.0, level(iv.peak_dbfs, unit), false))
             }))
             .when(intervals.len() > MAX_ROWS, |el| {
                 el.child(
@@ -3282,6 +3418,7 @@ impl Render for AnalyticsView {
                                                     })
                                                 },
                                             )
+                                            .children(self.report_export_button(AnalysisReportKind::Loudness, cx))
                                             .child(
                                                 Button::new("an-run-loudness")
                                                     .primary()
@@ -3633,6 +3770,7 @@ impl Render for AnalyticsView {
                                                         )),
                                                 )
                                             })
+                                            .children(self.report_export_button(AnalysisReportKind::Silence, cx))
                                             .child(
                                                 Button::new("an-run-silence")
                                                     .primary()
@@ -4712,6 +4850,9 @@ impl Render for AnalyticsView {
                                                     .child("Audio Peak & Clipping"),
                                             )
                                             .child(
+                                                div().flex().items_center().gap_1().children(
+                                                    self.report_export_button(AnalysisReportKind::Peaks, cx),
+                                                ).child(
                                                 Button::new("an-run-peak")
                                                     .primary()
                                                     .small()
@@ -4724,7 +4865,7 @@ impl Render for AnalyticsView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.run_audio_peak_analysis(cx);
                                                     })),
-                                            ),
+                                            )),
                                     )
                                     .children(self.render_audio_target_picker(AudioSlot::Peaks, cx))
                                     .child(self.render_peak_controls(cx))
@@ -4776,13 +4917,13 @@ impl Render for AnalyticsView {
                                                     cx,
                                                 ))
                                                 .when_some(p.true_peak.clone(), |row, tp| {
-                                                    let over = !tp.intervals.is_empty();
+                                                    let over = !tp.channel_intervals.is_empty();
                                                     row.child(self.metric_tile(
                                                         "Est. True Peak",
                                                         format!("{:.2} dBTP", tp.max_dbtp),
                                                         format!(
                                                             "{} intervals >= {:.0} dBTP ({} kHz)",
-                                                            tp.intervals.len(),
+                                                            tp.channel_intervals.len(),
                                                             tp.threshold_dbtp,
                                                             tp.measurement_sample_rate / 1000
                                                         ),

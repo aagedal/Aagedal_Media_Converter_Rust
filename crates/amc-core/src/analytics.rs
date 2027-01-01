@@ -391,6 +391,27 @@ pub struct AudioPeakReport {
     /// Estimated true peaks from a 4× oversampled pass, when requested.
     #[serde(default)]
     pub true_peak: Option<AudioTruePeakResult>,
+    /// Windows at or above the threshold, per channel, merged when adjacent (Swift
+    /// `AudioPeakAnalysisResult.intervals`).
+    #[serde(default)]
+    pub channel_intervals: Vec<AudioChannelPeakInterval>,
+    /// End of the last analysis window, in seconds.
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    /// Samples per analysis window (per channel).
+    #[serde(default)]
+    pub window_samples: Option<usize>,
+}
+
+/// A run of analysis windows where one channel's peak met the threshold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioChannelPeakInterval {
+    /// 1-based channel number in the analyzed program.
+    pub channel: usize,
+    pub start_secs: f64,
+    /// End of the last window in the run.
+    pub end_secs: f64,
+    pub peak_dbfs: f64,
 }
 
 /// Whole-track levels of one channel (Swift `AudioPeakAnalysisResult.channels`).
@@ -415,6 +436,12 @@ pub struct AudioTruePeakResult {
     pub channel_peaks_dbtp: Vec<f64>,
     /// Windows at or above the threshold, merged into intervals.
     pub intervals: Vec<AudioPeakInterval>,
+    /// Per-channel runs at or above the threshold (peaks in dBTP).
+    #[serde(default)]
+    pub channel_intervals: Vec<AudioChannelPeakInterval>,
+    /// Source samples per analysis window.
+    #[serde(default)]
+    pub window_source_samples: Option<usize>,
 }
 
 impl AudioTruePeakResult {
@@ -426,6 +453,8 @@ impl AudioTruePeakResult {
             measurement_sample_rate,
             channel_peaks_dbtp: report.channels.iter().map(|c| c.peak_dbfs).collect(),
             intervals: report.clipped_intervals.clone(),
+            channel_intervals: report.channel_intervals.clone(),
+            window_source_samples: report.window_samples.map(|n| n / 4),
         }
     }
 }
@@ -444,6 +473,7 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
     // Per channel: (max window peak, sum of window RMS energy, window count).
     let mut per_channel: std::collections::BTreeMap<usize, (f64, f64, usize)> = Default::default();
     let mut sample_rate: Option<u32> = None;
+    let mut windows: Vec<PeakWindow> = Vec::new();
 
     let flush = |time: &mut Option<f64>,
                  peak: &mut Option<f64>,
@@ -469,6 +499,9 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
             let entry = per_channel.entry(chan).or_insert((f64::NEG_INFINITY, 0.0, 0));
             if let Some(val) = stat.strip_prefix("Peak_level=").and_then(parse_db_value) {
                 entry.0 = entry.0.max(val);
+                if let Some(w) = windows.last_mut() {
+                    w.2.push((chan, val));
+                }
             } else if let Some(val) = stat.strip_prefix("RMS_level=").and_then(parse_db_value) {
                 entry.1 += 10f64.powf(val / 10.0);
                 entry.2 += 1;
@@ -478,6 +511,9 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
             flush(&mut cur_time, &mut cur_peak, &mut cur_rms, &mut samples);
             let tok = rest.split_whitespace().next().unwrap_or("");
             cur_time = tok.parse::<f64>().ok();
+            if let Some(t) = cur_time {
+                windows.push((t, None, Vec::new()));
+            }
             // Audio frame timestamps count samples, so pts / pts_time is the sample rate.
             if sample_rate.is_none()
                 && let Some(t) = cur_time.filter(|t| *t > 0.0)
@@ -489,6 +525,10 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
             {
                 let rate = (pts / t).round();
                 sample_rate = (1.0..=1_000_000.0).contains(&rate).then_some(rate as u32);
+            }
+        } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.Number_of_samples=") {
+            if let Some(w) = windows.last_mut() {
+                w.1 = val.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
             }
         } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.Peak_level=") {
             cur_peak = parse_db_value(val);
@@ -569,6 +609,9 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
             },
         })
         .collect();
+    let (channel_intervals, duration_secs) =
+        channel_peak_intervals(&windows, sample_rate, clip_threshold_dbfs);
+    let window_samples = windows.first().and_then(|w| w.1).map(|n| n.round() as usize);
     let imbalance_db = (channels.len() >= 2 && channels.iter().any(|c| c.rms_dbfs > -119.9)).then(|| {
         let max = channels.iter().map(|c| c.rms_dbfs).fold(f64::NEG_INFINITY, f64::max);
         let min = channels.iter().map(|c| c.rms_dbfs).fold(f64::INFINITY, f64::min);
@@ -589,7 +632,55 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
         imbalance_db,
         sample_rate,
         true_peak: None,
+        channel_intervals,
+        duration_secs,
+        window_samples,
     })
+}
+
+/// One astats window: start time, samples per channel, and (channel, peak) readings.
+type PeakWindow = (f64, Option<f64>, Vec<(usize, f64)>);
+
+/// Merges per-channel windows at or above `threshold` into runs. A window ends at its start
+/// plus its sample count over the rate, or at the next window's start when either is
+/// unknown. Returns the runs (by start, then channel) and the end of the last window.
+fn channel_peak_intervals(
+    windows: &[PeakWindow],
+    sample_rate: Option<u32>,
+    threshold: f64,
+) -> (Vec<AudioChannelPeakInterval>, Option<f64>) {
+    let ends: Vec<f64> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, (start, samples, _))| match (samples, sample_rate) {
+            (Some(n), Some(rate)) if rate > 0 => start + n / f64::from(rate),
+            _ => windows.get(i + 1).map_or(*start, |next| next.0),
+        })
+        .collect();
+    let mut done = Vec::new();
+    let mut open: std::collections::BTreeMap<usize, AudioChannelPeakInterval> = Default::default();
+    for ((start, _, peaks), &end) in windows.iter().zip(&ends) {
+        for &(channel, peak) in peaks {
+            if peak < threshold {
+                done.extend(open.remove(&channel));
+                continue;
+            }
+            match open.get_mut(&channel) {
+                // Adjacent within 1 ms of container rounding: extend the run.
+                Some(run) if (start - run.end_secs).abs() <= 0.001 => {
+                    run.end_secs = end;
+                    run.peak_dbfs = run.peak_dbfs.max(peak);
+                }
+                _ => {
+                    let run = AudioChannelPeakInterval { channel, start_secs: *start, end_secs: end, peak_dbfs: peak };
+                    done.extend(open.insert(channel, run));
+                }
+            }
+        }
+    }
+    done.extend(open.into_values());
+    done.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs).then(a.channel.cmp(&b.channel)));
+    (done, ends.last().copied())
 }
 
 /// Stereo phase correlation interval where phase dropped below threshold (Swift `AudioPhaseAnalysisService.swift`).
@@ -1916,6 +2007,379 @@ fn extract_key_f64(line: &str, key: &str) -> Option<f64> {
     token.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+// ── Per-analysis JSON reports (Swift `AnalyticsExporter` versioned schemas) ─────────────
+
+/// Audio program an analysis measured (Swift `LoudnessPresentation`). Indices are
+/// audio-relative (`0:a:N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnalysisPresentation {
+    /// One whole audio stream.
+    Track(usize),
+    /// Two mono streams as left and right.
+    Stereo([usize; 2]),
+    /// Six mono streams as L, R, C, LFE, Ls, Rs.
+    Surround51([usize; 6]),
+}
+
+impl AnalysisPresentation {
+    pub fn indices(&self) -> Vec<usize> {
+        match self {
+            Self::Track(i) => vec![*i],
+            Self::Stereo(pair) => pair.to_vec(),
+            Self::Surround51(six) => six.to_vec(),
+        }
+    }
+
+    pub fn is_grouped(&self) -> bool {
+        !matches!(self, Self::Track(_))
+    }
+
+    /// `{type, audioRelativeTrackIndices, channelOrder}`, plus `channelLayout` for the peak and
+    /// silence reports.
+    fn context_json(&self, with_layout: bool) -> Value {
+        let (kind, layout, order): (&str, &str, &[&str]) = match self {
+            Self::Track(_) => ("track", "source_track_layout", &["all_source_track_channels_in_decoded_order"]),
+            Self::Stereo(_) => ("stereo", "stereo", &["FL", "FR"]),
+            Self::Surround51(_) => ("surround51", "5.1(side)", &["FL", "FR", "FC", "LFE", "SL", "SR"]),
+        };
+        let mut v = serde_json::json!({
+            "type": kind,
+            "audioRelativeTrackIndices": self.indices(),
+            "channelOrder": order,
+        });
+        if with_layout {
+            v["channelLayout"] = layout.into();
+        }
+        v
+    }
+
+    /// Swift's synthesized enum coding, used inside `result` of the silence report.
+    fn swift_enum_json(&self) -> Value {
+        match self {
+            Self::Track(i) => serde_json::json!({ "track": { "_0": i } }),
+            Self::Stereo([l, r]) => serde_json::json!({ "stereo": { "left": l, "right": r } }),
+            Self::Surround51(six) => serde_json::json!({ "surround51": { "_0": six } }),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        let indices = self.indices();
+        let mut unique = indices.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        unique.len() == indices.len()
+    }
+}
+
+/// `2027-01-01T12:00:00Z`, as Swift's `.iso8601` date encoding.
+pub fn format_utc_iso8601(secs: u64) -> String {
+    let base = crate::history::format_utc_timestamp(secs);
+    let (date, hours_mins) = base.split_once(' ').unwrap_or((base.as_str(), "00:00"));
+    format!("{date}T{hours_mins}:{:02}Z", secs % 60)
+}
+
+/// Rebuilds objects with sorted keys (Swift exports use `.sortedKeys`).
+fn sorted_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(entries.into_iter().map(|(k, v)| (k, sorted_json(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sorted_json).collect()),
+        other => other,
+    }
+}
+
+fn finish_report(report: Value) -> Result<String, String> {
+    serde_json::to_string_pretty(&sorted_json(report)).map_err(|e| e.to_string())
+}
+
+fn finite_or_null(value: Option<f64>) -> Value {
+    value.filter(|v| v.is_finite()).map_or(Value::Null, Value::from)
+}
+
+/// Peak levels: the parser's -120 dB floor is digital silence, written as `"-Infinity"`.
+fn level_json(db: f64) -> Value {
+    if db <= -120.0 || db == f64::NEG_INFINITY {
+        "-Infinity".into()
+    } else if db.is_finite() {
+        db.into()
+    } else {
+        "Infinity".into()
+    }
+}
+
+/// Whole-program loudness report, schema version 1 (Swift `loudnessJSON`). One entry per
+/// measured program, with every 100 ms reading.
+pub fn loudness_report_json(
+    results: &[(AnalysisPresentation, &LoudnessMeasurement)],
+    source_file_name: &str,
+    timestamp_secs: u64,
+) -> Result<String, String> {
+    let invalid = || "Invalid loudness report.".to_string();
+    let mut seen = Vec::new();
+    for (presentation, _) in results {
+        if !presentation.is_valid() || seen.contains(presentation) {
+            return Err(invalid());
+        }
+        seen.push(*presentation);
+    }
+    if results.is_empty() {
+        return Err(invalid());
+    }
+    let mut measurements = Vec::with_capacity(results.len());
+    for (presentation, m) in results {
+        let mut previous: Option<f64> = None;
+        let mut samples = Vec::with_capacity(m.readings.len());
+        for r in &m.readings {
+            if !r.seconds.is_finite() || r.seconds < 0.0 || previous.is_some_and(|p| r.seconds <= p) {
+                return Err(invalid());
+            }
+            previous = Some(r.seconds);
+            samples.push(serde_json::json!({
+                "seconds": r.seconds,
+                "momentaryLUFS": finite_or_null(r.momentary_lufs),
+                "shortTermLUFS": finite_or_null(r.short_term_lufs),
+                "peakDBFS": finite_or_null(r.peak_dbfs),
+                "rmsDBFS": finite_or_null(r.rms_dbfs),
+            }));
+        }
+        // loudnorm reports -inf for programs entirely below the gate.
+        let integrated = if m.input_i.is_finite() { m.input_i } else { -70.0 };
+        let range = if m.input_lra.is_finite() { m.input_lra.max(0.0) } else { 0.0 };
+        measurements.push(serde_json::json!({
+            "presentation": presentation.context_json(false),
+            "integratedLUFS": integrated,
+            "loudnessRangeLU": range,
+            "maximumTruePeakDBTP": finite_or_null(Some(m.input_tp)),
+            "samples": samples,
+        }));
+    }
+    finish_report(serde_json::json!({
+        "schemaVersion": 1,
+        "analysis": "whole_program_loudness",
+        "sourceFileName": source_file_name,
+        "timestamp": format_utc_iso8601(timestamp_secs),
+        "semantics": {
+            "scope": "complete_selected_file_independent_of_volume_mute_and_conversion_trims",
+            "trackIndexing": "zero_based_audio_relative_matching_0:a:index",
+            "timeline": "seconds_relative_to_selected_audio_presentation_start",
+            "integrated": "gated_whole_program_LUFS_not_average_of_timeline_readings",
+            "belowGate": "integrated_LUFS_at_or_below_minus70_means_below_gate",
+            "loudnessRange": "LU_not_considered_stable_for_programs_shorter_than_one_minute",
+            "maximumTruePeak": "dBTP_across_all_selected_channels_null_when_unavailable",
+            "truePeakMethod": "FFmpeg_loudnorm_measured_input_true_peak_no_certification",
+            "windowing": "100_ms_readings_momentary_400_ms_short_term_3_s",
+            "levels": "unweighted_sample_peak_and_RMS_dBFS_across_selected_channels_per_window",
+            "unavailableReading": "null_means_below_gate_silence_or_incomplete_window_not_zero",
+            "samples": "full_resolution_measurements_without_chart_decimation",
+        },
+        "results": measurements,
+    }))
+}
+
+/// Silence report, schema version 1 (Swift `silenceJSON`). Intervals without a reported end
+/// are left out.
+pub fn silence_report_json(
+    presentation: AnalysisPresentation,
+    threshold_dbfs: f64,
+    minimum_duration_secs: f64,
+    intervals: &[SilenceInterval],
+    source_file_name: &str,
+    timestamp_secs: u64,
+) -> Result<String, String> {
+    let invalid = || "Invalid silence report.".to_string();
+    if !presentation.is_valid()
+        || !threshold_dbfs.is_finite()
+        || !(-120.0..=0.0).contains(&threshold_dbfs)
+        || !minimum_duration_secs.is_finite()
+        || minimum_duration_secs <= 0.0
+    {
+        return Err(invalid());
+    }
+    let mut previous_end = 0.0f64;
+    let mut out = Vec::with_capacity(intervals.len());
+    for iv in intervals {
+        let Some(end) = iv.end else { continue };
+        let start = iv.start.max(0.0);
+        if !start.is_finite() || !end.is_finite() || end <= start || start < previous_end {
+            return Err(invalid());
+        }
+        previous_end = end;
+        out.push(serde_json::json!({ "start": start, "end": end, "duration": end - start }));
+    }
+    finish_report(serde_json::json!({
+        "schemaVersion": 1,
+        "analysis": "source_sample_silence",
+        "sourceFileName": source_file_name,
+        "timestamp": format_utc_iso8601(timestamp_secs),
+        "presentation": presentation.context_json(true),
+        "semantics": {
+            "trackIndexing": "zero_based_audio_relative_matching_0:a:index",
+            "timeUnit": "seconds",
+            "timeline": "file_relative_including_initial_audio_offset",
+            "thresholdUnit": "dBFS",
+            "measurement": "absolute_decoded_source_sample_amplitude_not_rms_loudness_or_true_peak",
+            "thresholdComparison": "strictly_less_than",
+            "channelAggregation": "all_selected_channels_below_threshold_together",
+            "minimumDuration": "continuous_silence_required_before_reporting_interval",
+            "intervalBoundaries": "detected_silence_start_and_end_including_filter_reported_end_of_audio",
+            "intervalDuration": "end_minus_start_seconds",
+            "absentAudio": "initial_audio_offset_is_not_synthesized_silence",
+            "emptyIntervals": "complete_analysis_found_no_qualifying_silence",
+            "scope": "complete_selected_source_presentation_independent_of_volume_mute_and_conversion_trims",
+        },
+        "result": {
+            "presentation": presentation.swift_enum_json(),
+            "settings": { "thresholdDBFS": threshold_dbfs, "minimumDuration": minimum_duration_secs },
+            "intervals": out,
+        },
+    }))
+}
+
+/// Sample peak and channel balance report (Swift `audioPeakJSON`): schema version 1 for one
+/// track, 2 for a mono pair or 5.1 group, 3 when estimated true peaks were measured.
+pub fn audio_peak_report_json(
+    report: &AudioPeakReport,
+    presentation: AnalysisPresentation,
+    imbalance_threshold_db: f64,
+    source_file_name: &str,
+    timestamp_secs: u64,
+) -> Result<String, String> {
+    let invalid = || "Invalid audio peak report or presentation.".to_string();
+    let grouped = presentation.is_grouped();
+    let channel_ids: Vec<usize> = report.channels.iter().map(|c| c.channel).collect();
+    let expected: Vec<usize> = (1..=report.channels.len()).collect();
+    let valid_count = match presentation {
+        AnalysisPresentation::Track(_) => !report.channels.is_empty(),
+        AnalysisPresentation::Stereo(_) => report.channels.len() == 2,
+        AnalysisPresentation::Surround51(_) => report.channels.len() == 6,
+    };
+    let duration = report.duration_secs.filter(|d| d.is_finite() && *d > 0.0);
+    if !presentation.is_valid()
+        || !valid_count
+        || channel_ids != expected
+        || duration.is_none()
+        || !report.clip_threshold_dbfs.is_finite()
+        || !imbalance_threshold_db.is_finite()
+    {
+        return Err(invalid());
+    }
+    let duration = duration.unwrap_or_default();
+    let interval_json = |iv: &AudioChannelPeakInterval, key: &str| {
+        let mut v = serde_json::json!({
+            "start": iv.start_secs,
+            "end": iv.end_secs.min(duration),
+            "channel": iv.channel,
+        });
+        v[key] = iv.peak_dbfs.into();
+        v
+    };
+    let intervals: Vec<Value> = report
+        .channel_intervals
+        .iter()
+        .filter(|iv| iv.end_secs > iv.start_secs && iv.peak_dbfs.is_finite())
+        .map(|iv| interval_json(iv, "peakDBFS"))
+        .collect();
+    let channels: Vec<Value> = report
+        .channels
+        .iter()
+        .map(|c| serde_json::json!({
+            "channel": c.channel,
+            "peakDBFS": level_json(c.peak_dbfs),
+            "rmsDBFS": level_json(c.rms_dbfs),
+        }))
+        .collect();
+    let mut settings = serde_json::json!({
+        "thresholdDBFS": report.clip_threshold_dbfs,
+        "imbalanceThresholdDB": imbalance_threshold_db,
+    });
+    let mut result = serde_json::json!({
+        "settings": Value::Null,
+        "intervals": intervals,
+        "channels": channels,
+        "duration": duration,
+    });
+    if let Some(diff) = report.imbalance_db {
+        // A silent channel next to an active one is an infinite difference in Swift.
+        let silent = report.channels.iter().any(|c| c.rms_dbfs <= -120.0);
+        result["imbalanceDB"] = if silent { "Infinity".into() } else { diff.into() };
+    }
+    if let Some(tp) = &report.true_peak {
+        settings["truePeakThresholdDBTP"] = tp.threshold_dbtp.into();
+        let tp_channels: Vec<Value> = tp
+            .channel_peaks_dbtp
+            .iter()
+            .enumerate()
+            .map(|(i, db)| serde_json::json!({ "channel": i + 1, "peakDBTP": level_json(*db) }))
+            .collect();
+        let tp_intervals: Vec<Value> = tp
+            .channel_intervals
+            .iter()
+            .filter(|iv| iv.end_secs > iv.start_secs && iv.peak_dbfs.is_finite())
+            .map(|iv| interval_json(iv, "peakDBTP"))
+            .collect();
+        result["truePeaks"] = serde_json::json!({
+            "thresholdDBTP": tp.threshold_dbtp,
+            "sourceSampleRate": tp.measurement_sample_rate / 4,
+            "measurementSampleRate": tp.measurement_sample_rate,
+            "windowSourceSamples": finite_or_null(tp.window_source_samples.map(|n| n as f64)),
+            "method": "estimated_4x_libswresample_swr_filter64_cutoff0.97_no_certification",
+            "channels": tp_channels,
+            "intervals": tp_intervals,
+        });
+    }
+    result["settings"] = settings;
+
+    let true_peaks = report.true_peak.is_some();
+    let mut semantics = serde_json::json!({
+        "channelNumbering": if grouped { "one_based_presentation_channel_order" } else { "one_based_decoded_order" },
+        "trackIndexing": "zero_based_audio_relative_matching_0:a:index",
+        "timeUnit": "seconds",
+        "timeline": "file_relative_including_initial_audio_offset",
+        "duration": "end_of_decoded_audio_on_file_timeline",
+        "peakUnit": "dBFS",
+        "peakMeasurement": "source_sample_peak_not_intersample_true_peak",
+        "windowSamples": finite_or_null(report.window_samples.map(|n| n as f64)),
+        "intervalBoundaries": "analysis_windows_merged_per_channel_when_adjacent",
+        "thresholdComparison": "greater_than_or_equal",
+        "rmsMeasurement": if grouped {
+            "unweighted_whole_presentation_sample_weighted_energy"
+        } else {
+            "unweighted_whole_track_sample_weighted_energy"
+        },
+        "imbalanceUnit": "dB",
+        "imbalanceMeasurement": "maximum_minus_minimum_channel_rms",
+        "unavailableImbalance": "omitted_for_mono_or_entirely_silent_audio",
+        "negativeInfinity": "-Infinity_means_digital_silence",
+        "positiveInfinity": "Infinity_means_silent_and_active_channels",
+        "scope": if grouped {
+            "complete_selected_source_presentation_independent_of_volume_mute_and_conversion_trims"
+        } else {
+            "complete_selected_source_track_independent_of_volume_mute_and_conversion_trims"
+        },
+    });
+    if true_peaks {
+        semantics["truePeakUnit"] = "dBTP".into();
+        semantics["truePeakMeasurement"] =
+            "estimated_continuous_4x_interpolation_zero_extended_edges_not_certified_BS1770".into();
+    }
+    let mut out = serde_json::json!({
+        "schemaVersion": if true_peaks { 3 } else if grouped { 2 } else { 1 },
+        "analysis": "source_sample_peaks_and_channel_balance",
+        "sourceFileName": source_file_name,
+        "timestamp": format_utc_iso8601(timestamp_secs),
+        "presentation": presentation.context_json(true),
+        "semantics": semantics,
+        "result": result,
+    });
+    if let AnalysisPresentation::Track(i) = presentation {
+        out["audioRelativeTrackIndex"] = i.into();
+    }
+    finish_report(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2297,6 +2761,155 @@ lavfi.astats.Overall.RMS_level=-20.0
         let report = parse_audio_peak_output(mono, -1.0).unwrap();
         assert_eq!(report.imbalance_db, None, "one channel has nothing to compare");
         assert_eq!(report.sample_rate, None, "no timestamp after zero");
+    }
+
+    #[test]
+    fn audio_peak_parser_merges_adjacent_windows_per_channel() {
+        let out = "frame:0    pts:0       pts_time:0
+lavfi.astats.1.Peak_level=-0.5
+lavfi.astats.2.Peak_level=-9.0
+lavfi.astats.Overall.Number_of_samples=12000.000000
+lavfi.astats.Overall.Peak_level=-0.5
+frame:1    pts:12000   pts_time:0.25
+lavfi.astats.1.Peak_level=-0.2
+lavfi.astats.2.Peak_level=-0.8
+lavfi.astats.Overall.Number_of_samples=12000.000000
+lavfi.astats.Overall.Peak_level=-0.2
+frame:2    pts:24000   pts_time:0.5
+lavfi.astats.1.Peak_level=-6.0
+lavfi.astats.2.Peak_level=-0.9
+lavfi.astats.Overall.Number_of_samples=4800.000000
+lavfi.astats.Overall.Peak_level=-0.9
+";
+        let report = parse_audio_peak_output(out, -1.0).unwrap();
+        assert_eq!(report.window_samples, Some(12_000));
+        assert!((report.duration_secs.unwrap() - 0.6).abs() < 1e-9, "short last window");
+        let runs: Vec<(usize, f64, f64, f64)> = report
+            .channel_intervals
+            .iter()
+            .map(|iv| (iv.channel, iv.start_secs, iv.end_secs, iv.peak_dbfs))
+            .collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], (1, 0.0, 0.5, -0.2), "channel 1 over for two windows");
+        assert_eq!(runs[1].0, 2);
+        assert_eq!((runs[1].1, runs[1].3), (0.25, -0.8));
+        assert!((runs[1].2 - 0.6).abs() < 1e-9);
+    }
+
+    fn peak_report_fixture(channels: usize) -> AudioPeakReport {
+        AudioPeakReport {
+            clip_threshold_dbfs: -1.0,
+            channels: (1..=channels)
+                .map(|channel| AudioChannelLevel { channel, peak_dbfs: -0.5, rms_dbfs: if channel == 2 { -120.0 } else { -20.0 } })
+                .collect(),
+            imbalance_db: (channels > 1).then_some(100.0),
+            channel_intervals: vec![AudioChannelPeakInterval { channel: 1, start_secs: 0.0, end_secs: 0.25, peak_dbfs: -0.5 }],
+            duration_secs: Some(0.6),
+            window_samples: Some(12_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn peak_report_json_follows_swift_schema_versions() {
+        let report = peak_report_fixture(1);
+        let json = audio_peak_report_json(&report, AnalysisPresentation::Track(2), 6.0, "a.wav", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 1);
+        assert_eq!(v["analysis"], "source_sample_peaks_and_channel_balance");
+        assert_eq!(v["audioRelativeTrackIndex"], 2);
+        assert_eq!(v["timestamp"], "1970-01-01T00:00:00Z");
+        assert_eq!(v["presentation"]["type"], "track");
+        assert_eq!(v["presentation"]["channelLayout"], "source_track_layout");
+        assert_eq!(v["result"]["settings"]["thresholdDBFS"], -1.0);
+        assert!(v["result"]["settings"].get("truePeakThresholdDBTP").is_none());
+        assert!(v["result"].get("imbalanceDB").is_none(), "mono has no channel difference");
+        assert_eq!(v["result"]["intervals"][0]["peakDBFS"], -0.5);
+        assert_eq!(v["result"]["duration"], 0.6);
+        assert_eq!(v["semantics"]["windowSamples"], 12000.0);
+        assert!(v["semantics"].get("truePeakUnit").is_none());
+        // Keys come out sorted, as Swift's `.sortedKeys`.
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+
+        let mut stereo = peak_report_fixture(2);
+        let json = audio_peak_report_json(&stereo, AnalysisPresentation::Stereo([0, 1]), 6.0, "a.wav", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 2);
+        assert!(v.get("audioRelativeTrackIndex").is_none());
+        assert_eq!(v["presentation"]["channelOrder"], serde_json::json!(["FL", "FR"]));
+        assert_eq!(v["result"]["channels"][1]["rmsDBFS"], "-Infinity");
+        assert_eq!(v["result"]["imbalanceDB"], "Infinity");
+
+        stereo.true_peak = Some(AudioTruePeakResult {
+            threshold_dbtp: -1.0,
+            max_dbtp: 0.4,
+            measurement_sample_rate: 192_000,
+            channel_peaks_dbtp: vec![0.4, -120.0],
+            intervals: Vec::new(),
+            channel_intervals: vec![AudioChannelPeakInterval { channel: 1, start_secs: 0.0, end_secs: 0.25, peak_dbfs: 0.4 }],
+            window_source_samples: Some(12_000),
+        });
+        let json = audio_peak_report_json(&stereo, AnalysisPresentation::Stereo([0, 1]), 6.0, "a.wav", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 3);
+        assert_eq!(v["result"]["settings"]["truePeakThresholdDBTP"], -1.0);
+        assert_eq!(v["result"]["truePeaks"]["sourceSampleRate"], 48_000);
+        assert_eq!(v["result"]["truePeaks"]["channels"][1]["peakDBTP"], "-Infinity");
+        assert_eq!(v["result"]["truePeaks"]["intervals"][0]["peakDBTP"], 0.4);
+        assert_eq!(v["semantics"]["truePeakUnit"], "dBTP");
+
+        // A stereo presentation needs two channels, and a report needs a duration.
+        assert!(audio_peak_report_json(&report, AnalysisPresentation::Stereo([0, 1]), 6.0, "a", 0).is_err());
+        let no_duration = AudioPeakReport { duration_secs: None, ..peak_report_fixture(1) };
+        assert!(audio_peak_report_json(&no_duration, AnalysisPresentation::Track(0), 6.0, "a", 0).is_err());
+    }
+
+    #[test]
+    fn loudness_and_silence_reports_follow_swift_schema() {
+        use crate::loudness::LoudnessReading;
+        let m = LoudnessMeasurement {
+            input_i: -23.0,
+            input_tp: f64::NEG_INFINITY,
+            input_lra: 4.0,
+            input_thresh: -33.0,
+            target_offset: 0.0,
+            timeline: Vec::new(),
+            levels: Vec::new(),
+            readings: vec![
+                LoudnessReading { seconds: 0.0, momentary_lufs: None, short_term_lufs: None, peak_dbfs: Some(-6.0), rms_dbfs: Some(-9.0) },
+                LoudnessReading { seconds: 0.1, momentary_lufs: Some(-20.0), short_term_lufs: None, peak_dbfs: None, rms_dbfs: None },
+            ],
+        };
+        let surround = AnalysisPresentation::Surround51([0, 1, 2, 3, 4, 5]);
+        let json = loudness_report_json(&[(AnalysisPresentation::Track(0), &m), (surround, &m)], "a.mov", 86_461).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 1);
+        assert_eq!(v["analysis"], "whole_program_loudness");
+        assert_eq!(v["timestamp"], "1970-01-02T00:01:01Z");
+        assert_eq!(v["results"].as_array().unwrap().len(), 2);
+        assert_eq!(v["results"][0]["maximumTruePeakDBTP"], Value::Null);
+        assert_eq!(v["results"][0]["samples"][0]["momentaryLUFS"], Value::Null);
+        assert_eq!(v["results"][0]["samples"][1]["momentaryLUFS"], -20.0);
+        assert_eq!(v["results"][1]["presentation"]["type"], "surround51");
+        assert!(v["results"][1]["presentation"].get("channelLayout").is_none());
+        assert!(loudness_report_json(&[(AnalysisPresentation::Track(0), &m), (AnalysisPresentation::Track(0), &m)], "a", 0).is_err(), "duplicate programs");
+        assert!(loudness_report_json(&[(AnalysisPresentation::Stereo([1, 1]), &m)], "a", 0).is_err(), "repeated track");
+
+        let intervals = vec![
+            SilenceInterval { start: 1.0, end: Some(2.5), duration: Some(1.5) },
+            SilenceInterval { start: 5.0, end: None, duration: None },
+        ];
+        let json = silence_report_json(AnalysisPresentation::Stereo([2, 3]), -50.0, 1.0, &intervals, "a.mov", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["analysis"], "source_sample_silence");
+        assert_eq!(v["presentation"]["channelLayout"], "stereo");
+        assert_eq!(v["result"]["presentation"], serde_json::json!({ "stereo": { "left": 2, "right": 3 } }));
+        assert_eq!(v["result"]["settings"]["thresholdDBFS"], -50.0);
+        assert_eq!(v["result"]["intervals"].as_array().unwrap().len(), 1, "open interval left out");
+        assert_eq!(v["result"]["intervals"][0]["duration"], 1.5);
     }
 
     #[test]

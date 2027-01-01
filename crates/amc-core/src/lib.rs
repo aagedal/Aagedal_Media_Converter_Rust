@@ -57,6 +57,10 @@ pub use analytics::{
     automatic_bitrate_window, bitrate_window_choices,
 };
 pub use analytics::{
+    AnalysisPresentation, AudioChannelPeakInterval, audio_peak_report_json, format_utc_iso8601,
+    loudness_report_json, silence_report_json,
+};
+pub use analytics::{
     QualityComparison, QualitySourceRange, QualityTiming, VmafModel, canonical_vmaf_model_key,
     quality_timing_warnings,
 };
@@ -152,7 +156,10 @@ pub use loudness::{
     parse_ssimulacra2_score, parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr,
     suggest_non_silent_trim, summarize_ssimulacra2_scores,
 };
-pub use loudness::{AudioLevelSample, downsample_audio_levels, parse_astats_level_log};
+pub use loudness::{
+    AudioLevelSample, LoudnessReading, downsample_audio_levels, parse_astats_level_log,
+    parse_loudness_readings,
+};
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
     format_edl_timecode, non_overwriting_cuts_edl_path,

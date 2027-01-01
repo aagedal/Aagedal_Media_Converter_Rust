@@ -220,6 +220,21 @@ pub struct LoudnessMeasurement {
     /// Sample peak and RMS over time ("Audio levels over time"), downsampled for charts.
     #[serde(default)]
     pub levels: Vec<AudioLevelSample>,
+    /// Every 100 ms reading of the pass, for report exports. Not persisted.
+    #[serde(skip)]
+    pub readings: Vec<LoudnessReading>,
+}
+
+/// One 100 ms reading of the loudness pass at full resolution (Swift `LoudnessSample`).
+/// `None` means below the -70 LUFS gate, silence, or an incomplete window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoudnessReading {
+    /// Start of the 100 ms window, relative to the measured audio's start.
+    pub seconds: f64,
+    pub momentary_lufs: Option<f64>,
+    pub short_term_lufs: Option<f64>,
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
 }
 
 impl LoudnessMeasurement {
@@ -487,6 +502,7 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
         target_offset: parse_ffmpeg_float(val.get("target_offset")?)?,
         timeline: Vec::new(),
         levels: Vec::new(),
+        readings: Vec::new(),
     })
 }
 
@@ -494,6 +510,36 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
 /// (`frame:N pts:P pts_time:T` followed by `lavfi.astats.Overall.Peak_level=…` and
 /// `RMS_level=…` lines) into per-window levels, then downsamples them to `max_points`.
 pub fn parse_astats_level_log(stderr: &str, max_points: usize) -> Vec<AudioLevelSample> {
+    downsample_audio_levels(&astats_level_windows(stderr), max_points)
+}
+
+/// Pairs the ebur128 frame log (`t: … M:… S:…`, one line per 100 ms frame) with the astats
+/// level frames of the same pass, in order, into full-resolution readings. Momentary and
+/// short-term values at or below -70 LUFS become `None`, as in Swift.
+pub fn parse_loudness_readings(stderr: &str) -> Vec<LoudnessReading> {
+    let gated = |v: Option<f64>| v.filter(|v| *v > -70.0);
+    let loudness: Vec<(Option<f64>, Option<f64>)> = stderr
+        .lines()
+        .filter(|line| line.contains("TARGET:") && line.contains(" t:"))
+        .map(|line| (gated(extract_ebur128_field(line, "M:")), gated(extract_ebur128_field(line, "S:"))))
+        .collect();
+    astats_level_windows(stderr)
+        .into_iter()
+        .enumerate()
+        .map(|(i, level)| {
+            let (momentary_lufs, short_term_lufs) = loudness.get(i).copied().unwrap_or((None, None));
+            LoudnessReading {
+                seconds: level.time_secs,
+                momentary_lufs,
+                short_term_lufs,
+                peak_dbfs: level.peak_dbfs,
+                rms_dbfs: level.rms_dbfs,
+            }
+        })
+        .collect()
+}
+
+fn astats_level_windows(stderr: &str) -> Vec<AudioLevelSample> {
     fn value_after(line: &str, key: &str) -> Option<f64> {
         let idx = line.find(key)?;
         let tok = line[idx + key.len()..].split_whitespace().next()?;
@@ -516,7 +562,7 @@ pub fn parse_astats_level_log(stderr: &str, max_points: usize) -> Vec<AudioLevel
         }
     }
     raw.extend(current);
-    downsample_audio_levels(&raw, max_points)
+    raw
 }
 
 /// Reduces level samples to at most `max_points` buckets: the loudest sample peak and the
@@ -1408,6 +1454,32 @@ mod tests {
         let vmaf = parse_vmaf_json_frames(vmaf_json);
         assert_eq!(vmaf.len(), 2);
         assert!((vmaf[1].1 - 88.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loudness_readings_pair_ebur128_frames_with_levels() {
+        let log = "\
+[Parsed_ebur128_2 @ 0x1] t: 0.0999773  TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS
+[Parsed_ametadata_4 @ 0x2] frame:0    pts:0       pts_time:0
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-6.000000
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-9.000000
+[Parsed_ebur128_2 @ 0x1] t: 0.199977   TARGET:-23 LUFS    M:-18.5 S:-69.0     I: -18.5 LUFS
+[Parsed_ametadata_4 @ 0x2] frame:1    pts:4800    pts_time:0.1
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-5.000000
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-8.000000
+[Parsed_ametadata_4 @ 0x2] frame:2    pts:9600    pts_time:0.2
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-inf
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-inf
+";
+        let readings = parse_loudness_readings(log);
+        assert_eq!(readings.len(), 3);
+        assert_eq!(readings[0].momentary_lufs, None, "below the gate");
+        assert_eq!(readings[0].peak_dbfs, Some(-6.0));
+        assert_eq!(readings[1].seconds, 0.1);
+        assert_eq!(readings[1].momentary_lufs, Some(-18.5));
+        assert_eq!(readings[1].short_term_lufs, Some(-69.0));
+        assert_eq!(readings[2].momentary_lufs, None, "partial last frame has no ebur128 line");
+        assert_eq!(readings[2].rms_dbfs, None);
     }
 
     #[test]

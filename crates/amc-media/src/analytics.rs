@@ -3,7 +3,8 @@ use amc_core::{
     AudioPeakReport, AudioPhaseReport, AudioTruePeakResult, BitrateAnalysisReport, LoudnessConfig,
     LoudnessMeasurement, QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
     downsample_quality_frames, escape_ffmpeg_filter_path, parse_audio_peak_output,
-    parse_audio_phase_output, parse_astats_level_log, parse_ebur128_timeline_stderr,
+    parse_audio_phase_output, parse_ebur128_timeline_stderr, parse_loudness_readings,
+    AudioLevelSample, downsample_audio_levels,
     parse_loudnorm_json, parse_psnr_details_stderr, parse_psnr_stats_file,
     parse_silencedetect_stderr,
     parse_ssim_stats_file, parse_ssim_stderr, parse_ssimulacra2_score, parse_video_events_stderr,
@@ -339,7 +340,13 @@ pub fn analyze_loudness_with_selector(
     let mut measured = parse_loudnorm_json(&stderr).ok_or(AnalyticsError::NoLoudnessData)?;
     if use_ebur128 {
         measured.timeline = parse_ebur128_timeline_stderr(&stderr);
-        measured.levels = parse_astats_level_log(&stderr, LEVEL_CHART_POINTS);
+        measured.readings = parse_loudness_readings(&stderr);
+        let levels: Vec<AudioLevelSample> = measured
+            .readings
+            .iter()
+            .map(|r| AudioLevelSample { time_secs: r.seconds, peak_dbfs: r.peak_dbfs, rms_dbfs: r.rms_dbfs })
+            .collect();
+        measured.levels = downsample_audio_levels(&levels, LEVEL_CHART_POINTS);
     }
     Ok(measured)
 }
@@ -1320,7 +1327,8 @@ pub fn analyze_audio_peaks_with_options(
         parse_audio_peak_output(&stdout, threshold).ok_or(AnalyticsError::NoAudioPeakData)
     };
     let mut report = run(
-        &format!("asetnsamples=n={PEAK_WINDOW_SAMPLES},astats=metadata=1:reset=1,ametadata=print:file=-"),
+        // p=0: the last window keeps its real length instead of zero padding.
+        &format!("asetnsamples=n={PEAK_WINDOW_SAMPLES}:p=0,astats=metadata=1:reset=1,ametadata=print:file=-"),
         clip_threshold_dbfs,
         cancel.clone(),
     )?;
@@ -1337,7 +1345,7 @@ pub fn analyze_audio_peaks_with_options(
             "adelay=64S:all=1,apad=pad_len=64,\
              aresample=osr={osr}:osf=dbl:resampler=swr:filter_size=64:phase_shift=10:linear_interp=0:cutoff=0.97,\
              atrim=start_sample=256,asetpts=PTS-STARTPTS,\
-             asetnsamples=n={},astats=metadata=1:reset=1,ametadata=print:file=-",
+             asetnsamples=n={}:p=0,astats=metadata=1:reset=1,ametadata=print:file=-",
             PEAK_WINDOW_SAMPLES * 4
         );
         let oversampled = run(&chain, threshold, cancel)?;
@@ -1840,12 +1848,24 @@ mod tests {
         .unwrap();
         assert_eq!(report.sample_rate, Some(48_000));
         assert_eq!(report.channels.len(), 1);
-        let tp = report.true_peak.expect("true-peak pass ran");
+        let tp = report.true_peak.clone().expect("true-peak pass ran");
         assert_eq!(tp.measurement_sample_rate, 192_000);
         assert!(report.max_peak_dbfs < -3.0, "sample peak {}", report.max_peak_dbfs);
         assert!(tp.max_dbtp > report.max_peak_dbfs + 2.0, "true peak {} vs {}", tp.max_dbtp, report.max_peak_dbfs);
         assert!(report.clipped_intervals.is_empty(), "no sample peak reaches -1 dBFS");
         assert!(!tp.intervals.is_empty(), "the true peak (about -0.9 dBTP) reaches -1 dBTP");
+        assert!((report.duration_secs.unwrap() - 1.0).abs() < 1e-6, "unpadded last window");
+        assert_eq!(tp.window_source_samples, Some(PEAK_WINDOW_SAMPLES as usize));
+        assert_eq!(tp.channel_intervals.len(), 1, "one merged run on channel 1");
+        assert!((tp.channel_intervals[0].end_secs - 1.0).abs() < 1e-3);
+
+        let json = amc_core::audio_peak_report_json(
+            &report, amc_core::AnalysisPresentation::Track(0), 6.0, "fs4.wav", 0,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 3);
+        assert_eq!(v["result"]["truePeaks"]["sourceSampleRate"], 48_000);
     }
 
     #[test]
@@ -1882,6 +1902,16 @@ mod tests {
         assert!((quiet.time_secs - 1.5).abs() < 1e-6);
         assert_eq!(quiet.peak_dbfs, None);
         assert_eq!(quiet.rms_dbfs, None);
+
+        assert_eq!(m.readings.len(), 20);
+        assert!(m.readings[5].momentary_lufs.is_some(), "tone is above the gate");
+        assert_eq!(m.readings[19].momentary_lufs, None, "silence is below the gate");
+        let json = amc_core::loudness_report_json(
+            &[(amc_core::AnalysisPresentation::Track(0), &m)], "tone_then_silence.wav", 0,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["results"][0]["samples"].as_array().unwrap().len(), 20);
     }
 
     #[test]
