@@ -189,8 +189,15 @@ impl ConverterAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Description…"));
         let meta_timecode_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("01:00:00:00"));
+        let metadata_search_placeholder = format!(
+            "Search fields & values ({})…",
+            settings
+                .shortcuts
+                .binding_for(amc_core::ShortcutCommand::FocusSearch)
+                .display_label()
+        );
         let metadata_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search fields & values (Ctrl+F)…")
+            InputState::new(window, cx).placeholder(metadata_search_placeholder)
         });
         let queue_search_placeholder = tr(settings.app_language, UiKey::QueueSearchPlaceholder);
         let queue_search_input = cx.new(|cx| {

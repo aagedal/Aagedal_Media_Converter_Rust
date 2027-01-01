@@ -1676,9 +1676,9 @@ impl SettingsView {
                             let b = Button::new("s-comment-datetag")
                                 .xsmall()
                                 .label(if default_date_tag {
-                                    "Date Tag on New Clips (Ctrl+D): On"
+                                    "Date Tag on New Clips: On"
                                 } else {
-                                    "Date Tag on New Clips (Ctrl+D): Off"
+                                    "Date Tag on New Clips: Off"
                                 });
                             let b = if default_date_tag {
                                 b.primary()
