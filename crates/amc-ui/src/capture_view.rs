@@ -34,6 +34,18 @@ pub enum CaptureEvent {
         elapsed_secs: f64,
     },
     Close,
+    /// The title-bar recording pill asked to show the Capture page.
+    ShowCapturePage,
+}
+
+/// Recording clock for the title-bar pill: "4:05", or "1:02:03" from an hour on.
+fn format_recording_clock(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    if total >= 3600 {
+        format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
+    } else {
+        format!("{}:{:02}", total / 60, total % 60)
+    }
 }
 
 #[derive(Clone)]
@@ -246,6 +258,130 @@ impl CaptureView {
 
     pub fn elapsed_secs(&self) -> f64 {
         self.elapsed_secs
+    }
+
+    /// Stops the recording from outside the Capture page (title-bar pill).
+    pub fn request_stop(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
+        // Let the title bar show "Stopping…" while the container is finalised.
+        cx.emit(CaptureEvent::RecordingStateChanged {
+            is_recording: self.is_recording,
+            elapsed_secs: self.elapsed_secs,
+        });
+    }
+
+    /// Moves the auto-stop `add_secs` later, or starts one `add_secs` from now when none is
+    /// set (Swift `extendAutoStop(by:)`). Only while recording.
+    pub fn extend_auto_stop(&mut self, add_secs: u64, cx: &mut Context<Self>) {
+        if !self.is_recording || self.is_stopping {
+            return;
+        }
+        let base = self
+            .active_auto_stop_secs
+            .unwrap_or(self.elapsed_secs.ceil() as u64);
+        let next = base.saturating_add(add_secs);
+        self.active_auto_stop_secs = Some(next);
+        self.notice = Some(format!(
+            "Auto-stop updated to {}.",
+            format_duration(next as f64)
+        ));
+        cx.emit(CaptureEvent::RecordingStateChanged {
+            is_recording: true,
+            elapsed_secs: self.elapsed_secs,
+        });
+        cx.notify();
+    }
+
+    /// Title-bar recording status with elapsed time, Stop and Extend (Swift menu-bar status
+    /// item), for use outside the Capture page. Clicking the time opens the Capture page.
+    pub fn render_status_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::icons::{AmcIcon, icon};
+        let offset = local_utc_offset_secs();
+        let remaining = self
+            .active_auto_stop_secs
+            .map(|limit| (limit as f64 - self.elapsed_secs).max(0.0));
+        let label = if self.is_stopping {
+            "Stopping…".to_string()
+        } else {
+            match remaining {
+                Some(left) => format!(
+                    "REC {} · stops in {}",
+                    format_recording_clock(self.elapsed_secs),
+                    format_recording_clock(left)
+                ),
+                None => format!("REC {}", format_recording_clock(self.elapsed_secs)),
+            }
+        };
+        let tooltip = match remaining {
+            Some(left) => format!(
+                "Screen recording · auto-stop at {} · click to open Capture",
+                format_wall_clock_hhmm(now_epoch_secs() + left.ceil() as u64, offset)
+            ),
+            None => "Screen recording · click to open Capture".to_string(),
+        };
+        let stopping = self.is_stopping;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .pl_2()
+            .pr_1()
+            .py(px(2.0))
+            .rounded(design::radius::PILL)
+            .bg(design::chip::RED.bg)
+            .border(design::HAIRLINE)
+            .border_color(design::chip::RED.border)
+            .child(
+                div()
+                    .id("cap-status-open")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .tooltip(design::tooltip(tooltip))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CaptureEvent::ShowCapturePage)))
+                    .child(icon(AmcIcon::RecordCircle, 12.0, rgb(0xef4444)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(design::chip::RED.fg)
+                            .child(label),
+                    ),
+            )
+            .when(!stopping, |el| {
+                el.child(
+                    div()
+                        .id("cap-status-extend")
+                        .px_1()
+                        .rounded(design::radius::PILL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .text_xs()
+                        .text_color(design::chip::RED.fg)
+                        .tooltip(design::tooltip(
+                            "Extend auto-stop by 5 minutes (more options on the Capture page)",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.extend_auto_stop(300, cx)))
+                        .child("+5m"),
+                )
+                .child(
+                    div()
+                        .id("cap-status-stop")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(design::radius::PILL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(design::tooltip("Stop recording"))
+                        .on_click(cx.listener(|this, _, _, cx| this.request_stop(cx)))
+                        .child(icon(AmcIcon::StopCircle, 14.0, rgb(0xf87171))),
+                )
+            })
+            .into_any_element()
     }
 
     pub fn sync_config(
@@ -1992,16 +2128,7 @@ impl Render for CaptureView {
                                                     .outline()
                                                     .label(lbl)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let base = this
-                                                            .active_auto_stop_secs
-                                                            .unwrap_or(this.elapsed_secs.ceil() as u64);
-                                                        let next = base.saturating_add(add_s);
-                                                        this.active_auto_stop_secs = Some(next);
-                                                        this.notice = Some(format!(
-                                                            "Auto-stop updated to {}.",
-                                                            format_duration(next as f64)
-                                                        ));
-                                                        cx.notify();
+                                                        this.extend_auto_stop(add_s, cx);
                                                     }))
                                                 }),
                                         )
@@ -2712,6 +2839,14 @@ impl Render for CaptureView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn recording_clock_switches_to_hours() {
+        assert_eq!(format_recording_clock(0.0), "0:00");
+        assert_eq!(format_recording_clock(245.7), "4:05");
+        assert_eq!(format_recording_clock(3723.0), "1:02:03");
+        assert_eq!(format_recording_clock(-3.0), "0:00");
+    }
 
     #[::core::prelude::v1::test]
     fn session_reveal_target_picks_file_or_shared_folder() {

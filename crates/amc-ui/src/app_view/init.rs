@@ -989,6 +989,11 @@ impl ConverterAppView {
                 CaptureEvent::RecordingStateChanged { .. } => {
                     cx.notify();
                 }
+                CaptureEvent::ShowCapturePage => {
+                    this.show_tools_menu = false;
+                    this.active_page = ActivePage::Capture;
+                    cx.notify();
+                }
                 CaptureEvent::Close => {
                     this.active_page = ActivePage::Queue;
                     cx.notify();

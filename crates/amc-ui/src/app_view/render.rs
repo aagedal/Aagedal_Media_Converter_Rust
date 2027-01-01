@@ -1588,6 +1588,13 @@ impl Render for ConverterAppView {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
+                            // Screen recording status with Stop / Extend (Swift menu-bar item).
+                            .when(cap_is_recording, |el| {
+                                el.child(
+                                    self.capture_view
+                                        .update(cx, |cv, cx| cv.render_status_pill(cx)),
+                                )
+                            })
                             // Capsule 1: Convert / Stop + Merge / Stitch Timeline (matching SwiftUI SCR-20261214-pamr)
                             .child(
                                 div()
