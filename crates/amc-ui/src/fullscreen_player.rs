@@ -706,7 +706,13 @@ impl FullscreenPlayerView {
                         .lock()
                         .map(|g| g.seek.is_some())
                         .unwrap_or(false);
-                    if view.timeline_drag != TimelineDragMode::None || has_pending_seek {
+                    // mpv reports no playhead until the clip has loaded; keep the position it
+                    // opens at, so the playhead doesn't jump to 0 and I/O don't mark 0.
+                    if view.timeline_drag != TimelineDragMode::None
+                        || has_pending_seek
+                        || !state.file_loaded
+                        || !state.position_known
+                    {
                         state.position = view.state.position;
                     }
                     let state_changed = (view.state.position - state.position).abs() > 0.015
@@ -1136,12 +1142,14 @@ impl FullscreenPlayerView {
         self.source_fps = fps.clamp(1.0, 240.0);
         self.trim_fps = Some(self.source_fps);
         self.path = mf_url.clone();
+        let start = start_secs.or(self.trim.start);
+        self.state.position = start.unwrap_or(0.0);
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
             if let Err(err) = guard.load_media_at(
                 &mf_url,
-                start_secs.or(self.trim.start),
+                start,
                 Some(self.source_fps),
                 external_audio.as_deref(),
             ) {

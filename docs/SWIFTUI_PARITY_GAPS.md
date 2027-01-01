@@ -269,10 +269,6 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
 These are smaller problems that reviewers noticed and that weren't fixed on the parity branch.
 
-- **Trim player:**
-  - Pressing O in the moment while a clip loads sets Out near 0 and clears In, because mpv reports the playhead at 0 until the clip is loaded.
-  - Turning loudness normalization on or off in the Inspector doesn't update an already open trim view.
-  - A retried mpv load doesn't restore the loop.
 - **P2 import:**
   - A P2 drop waiting behind another preparation is kept only in memory. If the app quits first, those watch-folder files are lost.
   - The launch cache prune could race a P2 drop made at launch that reuses an old rewrap. Swift protects in-flight keys.

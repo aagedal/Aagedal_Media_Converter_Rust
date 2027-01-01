@@ -1149,6 +1149,7 @@ impl ConverterAppView {
                     pv.sync_adjustments(adj.as_ref());
                 });
             }
+            self.sync_trim_view_loudness(cx);
             self.persist_last_session();
             self.status_notice = Some(format!("Pasted clip settings to {applied} clip(s)."));
             cx.notify();

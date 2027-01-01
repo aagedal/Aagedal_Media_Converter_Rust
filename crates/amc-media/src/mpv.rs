@@ -94,6 +94,9 @@ pub struct MpvState {
     pub loaded_path: Option<String>,
     /// `true` once libmpv has delivered `MPV_EVENT_FILE_LOADED` for the most recent `load_file`.
     pub file_loaded: bool,
+    /// `false` while mpv has no playhead yet (it reports none until the first frame after a
+    /// load), so `position` is only a placeholder 0.
+    pub position_known: bool,
 }
 
 impl Default for MpvState {
@@ -106,6 +109,7 @@ impl Default for MpvState {
             reverse: false,
             loaded_path: None,
             file_loaded: false,
+            position_known: false,
         }
     }
 }
@@ -1693,8 +1697,10 @@ impl MpvPlayer {
 
     pub fn state(&self) -> MpvState {
         self.drain_events();
+        let position = self.get_double_prop("time-pos");
         MpvState {
-            position: self.get_double_prop("time-pos").unwrap_or(0.0),
+            position: position.unwrap_or(0.0),
+            position_known: position.is_some(),
             duration: self.get_double_prop("duration").unwrap_or(0.0),
             paused: self.is_paused(),
             speed: self.get_double_prop("speed").unwrap_or(1.0),
@@ -2137,6 +2143,48 @@ mod tests {
         let frame = rendered.expect("libmpv should decode and render a visible RGBA frame");
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 180);
+    }
+
+    #[test]
+    fn mpv_reports_no_playhead_until_a_paused_load_reaches_its_start() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else { return };
+        let Ok(mut player) = MpvPlayer::new() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silent.mp4");
+        // Video only, so nothing is played on the speakers.
+        let status = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=s=160x90:r=25:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        player
+            .load_media_at_paused(&src, Some(2.0), None, None, true)
+            .unwrap();
+        let first = player.state();
+        assert!(
+            !first.file_loaded && !first.position_known,
+            "a load that hasn't finished has no playhead: {first:?}"
+        );
+        let mut loaded = None;
+        for _ in 0..200 {
+            let state = player.state();
+            if state.position_known {
+                // Never a placeholder 0 once mpv reports a playhead.
+                assert!((state.position - 2.0).abs() < 0.1, "opens at its start: {state:?}");
+            }
+            if state.file_loaded && state.position_known {
+                loaded = Some(state);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(loaded.is_some(), "mpv should finish loading the clip");
     }
 
     #[test]

@@ -64,6 +64,23 @@ impl ConverterAppView {
         }
     }
 
+    /// Changes a clip's loudness normalization, saves the session and tells an open trim view,
+    /// whose volume line and playback gain depend on it.
+    pub(super) fn update_item_loudness(
+        &mut self,
+        item_id: QueueItemId,
+        f: impl FnOnce(&mut QueueItem),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.find_item_mut(item_id) else {
+            return;
+        };
+        f(item);
+        self.sync_trim_view_loudness(cx);
+        self.persist_last_session();
+        cx.notify();
+    }
+
     pub(super) fn clear_inspector_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.syncing_output_input = true;
         self.output_name_input
@@ -1068,10 +1085,9 @@ impl ConverterAppView {
                                             .label("Global");
                                         let btn = if active { btn.primary() } else { btn.ghost() };
                                         btn.on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(it) = this.find_item_mut(item_id) {
+                                            this.update_item_loudness(item_id, |it| {
                                                 it.loudness_override = None;
-                                                cx.notify();
-                                            }
+                                            }, cx);
                                         }))
                                     })
                                     .children(
@@ -1095,7 +1111,7 @@ impl ConverterAppView {
                                             let btn =
                                                 if active { btn.primary() } else { btn.ghost() };
                                             btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(it) = this.find_item_mut(item_id) {
+                                                this.update_item_loudness(item_id, |it| {
                                                     let two_pass = it
                                                         .loudness_override
                                                         .as_ref()
@@ -1104,8 +1120,7 @@ impl ConverterAppView {
                                                     let mut cfg = LoudnessConfig::for_target(t);
                                                     cfg.two_pass = two_pass;
                                                     it.loudness_override = Some(cfg);
-                                                    cx.notify();
-                                                }
+                                                }, cx);
                                             }))
                                         }),
                                     )
@@ -1122,13 +1137,11 @@ impl ConverterAppView {
                                                 if tp { btn.primary() } else { btn.ghost() };
                                             el.child(btn.on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if let Some(it) = this.find_item_mut(item_id)
-                                                        && let Some(c) =
-                                                            it.loudness_override.as_mut()
-                                                    {
-                                                        c.two_pass = !c.two_pass;
-                                                        cx.notify();
-                                                    }
+                                                    this.update_item_loudness(item_id, |it| {
+                                                        if let Some(c) = it.loudness_override.as_mut() {
+                                                            c.two_pass = !c.two_pass;
+                                                        }
+                                                    }, cx);
                                                 },
                                             )))
                                         },

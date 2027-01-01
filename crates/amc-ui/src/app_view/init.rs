@@ -476,6 +476,8 @@ impl ConverterAppView {
                         );
                     }
                     this.sync_watch_power_guard();
+                    // The global loudness target may have changed for the clip being trimmed.
+                    this.sync_trim_view_loudness(cx);
                     this.sync_all_child_views(cx);
                     this.sync_encode_history_if_enabled(cx);
                     cx.notify();
@@ -527,10 +529,10 @@ impl ConverterAppView {
                         }
                     }
                     AnalyticsEvent::ApplyLoudnessTarget { item_id, config } => {
-                        if let Some(item) = this.find_item_mut(*item_id) {
-                            item.loudness_override = Some(config.clone());
-                            cx.notify();
-                        }
+                        let config = config.clone();
+                        this.update_item_loudness(*item_id, |item| {
+                            item.loudness_override = Some(config);
+                        }, cx);
                     }
                     AnalyticsEvent::SeekPreview { item_id, time_secs } => {
                         let id = *item_id;

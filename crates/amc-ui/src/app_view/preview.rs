@@ -634,6 +634,26 @@ impl ConverterAppView {
         });
     }
 
+    /// Tells an open trim view whether loudness normalization applies to its clip, so the
+    /// volume line and playback gain follow a change made in the Inspector or Settings.
+    pub(super) fn sync_trim_view_loudness(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.mpv_preview.read(cx).active_item_id() else {
+            return;
+        };
+        let Some(item) = self.find_item(item_id) else {
+            return;
+        };
+        let adjustments = item.adjustments.as_ref();
+        let gain_db = adjustments.map(|a| a.audio_gain_db).unwrap_or(0.0);
+        let export_volume_on = adjustments.is_some_and(MediaAdjustments::export_volume_on);
+        let loudness_on = item
+            .effective_loudness(&self.settings.preset_options.loudness)
+            .is_enabled();
+        self.mpv_preview.update(cx, |preview, cx| {
+            preview.set_export_gain_state(gain_db, export_volume_on, loudness_on, cx);
+        });
+    }
+
     /// A clip's adjustments as the fullscreen player should hear them. Loudness normalization
     /// re-targets the export level, so its export volume is not played (Swift
     /// `loudnessOverridesVolume`); the trim view gets the same rule from `set_export_gain_state`.

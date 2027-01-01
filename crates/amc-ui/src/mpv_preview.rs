@@ -1582,6 +1582,9 @@ impl MpvPreviewView {
     fn retry_mpv_load(&mut self, cx: &mut Context<Self>) {
         self.init_error = None;
         let path = self.loaded_file.clone();
+        // The retry opens at the trim start, like the first load.
+        self.state.position = self.trim.start.unwrap_or(0.0);
+        self.state.file_loaded = false;
         if self.player.is_none() {
             let created = {
                 #[cfg(target_os = "macos")]
@@ -1640,6 +1643,12 @@ impl MpvPreviewView {
                     guard.apply_media_adjustments(adj);
                 }
                 let _ = guard.set_volume_gain(self.playback_gain_db());
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    self.trim.start,
+                    self.trim.end,
+                    self.known_duration(),
+                );
             }
         }
         cx.notify();
@@ -3020,7 +3029,13 @@ impl MpvPreviewView {
                         .lock()
                         .map(|g| g.seek.is_some())
                         .unwrap_or(false);
-                    if view.timeline_drag != TimelineDragMode::None || has_pending_seek {
+                    // mpv reports no playhead until the clip has loaded; keep the position it
+                    // opens at, so the playhead doesn't jump to 0 and I/O don't mark 0.
+                    if view.timeline_drag != TimelineDragMode::None
+                        || has_pending_seek
+                        || !state.file_loaded
+                        || !state.position_known
+                    {
                         state.position = view.state.position;
                     }
                     let changed = maybe_frame.is_some()
