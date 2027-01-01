@@ -755,26 +755,31 @@ impl ConverterAppView {
     /// Swift `handleToggleAutoEncodeShortcut` (⌘E): flips auto-encode-after-download on the
     /// selected clips that are still downloading or scheduled.
     pub(super) fn toggle_auto_encode_selected(&mut self, cx: &mut Context<Self>) {
-        let job_ids: Vec<uuid::Uuid> = self
+        let targets: Vec<(QueueItemId, uuid::Uuid)> = self
             .selected_queue_item_ids()
             .into_iter()
             .filter_map(|id| self.find_item(id))
             .filter(|i| i.is_downloading())
-            .filter_map(|i| i.download.as_ref().map(|d| d.job_id))
+            .filter_map(|i| i.download.as_ref().map(|d| (i.id, d.job_id)))
             .collect();
-        if job_ids.is_empty() {
+        if targets.is_empty() {
             return;
         }
         let mut states = Vec::new();
-        for job_id in job_ids {
+        for (item_id, job_id) in targets {
             if let Some(on) = self
                 .download_view
                 .update(cx, |dv, cx| dv.toggle_job_auto_encode(job_id, cx))
             {
+                // The row's button and tooltip read the queue item, as after a click on it.
+                if let Some(d) = self.find_item_mut(item_id).and_then(|i| i.download.as_mut()) {
+                    d.auto_encode = on;
+                }
                 states.push(on);
             }
         }
         if let Some(&first) = states.first() {
+            self.persist_last_session();
             self.status_notice = Some(if states.len() == 1 {
                 format!("Auto-encode {} for this download.", if first { "on" } else { "off" })
             } else {
