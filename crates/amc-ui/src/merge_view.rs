@@ -50,6 +50,46 @@ pub enum MergeEvent {
     },
     EnqueueOutput(PathBuf),
     Close,
+    /// Reload a group into the editor after its unsaved edits were saved or discarded.
+    ReopenGroup(EncodingGroupId),
+}
+
+/// Where the user was going when the editor held unsaved group edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveIntent {
+    /// Back to Queue (button, Escape or the Timeline shortcut).
+    Back,
+    /// Open a group in the editor, replacing the current edits.
+    Reopen(EncodingGroupId),
+    /// Replace the timeline with the queue's clips.
+    SyncFromQueue,
+    /// Replace the timeline with other clips (camera card, capture); see `PendingLoad`.
+    Replace,
+}
+
+/// A timeline load that waits for the unsaved-edits prompt to be answered.
+pub type PendingLoad = Box<dyn FnOnce(&mut MergeView, &mut Window, &mut Context<MergeView>)>;
+
+/// The group state the editor last loaded or saved, to detect unsaved edits.
+#[derive(Debug, Clone)]
+struct GroupBaseline {
+    clips: Vec<MergeClip>,
+    markers: Vec<TimelineMarker>,
+    name: String,
+}
+
+impl GroupBaseline {
+    /// Whether the timeline differs in anything Save to Group writes: clip order,
+    /// sources, trims, markers or the group name. Probed metadata doesn't count.
+    fn differs_from(&self, clips: &[MergeClip], markers: &[TimelineMarker], name: &str) -> bool {
+        let same_clips = self.clips.len() == clips.len()
+            && self
+                .clips
+                .iter()
+                .zip(clips)
+                .all(|(a, b)| a.id == b.id && a.path == b.path && a.trim == b.trim);
+        !same_clips || self.markers != markers || self.name != name
+    }
 }
 
 /// Answers whether the group open in the editor is encoding.
@@ -228,6 +268,14 @@ pub struct MergeView {
     /// False while editing a group whose clips are each saved as their own file: readouts
     /// describe the selected clip, markers can't be added and the merge export panel hides.
     merges_clips: bool,
+    /// Group state at load or last save; edits since then are unsaved.
+    group_baseline: Option<GroupBaseline>,
+    /// Save / Discard / Cancel prompt shown when leaving with unsaved group edits.
+    leave_prompt: Option<LeaveIntent>,
+    /// The load behind `LeaveIntent::Replace`, run once the prompt is answered.
+    pending_load: Option<PendingLoad>,
+    /// Set when the prompt saves and then continues, so the app stays on the editor.
+    save_continues: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -348,6 +396,10 @@ impl MergeView {
             group_lock_probe: None,
             group_locked: false,
             merges_clips: true,
+            group_baseline: None,
+            leave_prompt: None,
+            pending_load: None,
+            save_continues: false,
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -462,12 +514,24 @@ impl MergeView {
         cx.notify();
     }
 
+    /// Replaces the timeline with `clips` (Sync from Queue). With unsaved group edits it
+    /// asks first, and the confirmed choice syncs from the queue again.
     pub fn set_clips(&mut self, clips: Vec<MergeClip>, cx: &mut Context<Self>) {
+        if !self.request_leave(LeaveIntent::SyncFromQueue, cx) {
+            return;
+        }
+        self.replace_clips(clips, cx);
+    }
+
+    fn replace_clips(&mut self, clips: Vec<MergeClip>, cx: &mut Context<Self>) {
         self.pause_playback(cx);
         self.editing_group_id = None;
         self.group_lock_probe = None;
         self.group_locked = false;
         self.merges_clips = true;
+        self.group_baseline = None;
+        self.leave_prompt = None;
+        self.pending_load = None;
         self.history.clear();
         self.markers.clear();
         self.range_in = None;
@@ -673,7 +737,30 @@ impl MergeView {
     }
 
     /// Loads clips from the Memory Card Import view with a prefilled master name, preset, and mode.
+    /// With unsaved group edits the load waits for the Save / Discard / Cancel prompt.
     pub fn load_from_camera_card(
+        &mut self,
+        clips: Vec<MergeClip>,
+        master_name: String,
+        preset: ExportPreset,
+        preferred_mode: MergeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_unsaved_group_edits(cx) {
+            self.run_after_leave_confirm(
+                Box::new(move |mv, window, cx| {
+                    mv.load_clips(clips, master_name, preset, preferred_mode, window, cx);
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.load_clips(clips, master_name, preset, preferred_mode, window, cx);
+    }
+
+    fn load_clips(
         &mut self,
         clips: Vec<MergeClip>,
         master_name: String,
@@ -691,7 +778,7 @@ impl MergeView {
         if MERGE_PRESETS.contains(&preset) {
             self.preset = preset;
         }
-        self.set_clips(clips, cx);
+        self.replace_clips(clips, cx);
         self.mode = preferred_mode;
         cx.notify();
     }
@@ -719,9 +806,138 @@ impl MergeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.load_from_camera_card(clips, group_name, preset, preferred_mode, window, cx);
+        self.load_clips(clips, group_name, preset, preferred_mode, window, cx);
         self.markers = markers;
         self.editing_group_id = Some(group_id);
+        self.mark_group_saved(cx);
+    }
+
+    /// Records the current timeline as the group's saved state.
+    pub fn mark_group_saved(&mut self, cx: &mut Context<Self>) {
+        self.group_baseline = self.editing_group_id.map(|_| GroupBaseline {
+            clips: self.clips.clone(),
+            markers: self.markers.clone(),
+            name: self.resolved_stem(cx),
+        });
+        cx.notify();
+    }
+
+    /// True when the opened group has timeline edits that Save to Group hasn't written yet.
+    /// Swift's editor edits the group in place; here edits live in the editor until saved.
+    pub fn has_unsaved_group_edits(&self, cx: &App) -> bool {
+        let (Some(_), Some(base)) = (self.editing_group_id, &self.group_baseline) else {
+            return false;
+        };
+        base.differs_from(&self.clips, &self.markers, &self.resolved_stem(cx))
+    }
+
+    /// Asks before leaving with unsaved group edits. Returns true when the caller may go
+    /// ahead now; otherwise a Save / Discard / Cancel prompt opens and finishes the intent.
+    pub fn request_leave(&mut self, intent: LeaveIntent, cx: &mut Context<Self>) -> bool {
+        if !self.has_unsaved_group_edits(cx) {
+            self.leave_prompt = None;
+            self.pending_load = None;
+            return true;
+        }
+        self.pause_playback(cx);
+        self.leave_prompt = Some(intent);
+        self.pending_load = None;
+        cx.notify();
+        false
+    }
+
+    /// Runs `load` now, or after the unsaved-edits prompt is answered with Save or Discard.
+    pub fn run_after_leave_confirm(&mut self, load: PendingLoad, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_leave(LeaveIntent::Replace, cx) {
+            load(self, window, cx);
+        } else {
+            self.pending_load = Some(load);
+        }
+    }
+
+    /// The queue group this timeline was opened from, if any.
+    pub fn editing_group_id(&self) -> Option<EncodingGroupId> {
+        self.editing_group_id
+    }
+
+    pub fn leave_prompt_open(&self) -> bool {
+        self.leave_prompt.is_some()
+    }
+
+    pub fn cancel_leave_prompt(&mut self, cx: &mut Context<Self>) {
+        self.leave_prompt = None;
+        self.pending_load = None;
+        cx.notify();
+    }
+
+    /// True once after the prompt saved and continued to another timeline, so the app
+    /// keeps the editor open instead of returning to the queue.
+    pub fn take_save_continues(&mut self) -> bool {
+        std::mem::take(&mut self.save_continues)
+    }
+
+    fn emit_group_save(&mut self, cx: &mut Context<Self>) {
+        let Some(group_id) = self.editing_group_id else {
+            return;
+        };
+        self.pause_playback(cx);
+        cx.emit(MergeEvent::SaveGroupEdits {
+            group_id,
+            clips: self.clips.clone(),
+            markers: self.markers.clone(),
+            master_name: self.resolved_stem(cx),
+        });
+    }
+
+    fn finish_leave(&mut self, intent: LeaveIntent, window: &mut Window, cx: &mut Context<Self>) {
+        match intent {
+            LeaveIntent::Back => {}
+            LeaveIntent::Reopen(gid) => cx.emit(MergeEvent::ReopenGroup(gid)),
+            LeaveIntent::SyncFromQueue => cx.emit(MergeEvent::RequestSyncFromQueue),
+            LeaveIntent::Replace => {
+                if let Some(load) = self.pending_load.take() {
+                    load(self, window, cx);
+                }
+            }
+        }
+    }
+
+    fn resolve_leave_prompt(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(intent) = self.leave_prompt.take() else {
+            return;
+        };
+        if save {
+            self.emit_group_save(cx);
+            // The app applies the save before it handles what follows; treat the editor as
+            // saved now so the continuation doesn't ask again. Back returns to the queue.
+            self.save_continues = intent != LeaveIntent::Back;
+            self.mark_group_saved(cx);
+            self.finish_leave(intent, window, cx);
+            cx.notify();
+            return;
+        }
+        // Discard: return to the saved group state so the editor is clean again.
+        if let Some(base) = self.group_baseline.clone() {
+            self.clips = base.clips;
+            self.markers = base.markers;
+            self.output_stem_input.update(cx, |input, cx| {
+                input.set_value(base.name, window, cx);
+            });
+            self.history.clear();
+            self.editing_marker_idx = None;
+            self.range_in = None;
+            self.range_out = None;
+            self.loaded_clip_index = None;
+            self.loaded_clip_path = None;
+            let target = self.playhead.min(StitchingTimeline::total_duration(&self.clips));
+            if !self.clips.is_empty() {
+                self.seek_sequence(target, false, cx);
+            }
+        }
+        match intent {
+            LeaveIntent::Back => cx.emit(MergeEvent::Close),
+            other => self.finish_leave(other, window, cx),
+        }
         cx.notify();
     }
 
@@ -2008,6 +2224,14 @@ impl MergeView {
         let key_norm = amc_core::normalize_key(event.keystroke.key.as_str());
         let key = key_norm.as_str();
         let mods = event.keystroke.modifiers;
+        // The unsaved-edits prompt is modal: Escape cancels it and nothing edits beneath it.
+        if self.leave_prompt.is_some() {
+            if key == "escape" {
+                self.cancel_leave_prompt(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if (mods.control || mods.platform) && key.eq_ignore_ascii_case("z") {
             if mods.shift {
                 self.redo_edit(cx);
@@ -2054,6 +2278,8 @@ impl MergeView {
                 self.range_tool_active = false;
                 cx.notify();
             }
+            // Escape leaves the editor (handled by the app) unless group edits are unsaved.
+            "escape" if !self.request_leave(LeaveIntent::Back, cx) => {}
             "z" if mods.shift => {
                 self.timeline_zoom = 1.0;
                 cx.notify();
@@ -2308,16 +2534,9 @@ impl Render for MergeView {
                                         .disabled(self.is_merging || self.group_locked)
                                         .label("✓ Save to Group")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pause_playback(cx);
-                                            let clips = this.clips.clone();
-                                            let markers = this.markers.clone();
-                                            let master_name = this.resolved_stem(cx);
-                                            cx.emit(MergeEvent::SaveGroupEdits {
-                                                group_id: gid,
-                                                clips,
-                                                markers,
-                                                master_name,
-                                            });
+                                            if this.editing_group_id == Some(gid) {
+                                                this.emit_group_save(cx);
+                                            }
                                         })),
                                 )
                             })
@@ -2337,8 +2556,10 @@ impl Render for MergeView {
                                     .small()
                                     .disabled(self.is_merging)
                                     .label("Sync from Queue")
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(MergeEvent::RequestSyncFromQueue);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.request_leave(LeaveIntent::SyncFromQueue, cx) {
+                                            cx.emit(MergeEvent::RequestSyncFromQueue);
+                                        }
                                     })),
                             )
                             .child(
@@ -2381,7 +2602,9 @@ impl Render for MergeView {
                                     .label("Back to Queue")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pause_playback(cx);
-                                        cx.emit(MergeEvent::Close);
+                                        if this.request_leave(LeaveIntent::Back, cx) {
+                                            cx.emit(MergeEvent::Close);
+                                        }
                                     })),
                             ),
                     ),
@@ -4709,12 +4932,133 @@ impl Render for MergeView {
                         ),
                 )
             })
+            // Unsaved group edits: Save / Discard / Cancel before leaving or replacing them
+            .when_some(self.leave_prompt, |el, intent| {
+                let group_name = self.resolved_stem(cx);
+                let locked = self.edits_locked();
+                let (save_label, discard_label) = match intent {
+                    LeaveIntent::Back => ("Save to Group", "Discard Changes"),
+                    LeaveIntent::Reopen(_) => ("Save & Reopen", "Discard & Reopen"),
+                    LeaveIntent::SyncFromQueue => ("Save & Load Queue", "Discard & Load Queue"),
+                    LeaveIntent::Replace => ("Save & Open Clips", "Discard & Open Clips"),
+                };
+                el.child(
+                    div()
+                        .id("leave-dialog-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(design::surface::SCRIM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_leave_prompt(cx)))
+                        .child(
+                            div()
+                                .id("leave-dialog-card")
+                                .w(px(460.0))
+                                .p_4()
+                                .rounded(design::radius::XL)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::modal())
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("Save timeline changes to \"{group_name}\"?")),
+                                )
+                                .child(div().text_xs().text_color(theme_muted).child(
+                                    if locked {
+                                        "The timeline has edits that aren't saved to the group. The group is encoding, so it can be saved when the encode finishes."
+                                    } else {
+                                        "The timeline has edits that aren't saved to the group. Discarding returns the timeline to the group as it was last saved."
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("leave-dlg-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_leave_prompt(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("leave-dlg-discard")
+                                                .danger()
+                                                .small()
+                                                .label(discard_label)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.resolve_leave_prompt(false, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("leave-dlg-save")
+                                                .primary()
+                                                .small()
+                                                .disabled(locked || self.is_merging)
+                                                .label(save_label)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.resolve_leave_prompt(true, window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn group_baseline_detects_edits_that_save_to_group_writes() {
+        let clip = |name: &str| {
+            MergeClip::from_metadata(
+                uuid::Uuid::new_v4(),
+                PathBuf::from(format!("/card/{name}.mxf")),
+                TrimPlan::default(),
+                None,
+            )
+        };
+        let clips = vec![clip("A"), clip("B")];
+        let markers = vec![TimelineMarker::new(1.0, "Start")];
+        let base = GroupBaseline {
+            clips: clips.clone(),
+            markers: markers.clone(),
+            name: "Show".into(),
+        };
+        assert!(!base.differs_from(&clips, &markers, "Show"));
+
+        // Probed metadata arriving later is not an edit.
+        let mut probed = clips.clone();
+        probed[0].source_duration = Some(12.0);
+        assert!(!base.differs_from(&probed, &markers, "Show"));
+
+        let mut trimmed = clips.clone();
+        trimmed[1].trim = TrimPlan { start: Some(1.0), end: None };
+        assert!(base.differs_from(&trimmed, &markers, "Show"));
+
+        let reordered = vec![clips[1].clone(), clips[0].clone()];
+        assert!(base.differs_from(&reordered, &markers, "Show"));
+        assert!(base.differs_from(&clips[..1], &markers, "Show"));
+        assert!(base.differs_from(&clips, &[], "Show"));
+        assert!(base.differs_from(&clips, &markers, "Show 2"));
+    }
 
     #[::core::prelude::v1::test]
     fn nearest_merge_fps_picks_closest_standard_rate() {

@@ -575,7 +575,7 @@ impl ConverterAppView {
             },
         );
 
-        let merge_sub = cx.subscribe(&merge_view, |this, _, event: &MergeEvent, cx| match event {
+        let merge_sub = cx.subscribe_in(&merge_view, window, |this, _, event: &MergeEvent, window, cx| match event {
             MergeEvent::RequestSyncFromQueue => {
                 this.sync_merge_clips_from_queue(cx);
             }
@@ -588,6 +588,9 @@ impl ConverterAppView {
                 markers,
                 master_name,
             } => {
+                // A save from the unsaved-edits prompt that goes on to another timeline
+                // keeps the editor open.
+                let continues = this.merge_view.update(cx, |mv, _| mv.take_save_continues());
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
                     if amc_core::merge::group_timeline_locked(group) {
                         // Swift disables the editor while the group encodes; never rewrite
@@ -621,7 +624,15 @@ impl ConverterAppView {
                         this.spawn_probe_and_thumbnail(id, cx);
                     }
                 }
-                this.active_page = ActivePage::Queue;
+                // The editor now matches the group (or the group is gone); stop guarding.
+                this.merge_view.update(cx, |mv, cx| {
+                    if mv.editing_group_id() == Some(*group_id) {
+                        mv.mark_group_saved(cx);
+                    }
+                });
+                if !continues {
+                    this.active_page = ActivePage::Queue;
+                }
                 cx.notify();
             }
             MergeEvent::Completed {
@@ -713,6 +724,9 @@ impl ConverterAppView {
                 this.active_page = ActivePage::Queue;
                 cx.notify();
             }
+            MergeEvent::ReopenGroup(gid) => {
+                this.open_group_in_timeline(*gid, window, cx);
+            }
         });
 
         let camera_card_sub = cx.subscribe_in(
@@ -736,17 +750,24 @@ impl ConverterAppView {
                     let conf_ref = *conformance_ref_idx;
                     this.merge_view.update(cx, |mv, cx| {
                         mv.sync_config(bins, out_dir, opts, cx);
-                        mv.load_from_camera_card(
-                            clips,
-                            master_name,
-                            preset,
-                            preferred_mode,
+                        // Waits for Save / Discard when the editor holds unsaved group edits.
+                        mv.run_after_leave_confirm(
+                            Box::new(move |mv, window, cx| {
+                                mv.load_from_camera_card(
+                                    clips,
+                                    master_name,
+                                    preset,
+                                    preferred_mode,
+                                    window,
+                                    cx,
+                                );
+                                if let Some(ref_idx) = conf_ref {
+                                    mv.open_conformance_merge_dialog(ref_idx, cx);
+                                }
+                            }),
                             window,
                             cx,
                         );
-                        if let Some(ref_idx) = conf_ref {
-                            mv.open_conformance_merge_dialog(ref_idx, cx);
-                        }
                     });
                     this.active_page = ActivePage::Merge;
                     cx.notify();

@@ -118,6 +118,18 @@ impl ConverterAppView {
             } else if self.active_page != ActivePage::Queue {
                 if self.active_page == ActivePage::Merge {
                     self.merge_view.update(cx, |mv, cx| mv.pause_playback(cx));
+                    // Unsaved group edits: Escape closes the prompt or opens it, not the page.
+                    let stay = self.merge_view.update(cx, |mv, cx| {
+                        if mv.leave_prompt_open() {
+                            mv.cancel_leave_prompt(cx);
+                            true
+                        } else {
+                            !mv.request_leave(crate::merge_view::LeaveIntent::Back, cx)
+                        }
+                    });
+                    if stay {
+                        return;
+                    }
                 } else if self.active_page == ActivePage::Settings {
                     self.settings_view
                         .update(cx, |sv, cx| sv.cancel_shortcut_recording(cx));

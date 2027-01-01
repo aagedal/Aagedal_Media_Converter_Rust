@@ -1483,6 +1483,20 @@ impl ConverterAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.groups.iter().any(|g| g.id == gid) {
+            return;
+        }
+        // Unsaved edits from an earlier open: the editor asks Save / Discard / Cancel first
+        // and reopens the group once answered.
+        if !self
+            .merge_view
+            .update(cx, |mv, cx| mv.request_leave(crate::merge_view::LeaveIntent::Reopen(gid), cx))
+        {
+            self.active_page = ActivePage::Merge;
+            self.merge_view.update(cx, |mv, cx| mv.focus_view(window, cx));
+            cx.notify();
+            return;
+        }
         let Some(grp) = self.groups.iter().find(|g| g.id == gid) else {
             return;
         };
