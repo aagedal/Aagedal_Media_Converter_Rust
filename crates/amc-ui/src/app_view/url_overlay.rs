@@ -570,6 +570,38 @@ impl ConverterAppView {
                                             )
                                         }),
                                 )
+                                .when(is_pl && pl_count > unavail_cnt, |row| {
+                                    // Every available entry becomes a queue row right away
+                                    // (Swift `startPlaylistDownload`).
+                                    let entries = info.entries.clone();
+                                    row.child(
+                                        Button::new("url-ov-queue-pl")
+                                            .primary()
+                                            .xsmall()
+                                            .label(format!("Download All ({})", pl_count - unavail_cnt))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let (audio, encode, upload) = (
+                                                    this.url_overlay.audio_only,
+                                                    this.url_overlay.auto_encode,
+                                                    this.url_overlay.auto_upload,
+                                                );
+                                                let queued = this.download_view.update(cx, |dv, cx| {
+                                                    dv.queue_playlist_entries(
+                                                        entries.clone(),
+                                                        audio,
+                                                        encode,
+                                                        upload,
+                                                        cx,
+                                                    )
+                                                });
+                                                this.url_overlay.visible = false;
+                                                this.status_notice = Some(format!(
+                                                    "Queued {queued} playlist entries (two download at a time)."
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .when(is_pl, |row| {
                                     row.child(
                                         Button::new("url-ov-open-pl")
@@ -1244,6 +1276,27 @@ impl ConverterAppView {
         )
         .map(|delay| Some((delay, now + delay)))
         .ok_or_else(|| "Enter the start as a 24-hour time, like 14:30.".to_string())
+    }
+
+    /// Cancels the entries of a playlist batch that are still downloading or queued
+    /// (Swift `cancelPlaylistBatch`); finished rows stay as they are.
+    pub(super) fn cancel_playlist_batch(&mut self, batch_id: uuid::Uuid, cx: &mut Context<Self>) {
+        let job_ids: Vec<uuid::Uuid> = self
+            .items
+            .iter()
+            .filter(|i| i.is_downloading())
+            .filter_map(|i| i.download.as_ref())
+            .filter(|d| d.playlist_batch_id == Some(batch_id))
+            .map(|d| d.job_id)
+            .collect();
+        let count = job_ids.len();
+        self.download_view.update(cx, |dv, cx| {
+            for id in job_ids {
+                dv.cancel_job_or_scheduled(id, cx);
+            }
+        });
+        self.status_notice = Some(format!("Cancelling {count} playlist download(s)…"));
+        cx.notify();
     }
 
     /// Stop / retry / redownload / auto-encode actions from a downloading queue row

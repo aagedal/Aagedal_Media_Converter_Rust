@@ -1075,6 +1075,24 @@ impl ConverterAppView {
                             }),
                         ));
                     }
+                    // Swift "Cancel Remaining Playlist Downloads": this row's playlist entries
+                    // that are still downloading or queued.
+                    if let Some(batch_id) =
+                        item.download.as_ref().and_then(|d| d.playlist_batch_id)
+                        && self.items.iter().any(|i| {
+                            i.is_downloading()
+                                && i.download
+                                    .as_ref()
+                                    .is_some_and(|d| d.playlist_batch_id == Some(batch_id))
+                        })
+                    {
+                        rows.push(menu_row(
+                            "ctx-cancel-playlist",
+                            "Cancel Remaining Playlist Downloads".into(),
+                            true,
+                            Box::new(move |this, _, cx| this.cancel_playlist_batch(batch_id, cx)),
+                        ));
+                    }
                     if !is_converting {
                         rows.push(design::divider_h().into_any_element());
                         rows.push(menu_row(

@@ -1252,6 +1252,7 @@ impl ConverterAppView {
                             dl.engine_fallback_reason = None;
                             dl.file_already_exists_path = None;
                             dl.auto_encode = *auto_encode;
+                            dl.queued_for_download = false;
                             dl.clear_live_state();
                         }
                         item.id
@@ -1488,6 +1489,7 @@ impl ConverterAppView {
                         });
                         if let Some(dl) = item.download.as_mut() {
                             dl.scheduled_at_utc = None;
+                            dl.queued_for_download = false;
                             dl.clear_live_state();
                             dl.file_already_exists_path = existing_path.clone();
                             dl.stage = if existing_path.is_some() {
@@ -1516,11 +1518,48 @@ impl ConverterAppView {
                         item.progress = 0.0;
                         if let Some(dl) = item.download.as_mut() {
                             dl.scheduled_at_utc = None;
+                            dl.queued_for_download = false;
                             dl.stage = "Cancelled".to_string();
                             dl.clear_live_state();
                         }
                         cx.notify();
                     }
+                }
+                DownloadEvent::PlaylistEntryQueued {
+                    job_id,
+                    batch_id,
+                    url,
+                    title,
+                    audio_only,
+                    auto_encode,
+                    auto_upload,
+                } => {
+                    if this.items.iter().any(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        return;
+                    }
+                    let dl_state = QueueDownloadState {
+                        job_id: *job_id,
+                        url: url.clone(),
+                        display_title: title.clone(),
+                        stage: "Queued".to_string(),
+                        audio_only: *audio_only,
+                        auto_encode: *auto_encode,
+                        queued_for_download: true,
+                        playlist_batch_id: Some(*batch_id),
+                        ..Default::default()
+                    };
+                    let mut placeholder = QueueItem::new_download_placeholder(
+                        dl_state,
+                        &this.settings.download_dir,
+                    );
+                    this.apply_default_item_flags(&mut placeholder);
+                    if *auto_upload {
+                        placeholder.auto_upload = true;
+                    }
+                    this.items.push(placeholder);
+                    cx.notify();
                 }
                 DownloadEvent::EnqueueFile(path) => {
                     this.enqueue_paths(vec![path.clone()], cx);

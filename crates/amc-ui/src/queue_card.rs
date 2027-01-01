@@ -672,6 +672,13 @@ pub fn render_queue_card(
     let is_downloading = item.status == ConversionStatus::Downloading;
     let is_scheduled_download = item.is_scheduled_download();
     let is_downloaded_source = item.is_downloaded_source();
+    // Playlist entry waiting for its turn (Swift `isQueuedForDownload`).
+    let dl_is_queued = is_downloading
+        && item.download.as_ref().is_some_and(|d| d.queued_for_download);
+    let dl_in_playlist = item
+        .download
+        .as_ref()
+        .is_some_and(|d| d.playlist_batch_id.is_some());
     // A download placeholder that failed or was cancelled before finishing.
     let is_failed_download = matches!(
         item.status,
@@ -717,6 +724,8 @@ pub fn render_queue_card(
                     }
                 };
                 format!("Scheduled {countdown}")
+            } else if dl.queued_for_download {
+                "Waiting for its turn in the playlist".to_string()
             } else if dl.is_stopping {
                 dl.stage.clone()
             } else if dl.is_live {
@@ -779,6 +788,8 @@ pub fn render_queue_card(
         let compact_status = if item.status == ConversionStatus::Downloading {
             if is_scheduled_download {
                 "Scheduled".to_string()
+            } else if dl_is_queued {
+                "Queued".to_string()
             } else {
                 format!("DL {:.0}%", item.progress * 100.0)
             }
@@ -1154,6 +1165,8 @@ pub fn render_queue_card(
         ConversionStatus::Downloading => {
             if is_scheduled_download {
                 "SCHEDULED".to_string()
+            } else if dl_is_queued {
+                "QUEUED".to_string()
             } else if dl_is_live {
                 "LIVE".to_string()
             } else if dl_is_waiting {
@@ -1179,7 +1192,7 @@ pub fn render_queue_card(
     let status_pill_icon = match item.status {
         _ if upload_pill.is_some() => upload_pill.map(|(_, _, _, icon)| icon).unwrap_or(AmcIcon::Clock),
         ConversionStatus::Downloading => {
-            if is_scheduled_download || dl_is_waiting {
+            if is_scheduled_download || dl_is_waiting || dl_is_queued {
                 AmcIcon::Clock
             } else if dl_is_live {
                 AmcIcon::RecordCircle
@@ -2811,7 +2824,7 @@ pub fn render_queue_card(
                                     })
                                     // Stop keeps the file (a second press forces it); nothing
                                     // is recorded while waiting for a stream, so Cancel covers it.
-                                    .when(is_downloading && !is_scheduled_download && !dl_is_waiting, |row| {
+                                    .when(is_downloading && !is_scheduled_download && !dl_is_waiting && !dl_is_queued, |row| {
                                         let stopping = item.download.as_ref().is_some_and(|d| d.is_stopping);
                                         let act = on_download_action.clone();
                                         row.child(
@@ -2874,6 +2887,10 @@ pub fn render_queue_card(
                                                 })
                                                 .tooltip(design::tooltip(if is_scheduled_download {
                                                     "Cancel scheduled download"
+                                                } else if dl_is_queued {
+                                                    "Skip this playlist entry (right-click the row to cancel the rest of the playlist)"
+                                                } else if dl_in_playlist {
+                                                    "Cancel and discard download (right-click the row to cancel the rest of the playlist)"
                                                 } else {
                                                     "Cancel and discard download"
                                                 }))

@@ -116,6 +116,12 @@ pub struct QueueDownloadState {
     /// Encode automatically once downloaded (per-row toggle, Swift `autoEncodeAfterDownload`).
     #[serde(default)]
     pub auto_encode: bool,
+    /// Playlist entry waiting for its turn to download (Swift `isQueuedForDownload`).
+    #[serde(default)]
+    pub queued_for_download: bool,
+    /// Playlist batch this row was queued with (Swift `playlistDownloadBatchID`).
+    #[serde(default)]
+    pub playlist_batch_id: Option<Uuid>,
 }
 
 impl QueueDownloadState {

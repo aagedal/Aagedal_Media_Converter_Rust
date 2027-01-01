@@ -7,6 +7,7 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
+    YtDlpPlaylistEntry,
     YtDlpStopLevel, YtDlpStopSignal, ensure_ytdlp_and_deno, fetch_upcoming_stream_start,
     inspect_ytdlp_url_routed_with_options, run_download_routed_with_control,
 };
@@ -84,6 +85,16 @@ impl DownloadJob {
             self.power_guard = None;
         }
     }
+}
+
+/// A playlist entry waiting for a download slot; its queue row already exists.
+struct PendingPlaylistEntry {
+    /// Job id of the queue row, reused when the download starts.
+    placeholder_id: Uuid,
+    url: String,
+    title: String,
+    quality: YtDlpQuality,
+    options: DownloadRequestOptions,
 }
 
 pub const CLIP_SECTION_PADDING_SECS: f64 = 5.0;
@@ -174,6 +185,17 @@ pub enum DownloadEvent {
         title: Option<String>,
         thumbnail_url: Option<String>,
     },
+    /// A playlist entry waits for its turn; its row is added to the queue right away
+    /// (Swift `startPlaylistDownload`).
+    PlaylistEntryQueued {
+        job_id: Uuid,
+        batch_id: Uuid,
+        url: String,
+        title: String,
+        audio_only: bool,
+        auto_encode: bool,
+        auto_upload: bool,
+    },
 }
 
 pub struct DownloadView {
@@ -190,7 +212,7 @@ pub struct DownloadView {
     growing_file_recording: bool,
     prefer_ytdlp_rs: bool,
     allow_private_network: bool,
-    pending_playlist_queue: Vec<(String, YtDlpQuality)>,
+    pending_playlist_queue: Vec<PendingPlaylistEntry>,
     selected_playlist_urls: HashSet<String>,
     url_input: Entity<InputState>,
     clip_enabled: bool,
@@ -530,6 +552,17 @@ impl DownloadView {
 
     /// Cancels an active download job or a scheduled download matching `id`.
     pub fn cancel_job_or_scheduled(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        // A playlist entry still waiting for its turn is skipped.
+        if let Some(pos) = self
+            .pending_playlist_queue
+            .iter()
+            .position(|e| e.placeholder_id == id)
+        {
+            self.pending_playlist_queue.remove(pos);
+            cx.emit(DownloadEvent::Cancelled { job_id: id });
+            cx.notify();
+            return;
+        }
         if self.scheduled.cancel(id) {
             if self.scheduled_storage_warning.is_none() {
                 let _ = self.scheduled.save_default();
@@ -641,6 +674,13 @@ impl DownloadView {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
             job.options.auto_encode = enabled;
         }
+        if let Some(entry) = self
+            .pending_playlist_queue
+            .iter_mut()
+            .find(|e| e.placeholder_id == id)
+        {
+            entry.options.auto_encode = enabled;
+        }
         if let Some(item) = self.scheduled.items.iter_mut().find(|i| i.id == id) {
             item.options.auto_encode = enabled;
             if self.scheduled_storage_warning.is_none() {
@@ -660,23 +700,85 @@ impl DownloadView {
         });
     }
 
+    /// Adds one queue row per available playlist entry right away and downloads them in
+    /// order, at most two at a time (Swift `startPlaylistDownload`). The encode and upload
+    /// choices are taken now, so changing them later doesn't affect queued entries.
+    pub fn queue_playlist_entries(
+        &mut self,
+        entries: Vec<YtDlpPlaylistEntry>,
+        audio_only: bool,
+        auto_encode: bool,
+        auto_upload: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let batch_id = Uuid::new_v4();
+        let is_audio_quality = matches!(
+            self.quality,
+            YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+        );
+        let quality = match (audio_only, is_audio_quality) {
+            (true, true) => self.quality,
+            (true, false) => YtDlpQuality::AudioM4a,
+            (false, true) => YtDlpQuality::Best,
+            (false, false) => self.quality,
+        };
+        let options = DownloadRequestOptions {
+            filename_restriction: self.filename_restriction,
+            cookie_profile: (!self.cookie_profile.trim().is_empty())
+                .then(|| self.cookie_profile.clone()),
+            auto_encode,
+            auto_upload,
+            deno_path: self.binaries.deno.clone(),
+            growing_file_recording: self.growing_file_recording,
+            ..Default::default()
+        };
+        let mut queued = 0;
+        for entry in entries.into_iter().filter(|e| e.unavailability.is_none()) {
+            queued += 1;
+            let placeholder_id = Uuid::new_v4();
+            let title = if entry.title.trim().is_empty() {
+                entry.url.clone()
+            } else {
+                entry.title.clone()
+            };
+            cx.emit(DownloadEvent::PlaylistEntryQueued {
+                job_id: placeholder_id,
+                batch_id,
+                url: entry.url.clone(),
+                title: title.clone(),
+                audio_only,
+                auto_encode: options.auto_encode,
+                auto_upload: options.auto_upload,
+            });
+            self.pending_playlist_queue.push(PendingPlaylistEntry {
+                placeholder_id,
+                url: entry.url,
+                title,
+                quality,
+                options: options.clone(),
+            });
+        }
+        self.pump_playlist_queue(cx);
+        queued
+    }
+
     fn pump_playlist_queue(&mut self, cx: &mut Context<Self>) {
         const MAX_CONCURRENT_PLAYLIST_DOWNLOADS: usize = 2;
         while self.active_count() < MAX_CONCURRENT_PLAYLIST_DOWNLOADS
             && !self.pending_playlist_queue.is_empty()
         {
-            let (url, quality) = self.pending_playlist_queue.remove(0);
-            let opts = DownloadRequestOptions {
-                filename_restriction: self.filename_restriction,
-                cookie_profile: (!self.cookie_profile.trim().is_empty())
-                    .then(|| self.cookie_profile.clone()),
-                auto_encode: self.auto_encode,
-                auto_upload: self.auto_upload,
-                deno_path: self.binaries.deno.clone(),
-                growing_file_recording: self.growing_file_recording,
-                ..Default::default()
-            };
-            self.start_download_url_with_options(url, quality, opts, cx);
+            let entry = self.pending_playlist_queue.remove(0);
+            let mut options = entry.options;
+            options.deno_path = self.binaries.deno.clone();
+            self.start_download_url_with_context(
+                entry.url,
+                entry.quality,
+                options,
+                Some(entry.placeholder_id),
+                Some(entry.title),
+                None,
+                cx,
+            );
         }
     }
 
@@ -2346,7 +2448,7 @@ impl Render for DownloadView {
                                                         .filter(|e| e.unavailability.is_none())
                                                         .map(|e| e.url.clone())
                                                         .collect();
-                                                    let selected_urls: Vec<String> = entries_preview
+                                                    let selected_entries: Vec<YtDlpPlaylistEntry> = entries_preview
                                                         .iter()
                                                         .filter(|e| {
                                                             e.unavailability.is_none()
@@ -2354,9 +2456,9 @@ impl Render for DownloadView {
                                                                     .selected_playlist_urls
                                                                     .contains(&e.url)
                                                         })
-                                                        .map(|e| e.url.clone())
+                                                        .cloned()
                                                         .collect();
-                                                    let sel_count = selected_urls.len();
+                                                    let sel_count = selected_entries.len();
                                                     b.child(
                                                         Button::new("dl-pl-sel-all")
                                                             .ghost()
@@ -2396,18 +2498,27 @@ impl Render for DownloadView {
                                                             ))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    let q = this.quality;
-                                                                    for u in &selected_urls {
-                                                                        this.pending_playlist_queue
-                                                                            .push((u.clone(), q));
-                                                                    }
                                                                     this.inspect_result = None;
                                                                     this.selected_playlist_urls
                                                                         .clear();
                                                                     this.notice = Some(format!(
                                                                         "Queued {sel_count} playlist item(s) (max 2 concurrent)."
                                                                     ));
-                                                                    this.pump_playlist_queue(cx);
+                                                                    let audio_only = matches!(
+                                                                        this.quality,
+                                                                        YtDlpQuality::AudioMp3
+                                                                            | YtDlpQuality::AudioM4a
+                                                                            | YtDlpQuality::AudioOpus
+                                                                    );
+                                                                    let (encode, upload) =
+                                                                        (this.auto_encode, this.auto_upload);
+                                                                    this.queue_playlist_entries(
+                                                                        selected_entries.clone(),
+                                                                        audio_only,
+                                                                        encode,
+                                                                        upload,
+                                                                        cx,
+                                                                    );
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -2687,7 +2798,11 @@ impl Render for DownloadView {
                                 .xsmall()
                                 .label("Clear Pending")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pending_playlist_queue.clear();
+                                    for entry in this.pending_playlist_queue.drain(..) {
+                                        cx.emit(DownloadEvent::Cancelled {
+                                            job_id: entry.placeholder_id,
+                                        });
+                                    }
                                     cx.notify();
                                 })),
                         ),
