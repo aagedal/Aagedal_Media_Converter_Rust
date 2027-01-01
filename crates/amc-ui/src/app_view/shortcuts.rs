@@ -30,6 +30,8 @@ impl ConverterAppView {
             } else if self.confirm_action.is_some() {
                 self.confirm_action = None;
                 cx.notify();
+            } else if self.recursive_prompt.is_some() {
+                self.close_recursive_encoding_prompt(window, cx);
             } else if self.inline_rename_item_id.is_some() || self.inline_rename_group_id.is_some() {
                 self.inline_rename_item_id = None;
                 self.inline_rename_group_id = None;
@@ -133,6 +135,7 @@ impl ConverterAppView {
         if self.show_about_modal
             || self.preset_override_target.is_some()
             || self.confirm_action.is_some()
+            || self.recursive_prompt.is_some()
         {
             cx.stop_propagation();
             return;

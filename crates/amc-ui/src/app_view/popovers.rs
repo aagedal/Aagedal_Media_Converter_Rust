@@ -822,13 +822,20 @@ impl ConverterAppView {
                             }),
                         ));
                     }
-                    if eff_preset.supports_recursive_encoding() {
-                        let cur_gens = self
-                            .find_item(id)
-                            .and_then(|i| i.recursive_generations);
+                    // Swift "Recursive Encoding" menu item: turns it on at 10
+                    // generations or off; the row button sets an exact count.
+                    let cur_gens = item.recursive_generations;
+                    let merging = self.is_merging_ungrouped_items()
+                        && self.items.iter().any(|i| i.id == id)
+                        && super::merge_clips::is_merge_eligible(item);
+                    if !is_converting
+                        && !item.is_downloading()
+                        && (cur_gens.is_some()
+                            || (eff_preset.supports_recursive_encoding() && !merging))
+                    {
                         let gen_lbl = match cur_gens {
-                            Some(n) => format!("Recursive Encode: ×{n} (cycle)"),
-                            None => "Recursive Encode: Off (cycle ×2–×100)".to_string(),
+                            Some(n) => format!("Recursive Encoding: On (×{n}) — Turn Off"),
+                            None => "Recursive Encoding: Off — Turn On".to_string(),
                         };
                         rows.push(menu_row(
                             "ctx-recursive",
@@ -837,18 +844,14 @@ impl ConverterAppView {
                             Box::new(move |this, _, cx| {
                                 if let Some(it) = this.find_item_mut(id) {
                                     it.recursive_generations = match it.recursive_generations {
-                                        None => Some(2),
-                                        Some(2) => Some(3),
-                                        Some(3) => Some(5),
-                                        Some(5) => Some(10),
-                                        Some(10) => Some(25),
-                                        Some(25) => Some(50),
-                                        Some(50) => Some(100),
-                                        _ => None,
+                                        None => Some(10),
+                                        Some(_) => None,
                                     };
                                     let msg = match it.recursive_generations {
-                                        Some(n) => format!("Recursive encoding set to ×{n} generations."),
-                                        None => "Recursive encoding disabled.".to_string(),
+                                        Some(n) => format!(
+                                            "Recursive encoding on: {n} generations. Use the row’s recursive button to change the count."
+                                        ),
+                                        None => "Recursive encoding off.".to_string(),
                                     };
                                     this.status_notice = Some(msg);
                                 }
@@ -856,6 +859,16 @@ impl ConverterAppView {
                                 cx.notify();
                             }),
                         ));
+                        if cur_gens.is_some() {
+                            rows.push(menu_row(
+                                "ctx-recursive-count",
+                                "Recursive Encoding Generations…".into(),
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    this.open_recursive_encoding_prompt(id, window, cx);
+                                }),
+                            ));
+                        }
                     }
                     rows.push(menu_row(
                         "ctx-timecode",

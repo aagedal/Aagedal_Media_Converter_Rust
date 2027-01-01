@@ -1479,6 +1479,161 @@ impl ConverterAppView {
             )
     }
 
+    /// Swift `recursiveEncodingClicked` (row button): asks for 2–100 generations.
+    pub(super) fn open_recursive_encoding_prompt(
+        &mut self,
+        item_id: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.find_item(item_id) else {
+            return;
+        };
+        if item.status == ConversionStatus::Converting {
+            return;
+        }
+        let current = item.recursive_generations.unwrap_or(10);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(current.to_string()));
+        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.save_recursive_encoding_prompt(window, cx);
+            }
+        });
+        input.update(cx, |inp, cx| inp.focus(window, cx));
+        self.context_menu = None;
+        self.show_tools_menu = false;
+        self.recursive_prompt = Some(RecursiveEncodingPrompt {
+            item_id,
+            input,
+            invalid: false,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Saves the prompt's value, or keeps it open with Swift's hint when the
+    /// value isn't a whole number from 2 to 100.
+    pub(super) fn save_recursive_encoding_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.recursive_prompt.as_mut() else {
+            return;
+        };
+        let raw = prompt.input.read(cx).value().to_string();
+        let Some(count) = parse_recursive_generations(&raw) else {
+            prompt.invalid = true;
+            cx.notify();
+            return;
+        };
+        let item_id = prompt.item_id;
+        if let Some(item) = self.find_item_mut(item_id)
+            && item.status != ConversionStatus::Converting
+        {
+            item.recursive_generations = Some(count);
+            self.persist_last_session();
+        }
+        self.close_recursive_encoding_prompt(window, cx);
+    }
+
+    pub(super) fn close_recursive_encoding_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recursive_prompt = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_recursive_encoding_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let Some(prompt) = self.recursive_prompt.as_ref() else {
+            return div().into_any_element();
+        };
+        let body = if prompt.invalid {
+            "Enter a whole number from 2 to 100. Each generation encodes the previous output, and all generations are saved."
+        } else {
+            "Each generation encodes the previous output using the selected preset. All generations are saved in a separate folder. Choose 2–100 total generations."
+        };
+        div()
+            .id("recursive-prompt-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_recursive_encoding_prompt(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(380.0))
+                    .p_5()
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(fg)
+                            .child("Recursive Encoding"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if prompt.invalid {
+                                Hsla::from(rgb(0xfca5a5))
+                            } else {
+                                muted
+                            })
+                            .child(body),
+                    )
+                    .child(Input::new(&prompt.input).small())
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("recursive-prompt-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_recursive_encoding_prompt(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("recursive-prompt-save")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Save")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_recursive_encoding_prompt(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// SwiftUI confirmation modal for destructive queue actions (Clear Queue, Delete Group).
     pub(super) fn render_confirm_modal(
         &self,
@@ -2063,4 +2218,18 @@ impl ConverterAppView {
             )
     }
 
+}
+
+/// Swift's recursive encoding prompt (queue row button).
+pub(super) struct RecursiveEncodingPrompt {
+    pub(super) item_id: QueueItemId,
+    pub(super) input: Entity<InputState>,
+    /// Shows Swift's "Enter a whole number from 2 to 100" hint.
+    pub(super) invalid: bool,
+    pub(super) _subscription: Subscription,
+}
+
+/// A whole number of recursive generations from 2 to 100 (Swift's prompt).
+pub(super) fn parse_recursive_generations(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|n| (2..=100).contains(n))
 }

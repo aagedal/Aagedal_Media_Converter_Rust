@@ -440,6 +440,8 @@ pub struct ConverterAppView {
     item_analytics_cancel_flags: HashMap<QueueItemId, CancelFlag>,
     /// Toolbar "Merge Clips" toggle (Swift `mergeClipsEnabled`, not persisted).
     merge_clips_enabled: bool,
+    /// Open recursive encoding generations prompt (Swift row button).
+    recursive_prompt: Option<sheets::RecursiveEncodingPrompt>,
 }
 
 impl Drop for ConverterAppView {

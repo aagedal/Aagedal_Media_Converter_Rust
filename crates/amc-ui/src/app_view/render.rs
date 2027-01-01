@@ -653,6 +653,7 @@ impl Render for ConverterAppView {
                 let e_remove = entity.clone();
 
                 let e_cancel_analytics = entity.clone();
+                let e_recursive = entity.clone();
                 let callbacks = QueueCardCallbacks {
                     on_select: Box::new(move |id, modifiers, window, cx| {
                         e_select.update(cx, |this, cx| {
@@ -992,6 +993,11 @@ impl Render for ConverterAppView {
                     on_cancel_analytics: Box::new(move |id, _, cx| {
                         e_cancel_analytics.update(cx, |this, cx| {
                             this.cancel_item_analytics(id, cx);
+                        });
+                    }),
+                    on_recursive_encoding: Box::new(move |id, window, cx| {
+                        e_recursive.update(cx, |this, cx| {
+                            this.open_recursive_encoding_prompt(id, window, cx);
                         });
                     }),
                 };
@@ -3254,6 +3260,9 @@ impl Render for ConverterAppView {
             })
             .when_some(self.confirm_action, |el, action| {
                 el.child(self.render_confirm_modal(action, cx))
+            })
+            .when(self.recursive_prompt.is_some(), |el| {
+                el.child(self.render_recursive_encoding_prompt(cx))
             })
             .when(self.show_watch_pending_popover, |el| {
                 el.child(self.render_watch_pending_popover(cx))

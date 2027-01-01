@@ -238,6 +238,8 @@ pub struct QueueCardCallbacks {
     pub on_remove: QueueCardAction,
     /// Cancels running post-conversion analytics (Swift `cancelAnalyticsButton`).
     pub on_cancel_analytics: QueueCardAction,
+    /// Swift `recursiveEncodingButton`: opens the 2–100 generations prompt.
+    pub on_recursive_encoding: QueueCardAction,
 }
 
 /// Swift `VideoFileCellView.mergeIndicator`: shown on clips the toolbar
@@ -623,6 +625,7 @@ pub fn render_queue_card(
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
     let on_cancel_analytics = callbacks.on_cancel_analytics;
+    let on_recursive_encoding = callbacks.on_recursive_encoding;
 
     let is_muted = item.audio_routing.as_ref().is_some_and(|r| r.mute_all);
     let has_bitmap_subtitles = item.metadata.as_ref().is_some_and(|m| {
@@ -1157,6 +1160,11 @@ pub fn render_queue_card(
     let show_progress_row = item.status == ConversionStatus::Converting;
     let can_encode_now = item.status == ConversionStatus::Waiting && !is_queue_converting;
     let can_override_preset = item.status != ConversionStatus::Converting && !is_queue_converting;
+    // Swift `recursiveEncodingButton`: shown once recursive encoding is on.
+    let recursive_gens = item.recursive_generations;
+    let can_edit_recursive = item.status != ConversionStatus::Converting
+        && effective_preset.supports_recursive_encoding()
+        && merge_indicator != Some(true);
     let has_preset_override = item.preset_override.is_some();
     let is_package_preset = matches!(effective_preset, ExportPreset::Dcp | ExportPreset::Imf);
 
@@ -2195,6 +2203,36 @@ pub fn render_queue_card(
                                         .tooltip(design::tooltip(encode_tip))
                                         .child(icon(AmcIcon::PlaySolid, 15.0, rgb(0x4ade80)))
                                         .into_any_element()
+                                })
+                                .when_some(recursive_gens, |el, gens| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("recursive-enc-{id}")))
+                                            .w(px(28.0))
+                                            .h(px(26.0))
+                                            .rounded(design::radius::SM)
+                                            .when(can_edit_recursive, |el| {
+                                                el.hover(|s| s.bg(design::surface::CAPSULE))
+                                                    .cursor_pointer()
+                                            })
+                                            .when(!can_edit_recursive, |el| el.opacity(0.4))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                if can_edit_recursive {
+                                                    on_recursive_encoding(id, window, cx);
+                                                }
+                                            })
+                                            .tooltip(design::tooltip(format!(
+                                                "Recursive encoding: {gens} generations. Click to configure."
+                                            )))
+                                            .child(icon(AmcIcon::Repeat, 14.0, rgb(0xc084fc))),
+                                    )
                                 })
                                 // Per-item Preset Override button (SwiftUI VideoFileCellView+Preset.swift)
                                 .child({

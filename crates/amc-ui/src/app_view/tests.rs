@@ -128,3 +128,15 @@ fn output_dir_writability_check_creates_missing_folders() {
     assert!(!conversion::output_dir_is_writable(&file.join("sub")));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[::core::prelude::v1::test]
+fn recursive_generations_prompt_accepts_two_to_one_hundred() {
+    use super::sheets::parse_recursive_generations;
+    assert_eq!(parse_recursive_generations("10"), Some(10));
+    assert_eq!(parse_recursive_generations(" 2 "), Some(2));
+    assert_eq!(parse_recursive_generations("100"), Some(100));
+    assert_eq!(parse_recursive_generations("1"), None);
+    assert_eq!(parse_recursive_generations("101"), None);
+    assert_eq!(parse_recursive_generations("5.5"), None);
+    assert_eq!(parse_recursive_generations(""), None);
+}
