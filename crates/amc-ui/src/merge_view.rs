@@ -195,6 +195,24 @@ impl GroupBaseline {
         !same_clips || self.markers != markers || self.name != name
     }
 
+    /// Aligns the saved trims to keyframes like the timeline's (Stream Copy) and re-anchors
+    /// the saved markers the same way, so an untouched editor stays clean.
+    fn align_to_keyframes(&mut self, path: Option<&Path>, keyframes: &HashMap<PathBuf, KeyframeIndex>) {
+        let mut changed = false;
+        for clip in self.clips.iter_mut() {
+            if path.is_some_and(|p| p != clip.path) {
+                continue;
+            }
+            if let Some(index) = keyframes.get(&clip.path) {
+                changed |= StitchingTimeline::align_trims_to_keyframes(clip, index);
+            }
+        }
+        if changed {
+            let clips = &self.clips;
+            self.markers.retain_mut(|m| m.resync_to_clips(clips));
+        }
+    }
+
     /// Drops a clip that was moved out of the group and re-anchors the saved markers, as
     /// the app does for the group's own markers.
     fn forget_clip(&mut self, clip_id: QueueItemId) {
@@ -762,14 +780,7 @@ impl MergeView {
             }
         }
         if let Some(base) = self.group_baseline.as_mut() {
-            for clip in base.clips.iter_mut() {
-                if path.is_some_and(|p| p != clip.path) {
-                    continue;
-                }
-                if let Some(index) = self.clip_keyframes.get(&clip.path) {
-                    StitchingTimeline::align_trims_to_keyframes(clip, index);
-                }
-            }
+            base.align_to_keyframes(path, &self.clip_keyframes);
         }
         if changed {
             self.resync_markers_to_clips();
@@ -6340,6 +6351,47 @@ mod tests {
         assert!(base.differs_from(&clips[..1], &markers, "Show"));
         assert!(base.differs_from(&clips, &[], "Show"));
         assert!(base.differs_from(&clips, &markers, "Show 2"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn keyframe_alignment_keeps_an_untouched_group_clean() {
+        let clip = |name: &str| {
+            let mut c = MergeClip::from_metadata(
+                uuid::Uuid::new_v4(),
+                PathBuf::from(format!("/card/{name}.mts")),
+                TrimPlan::default(),
+                None,
+            );
+            c.source_duration = Some(10.0);
+            c
+        };
+        let mut clips = vec![clip("A"), clip("B")];
+        clips[0].trim.start = Some(1.2);
+        let mut marker = TimelineMarker::new(10.8, "On B");
+        marker.clip_id = Some(clips[1].id);
+        marker.source_time = Some(2.0);
+        let mut base = GroupBaseline {
+            clips: clips.clone(),
+            markers: vec![marker.clone()],
+            name: "Show".into(),
+        };
+        let keyframes: HashMap<PathBuf, KeyframeIndex> = clips
+            .iter()
+            .map(|c| (c.path.clone(), KeyframeIndex::from_unsorted((0..10).map(f64::from).collect())))
+            .collect();
+
+        // The editor aligns its copy the way `align_stream_copy_trims` does.
+        let mut editor_clips = clips.clone();
+        for c in editor_clips.iter_mut() {
+            StitchingTimeline::align_trims_to_keyframes(c, &keyframes[&c.path]);
+        }
+        let mut editor_markers = vec![marker];
+        editor_markers.retain_mut(|m| m.resync_to_clips(&editor_clips));
+        assert_eq!(editor_clips[0].trim.start, Some(1.0));
+        assert!((editor_markers[0].sequence_time - 11.0).abs() < 1e-9);
+
+        base.align_to_keyframes(None, &keyframes);
+        assert!(!base.differs_from(&editor_clips, &editor_markers, "Show"));
     }
 
     #[::core::prelude::v1::test]
