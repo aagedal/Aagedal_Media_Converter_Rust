@@ -26,7 +26,8 @@ pub mod riff;
 pub mod xmp;
 
 pub use c2pa::{
-    BMFF_C2PA_UUID, C2paAction, C2paClaim, C2paData, C2paManifest, C2paSignatureInfo,
+    BMFF_C2PA_UUID, C2paAction, C2paClaim, C2paData, C2paIngredient, C2paManifest,
+    C2paSignatureInfo, C2paThumbnail, C2paTrainingPermission, is_generative_ai_source_type,
     parse_c2pa_manifest_store, read_c2pa_from_path,
 };
 pub use camera::{AscCdl, CameraMetadata};

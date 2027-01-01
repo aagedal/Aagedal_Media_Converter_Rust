@@ -51,26 +51,98 @@ pub struct C2paAction {
     pub software_agent: Option<String>,
     pub digital_source_type: Option<String>,
     pub when: Option<String>,
+    /// What was done, in the writer's words (`description`, or v1 `parameters.description`).
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// An asset this one was made from (`c2pa.ingredient`, any version).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct C2paIngredient {
+    pub title: Option<String>,
+    pub format: Option<String>,
+    /// `parentOf`, `componentOf` or `inputTo`.
+    pub relationship: Option<String>,
+}
+
+/// One `c2pa.training-mining` / `cawg.training-mining` entry, e.g. generative AI training
+/// not allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct C2paTrainingPermission {
+    /// e.g. `c2pa.ai_generative_training`.
+    pub category: String,
+    /// `allowed`, `notAllowed` or `constrained`.
+    #[serde(rename = "use")]
+    pub usage: String,
+    pub constraint_info: Option<String>,
+}
+
+/// A preview image signed into a manifest (`c2pa.thumbnail.claim.*` or
+/// `c2pa.thumbnail.ingredient.*`): what the signer saw.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct C2paThumbnail {
+    pub media_type: Option<String>,
+    pub data: Vec<u8>,
 }
 
 /// Parsed C2PA claim metadata (supports C2PA v1 and v2 CBOR claims).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct C2paClaim {
+    /// The v1 `claim_generator` string, else the v2 `claim_generator_info` name.
     pub claim_generator: String,
     pub claim_generator_version: Option<String>,
+    /// `claim_generator_info.name`, when the claim has one.
+    #[serde(default)]
+    pub claim_generator_info_name: Option<String>,
     pub title: Option<String>,
     pub format: Option<String>,
     pub instance_id: Option<String>,
     pub algorithm: Option<String>,
     pub assertion_labels: Vec<String>,
+    /// Number of assertions from earlier manifests this claim redacts.
+    #[serde(default)]
+    pub redacted_assertion_count: usize,
 }
 
-/// Parsed C2PA COSE signature metadata (algorithm & certificate subject CN if embedded).
+/// Parsed C2PA COSE signature metadata, read from the envelope and its leaf certificate.
+/// This describes who signed; nothing here verifies the signature or checks the signer
+/// against a trust list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct C2paSignatureInfo {
     pub algorithm: Option<String>,
+    /// Leaf certificate subject common name.
     pub signer_name: Option<String>,
     pub cert_count: usize,
+    /// True when the COSE envelope carries signature bytes.
+    #[serde(default)]
+    pub signed: bool,
+    /// Leaf certificate subject organization.
+    #[serde(default)]
+    pub signer_organization: Option<String>,
+    /// Leaf certificate issuer organization, else its common name.
+    #[serde(default)]
+    pub issuer: Option<String>,
+    /// Leaf certificate `notAfter`, in seconds since 1970 (UTC).
+    #[serde(default)]
+    pub certificate_expiry: Option<i64>,
+    /// Signing time from the RFC 3161 time-stamp token, in seconds since 1970 (UTC).
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    /// True when the signature carries a time-stamp token, readable or not.
+    #[serde(default)]
+    pub has_timestamp: bool,
+}
+
+impl C2paSignatureInfo {
+    /// "Name (Organization)", or whichever of the two the certificate has.
+    pub fn signer_description(&self) -> Option<String> {
+        match (&self.signer_name, &self.signer_organization) {
+            (Some(name), Some(org)) if name != org => Some(format!("{name} ({org})")),
+            (Some(name), _) => Some(name.clone()),
+            (None, Some(org)) => Some(org.clone()),
+            (None, None) => None,
+        }
+    }
 }
 
 /// A single C2PA manifest inside a manifest store.
@@ -80,7 +152,34 @@ pub struct C2paManifest {
     pub claim: C2paClaim,
     pub signature: C2paSignatureInfo,
     pub actions: Vec<C2paAction>,
+    /// Some action declares a generative-AI digital source type.
     pub is_ai_generated: bool,
+    #[serde(default)]
+    pub ingredients: Vec<C2paIngredient>,
+    /// From `stds.schema-org.CreativeWork` or IPTC assertions, without duplicates.
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
+    pub copyright: Option<String>,
+    #[serde(default)]
+    pub training_mining: Vec<C2paTrainingPermission>,
+    /// A CAWG identity assertion links the credential to a named person or organisation.
+    #[serde(default)]
+    pub has_identity_assertion: bool,
+    #[serde(skip)]
+    pub claim_thumbnail: Option<C2paThumbnail>,
+    #[serde(skip)]
+    pub ingredient_thumbnail: Option<C2paThumbnail>,
+}
+
+/// True for IPTC digital source types that declare generative AI, given the full IPTC URI
+/// or its last path component (Swift `C2PAFormatting.isGenerativeAI`).
+pub fn is_generative_ai_source_type(raw: &str) -> bool {
+    let key = raw.split('/').rfind(|s| !s.is_empty()).unwrap_or(raw);
+    matches!(
+        key,
+        "trainedAlgorithmicMedia" | "compositeWithTrainedAlgorithmicMedia" | "compositeSynthetic"
+    )
 }
 
 /// Parsed C2PA Content Credentials manifest store.
@@ -241,7 +340,7 @@ fn parse_single_manifest(manifest_box: &JumbfBox<'_>) -> Option<C2paManifest> {
 
     let mut claim = C2paClaim::default();
     let mut signature = C2paSignatureInfo::default();
-    let mut actions = Vec::new();
+    let mut details = AssertionDetails::default();
     let mut assertion_labels = Vec::new();
 
     for child in &manifest_box.children {
@@ -270,15 +369,9 @@ fn parse_single_manifest(manifest_box: &JumbfBox<'_>) -> Option<C2paManifest> {
             || lbl == "c2pa.assertions"
         {
             for assertion in &child.children {
-                if let Some(a_lbl) = assertion.description.label.clone() {
-                    assertion_labels.push(a_lbl.clone());
-                    if a_lbl.starts_with("c2pa.actions")
-                        && let Some(cb) =
-                            assertion.content_boxes.iter().find(|b| &b.box_type == b"cbor")
-                        && let Ok(val) = decode_cbor(cb.data)
-                    {
-                        actions.extend(parse_c2pa_actions(&val));
-                    }
+                if let Some(a_lbl) = assertion.description.label.as_deref() {
+                    assertion_labels.push(a_lbl.to_string());
+                    details.read(a_lbl, assertion);
                 }
             }
         }
@@ -288,13 +381,22 @@ fn parse_single_manifest(manifest_box: &JumbfBox<'_>) -> Option<C2paManifest> {
         claim.assertion_labels = assertion_labels;
     }
 
+    let AssertionDetails {
+        actions,
+        ingredients,
+        mut authors,
+        copyright,
+        training_mining,
+        has_identity_assertion,
+        claim_thumbnail,
+        ingredient_thumbnail,
+    } = details;
+    let mut seen = std::collections::HashSet::new();
+    authors.retain(|a| !a.is_empty() && seen.insert(a.clone()));
     let is_ai_generated = actions.iter().any(|a| {
-        a.digital_source_type.as_deref().is_some_and(|dst| {
-            let lower = dst.to_ascii_lowercase();
-            lower.contains("trainedalgorithmicmedia")
-                || lower.contains("algorithmicmedia")
-                || lower.contains("compositewithtrainedalgorithmicmedia")
-        })
+        a.digital_source_type
+            .as_deref()
+            .is_some_and(is_generative_ai_source_type)
     });
 
     Some(C2paManifest {
@@ -303,6 +405,210 @@ fn parse_single_manifest(manifest_box: &JumbfBox<'_>) -> Option<C2paManifest> {
         signature,
         actions,
         is_ai_generated,
+        ingredients,
+        authors,
+        copyright,
+        training_mining,
+        has_identity_assertion,
+        claim_thumbnail,
+        ingredient_thumbnail,
+    })
+}
+
+/// Assertion contents of one manifest, collected in one pass (Swift `C2PAManifestDetails`).
+#[derive(Default)]
+struct AssertionDetails {
+    actions: Vec<C2paAction>,
+    ingredients: Vec<C2paIngredient>,
+    authors: Vec<String>,
+    copyright: Option<String>,
+    training_mining: Vec<C2paTrainingPermission>,
+    has_identity_assertion: bool,
+    claim_thumbnail: Option<C2paThumbnail>,
+    ingredient_thumbnail: Option<C2paThumbnail>,
+}
+
+impl AssertionDetails {
+    fn read(&mut self, label: &str, assertion: &JumbfBox<'_>) {
+        let base = assertion_base_label(label);
+        if base.starts_with("c2pa.thumbnail.") {
+            let Some(thumbnail) = read_thumbnail(assertion) else {
+                return;
+            };
+            let slot = if base.contains("ingredient") {
+                &mut self.ingredient_thumbnail
+            } else {
+                &mut self.claim_thumbnail
+            };
+            slot.get_or_insert(thumbnail);
+            return;
+        }
+        if base.starts_with("cawg.identity") {
+            self.has_identity_assertion = true;
+            return;
+        }
+        let Some(value) = assertion_value(assertion) else {
+            return;
+        };
+        if base.starts_with("c2pa.actions") {
+            self.actions.extend(parse_c2pa_actions(&value));
+        } else if base.starts_with("c2pa.ingredient") {
+            self.ingredients.push(C2paIngredient {
+                title: text_field(&value, &["dc:title", "title"]),
+                format: text_field(&value, &["dc:format", "format"]),
+                relationship: text_field(&value, &["relationship"]),
+            });
+        } else if base == "stds.schema-org.CreativeWork" {
+            if let Some(author) = value.get_str("author") {
+                self.authors.extend(person_names(author));
+            }
+            if self.copyright.is_none() {
+                self.copyright = text_field(&value, &["copyrightNotice"]).or_else(|| {
+                    value
+                        .get_str("copyrightHolder")
+                        .and_then(|h| person_names(h).into_iter().next())
+                });
+            }
+        } else if base.starts_with("stds.iptc") {
+            if let Some(creators) = value.get_str("dc:creator") {
+                self.authors.extend(person_names(creators));
+            }
+            if self.copyright.is_none() {
+                self.copyright = value.get_str("dc:rights").and_then(localized_text);
+            }
+        } else if base == "c2pa.training-mining" || base == "cawg.training-mining" {
+            self.training_mining.extend(parse_training_mining(&value));
+        }
+    }
+}
+
+/// An assertion label without its `__N` instance suffix (`c2pa.ingredient__1`).
+fn assertion_base_label(label: &str) -> &str {
+    match label.rfind("__") {
+        Some(i)
+            if i + 2 < label.len() && label[i + 2..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            &label[..i]
+        }
+        _ => label,
+    }
+}
+
+/// The assertion's CBOR or JSON content, as CBOR.
+fn assertion_value(assertion: &JumbfBox<'_>) -> Option<CborValue> {
+    assertion.content_boxes.iter().find_map(|b| match &b.box_type {
+        b"cbor" => decode_cbor(b.data).ok(),
+        b"json" => serde_json::from_slice::<serde_json::Value>(b.data)
+            .ok()
+            .map(json_to_cbor),
+        _ => None,
+    })
+}
+
+fn json_to_cbor(value: serde_json::Value) -> CborValue {
+    use serde_json::Value;
+    match value {
+        Value::Null => CborValue::Null,
+        Value::Bool(b) => CborValue::Bool(b),
+        Value::Number(n) => match (n.as_u64(), n.as_i64()) {
+            (Some(u), _) => CborValue::Unsigned(u),
+            (None, Some(i)) => CborValue::Negative(i as i128),
+            _ => CborValue::Float(n.as_f64().unwrap_or_default()),
+        },
+        Value::String(s) => CborValue::Text(s),
+        Value::Array(items) => CborValue::Array(items.into_iter().map(json_to_cbor).collect()),
+        Value::Object(map) => CborValue::Map(
+            map.into_iter()
+                .map(|(k, v)| (CborValue::Text(k), json_to_cbor(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// The first non-empty text value among `keys`.
+fn text_field(value: &CborValue, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get_str(key)
+            .and_then(CborValue::as_text)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Names from a schema.org `author` / `copyrightHolder` or an IPTC `dc:creator`: a string,
+/// a `{ "name": … }` object, or a list of either.
+fn person_names(value: &CborValue) -> Vec<String> {
+    let one = |v: &CborValue| {
+        v.as_text()
+            .map(str::to_string)
+            .or_else(|| text_field(v, &["name"]))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    match value.as_array() {
+        Some(items) => items.iter().filter_map(one).collect(),
+        None => one(value).into_iter().collect(),
+    }
+}
+
+/// A plain string, or the first entry of a language-alternative map or list.
+fn localized_text(value: &CborValue) -> Option<String> {
+    if let Some(text) = value.as_text() {
+        let text = text.trim();
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    if let Some(items) = value.as_array() {
+        return items.iter().find_map(localized_text);
+    }
+    value
+        .as_map()?
+        .iter()
+        .find_map(|(_, v)| localized_text(v))
+}
+
+fn parse_training_mining(value: &CborValue) -> Vec<C2paTrainingPermission> {
+    let Some(entries) = value.get_str("entries").and_then(CborValue::as_map) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            Some(C2paTrainingPermission {
+                category: key.as_text()?.to_string(),
+                usage: text_field(entry, &["use"])?,
+                constraint_info: text_field(entry, &["constraint_info"]),
+            })
+        })
+        .collect()
+}
+
+/// Reads an embedded-file thumbnail assertion: a `bfdb` description (toggles, media type)
+/// and the image bytes in `bidb`.
+fn read_thumbnail(assertion: &JumbfBox<'_>) -> Option<C2paThumbnail> {
+    const MAX_THUMBNAIL_BYTES: usize = 16 * 1024 * 1024;
+    let data = assertion
+        .content_boxes
+        .iter()
+        .find(|b| &b.box_type == b"bidb")?
+        .data;
+    if data.is_empty() || data.len() > MAX_THUMBNAIL_BYTES {
+        return None;
+    }
+    let media_type = assertion
+        .content_boxes
+        .iter()
+        .find(|b| &b.box_type == b"bfdb")
+        .and_then(|b| {
+            let mut reader = BinaryReader::new(b.data);
+            reader.read_u8().ok()?;
+            reader.read_c_string().ok()
+        })
+        .filter(|s| !s.is_empty());
+    Some(C2paThumbnail {
+        media_type,
+        data: data.to_vec(),
     })
 }
 
@@ -341,6 +647,7 @@ fn parse_c2pa_claim(val: &CborValue) -> C2paClaim {
             if claim.claim_generator.is_empty() {
                 claim.claim_generator = name.to_string();
             }
+            claim.claim_generator_info_name = Some(name.to_string());
             claim.claim_generator_version = info_obj
                 .get_str("version")
                 .and_then(CborValue::as_text)
@@ -348,19 +655,25 @@ fn parse_c2pa_claim(val: &CborValue) -> C2paClaim {
         }
     }
 
-    // Extract referenced assertion labels
-    let refs = val
-        .get_str("assertions")
-        .or_else(|| val.get_str("created_assertions"))
-        .and_then(CborValue::as_array);
-    if let Some(arr) = refs {
-        for item in arr {
-            if let Some(url) = item.get_str("url").and_then(CborValue::as_text) {
-                let short = url.rsplit('/').next().unwrap_or(url);
-                claim.assertion_labels.push(short.to_string());
-            }
+    // Extract referenced assertion labels (v1 `assertions`; v2 created, then gathered)
+    let refs: Vec<&CborValue> = match val.get_str("assertions").and_then(CborValue::as_array) {
+        Some(arr) => arr.iter().collect(),
+        None => ["created_assertions", "gathered_assertions"]
+            .iter()
+            .filter_map(|key| val.get_str(key).and_then(CborValue::as_array))
+            .flatten()
+            .collect(),
+    };
+    for item in refs {
+        if let Some(url) = item.get_str("url").and_then(CborValue::as_text) {
+            let short = url.rsplit('/').next().unwrap_or(url);
+            claim.assertion_labels.push(short.to_string());
         }
     }
+    claim.redacted_assertion_count = val
+        .get_str("redacted_assertions")
+        .and_then(CborValue::as_array)
+        .map_or(0, <[CborValue]>::len);
 
     claim
 }
@@ -387,11 +700,16 @@ fn parse_c2pa_actions(val: &CborValue) -> Vec<C2paAction> {
             .get_str("when")
             .and_then(CborValue::as_text)
             .map(str::to_string);
+        let description = text_field(item, &["description"]).or_else(|| {
+            item.get_str("parameters")
+                .and_then(|p| text_field(p, &["description"]))
+        });
         out.push(C2paAction {
             action: action.to_string(),
             software_agent,
             digital_source_type,
             when,
+            description,
         });
     }
     out
@@ -421,6 +739,23 @@ fn parse_cose_signature(val: &CborValue) -> C2paSignatureInfo {
         extract_x5chain(&arr[1], &mut info);
     }
 
+    // RFC 3161 time-stamp tokens in the unprotected header (`sigTst2` in v2, `sigTst` in v1).
+    let tokens: Vec<&[u8]> = ["sigTst2", "sigTst"]
+        .iter()
+        .filter_map(|key| arr[1].get_str(key))
+        .filter_map(|tst| tst.get_str("tstTokens").and_then(CborValue::as_array))
+        .flatten()
+        .filter_map(|token| token.get_str("val").and_then(CborValue::as_bytes))
+        .filter(|token| !token.is_empty())
+        .collect();
+    info.has_timestamp = !tokens.is_empty();
+    info.timestamp = tokens.into_iter().find_map(timestamp_signing_time);
+
+    info.signed = arr
+        .get(3)
+        .and_then(CborValue::as_bytes)
+        .is_some_and(|sig| !sig.is_empty());
+
     info
 }
 
@@ -438,18 +773,235 @@ fn cose_alg_name(v: &CborValue) -> Option<&'static str> {
 }
 
 fn extract_x5chain(map: &CborValue, info: &mut C2paSignatureInfo) {
-    let Some(chain) = map.get_int(33) else {
+    let Some(chain) = map.get_int(33).or_else(|| map.get_str("x5chain")) else {
         return;
     };
-    if let Some(single_cert) = chain.as_bytes() {
+    let leaf = if let Some(single_cert) = chain.as_bytes() {
         info.cert_count = 1;
-        info.signer_name = extract_x509_subject_cn(single_cert);
+        single_cert
     } else if let Some(certs) = chain.as_array() {
         info.cert_count = certs.len();
-        if let Some(first_der) = certs.first().and_then(CborValue::as_bytes) {
-            info.signer_name = extract_x509_subject_cn(first_der);
+        match certs.first().and_then(CborValue::as_bytes) {
+            Some(first_der) => first_der,
+            None => return,
+        }
+    } else {
+        return;
+    };
+    match read_certificate(leaf) {
+        Some(cert) => {
+            info.signer_name = cert.common_name;
+            info.signer_organization = cert.organization;
+            info.issuer = cert.issuer;
+            info.certificate_expiry = cert.expiry;
+        }
+        None => info.signer_name = extract_x509_subject_cn(leaf),
+    }
+}
+
+/// Signer details from a DER X.509 certificate (Swift `C2PACertificateReader`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CertificateDetails {
+    common_name: Option<String>,
+    organization: Option<String>,
+    /// Issuer organization, else issuer common name.
+    issuer: Option<String>,
+    /// `notAfter`, in seconds since 1970 (UTC).
+    expiry: Option<i64>,
+}
+
+const OID_COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03];
+const OID_ORGANIZATION: [u8; 3] = [0x55, 0x04, 0x0A];
+
+/// Walks `Certificate → TBSCertificate → issuer, validity, subject`.
+fn read_certificate(der: &[u8]) -> Option<CertificateDetails> {
+    let (0x30, certificate, _) = der_read(der)? else {
+        return None;
+    };
+    let (0x30, tbs, _) = der_read(certificate)? else {
+        return None;
+    };
+    let mut fields = der_children(tbs).into_iter();
+    let mut serial = fields.next()?;
+    if serial.0 == 0xA0 {
+        serial = fields.next()?; // explicit [0] version
+    }
+    if serial.0 != 0x02 {
+        return None;
+    }
+    let _signature_algorithm = fields.next()?;
+    let (0x30, issuer) = fields.next()? else {
+        return None;
+    };
+    let (0x30, validity) = fields.next()? else {
+        return None;
+    };
+    let (0x30, subject) = fields.next()? else {
+        return None;
+    };
+    let issuer = name_attributes(issuer);
+    let subject = name_attributes(subject);
+    let attribute = |attrs: &[(&[u8], String)], oid: &[u8]| {
+        attrs
+            .iter()
+            .rev()
+            .find(|(o, _)| *o == oid)
+            .map(|(_, v)| v.clone())
+    };
+    Some(CertificateDetails {
+        common_name: attribute(&subject, &OID_COMMON_NAME),
+        organization: attribute(&subject, &OID_ORGANIZATION),
+        issuer: attribute(&issuer, &OID_ORGANIZATION)
+            .or_else(|| attribute(&issuer, &OID_COMMON_NAME)),
+        expiry: der_children(validity)
+            .get(1)
+            .and_then(|(tag, value)| der_time(*tag, value)),
+    })
+}
+
+/// One DER TLV: `(tag, content, rest)`. Only low-number tags, as X.509 uses.
+fn der_read(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = data.split_first()?;
+    if tag & 0x1F == 0x1F {
+        return None;
+    }
+    let (&first, mut rest) = rest.split_first()?;
+    let len = if first < 0x80 {
+        first as usize
+    } else {
+        let n = (first & 0x7F) as usize;
+        if n == 0 || n > 4 || rest.len() < n {
+            return None;
+        }
+        let len = rest[..n].iter().fold(0usize, |acc, &b| (acc << 8) | b as usize);
+        rest = &rest[n..];
+        len
+    };
+    (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+}
+
+fn der_children(mut content: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    while let Some((tag, value, rest)) = der_read(content) {
+        out.push((tag, value));
+        content = rest;
+    }
+    out
+}
+
+/// `Name → RDN SET → AttributeTypeAndValue (OID, string)`, in certificate order.
+fn name_attributes(name: &[u8]) -> Vec<(&[u8], String)> {
+    let mut out = Vec::new();
+    for (tag, rdn) in der_children(name) {
+        if tag != 0x31 {
+            continue;
+        }
+        for (tag, attribute) in der_children(rdn) {
+            if tag != 0x30 {
+                continue;
+            }
+            if let [(0x06, oid), (value_tag, value), ..] = der_children(attribute).as_slice()
+                && let Some(text) = der_string(*value_tag, value)
+            {
+                out.push((*oid, text));
+            }
         }
     }
+    out
+}
+
+fn der_string(tag: u8, value: &[u8]) -> Option<String> {
+    let text = match tag {
+        // UTF8String, PrintableString, TeletexString, IA5String, VisibleString
+        0x0C | 0x13 | 0x14 | 0x16 | 0x1A => String::from_utf8_lossy(value).into_owned(),
+        // BMPString (UTF-16BE)
+        0x1E => {
+            let units: Vec<u16> = value
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// A DER `UTCTime` (`YYMMDDHHMM[SS]Z`) or `GeneralizedTime`, in seconds since 1970.
+fn der_time(tag: u8, value: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(value).ok()?;
+    match tag {
+        0x17 => {
+            let body = text.strip_suffix('Z')?;
+            if !(body.len() == 10 || body.len() == 12) || !body.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let yy: i64 = body[0..2].parse().ok()?;
+            let year = if yy < 50 { 2000 + yy } else { 1900 + yy };
+            let seconds = if body.len() == 12 { &body[10..12] } else { "00" };
+            civil_epoch(year, &format!("{}{seconds}", &body[2..10]))
+        }
+        0x18 => generalized_time(text),
+        _ => None,
+    }
+}
+
+/// `YYYYMMDDHHMMSS[.fff]Z`, in seconds since 1970.
+fn generalized_time(text: &str) -> Option<i64> {
+    let body = text.strip_suffix('Z')?;
+    let whole = body.split('.').next().unwrap_or(body);
+    if whole.len() != 14 || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    civil_epoch(whole[0..4].parse().ok()?, &whole[4..14])
+}
+
+/// `year` plus `MMDDHHMMSS` in UTC, in seconds since 1970.
+fn civil_epoch(year: i64, rest: &str) -> Option<i64> {
+    let field = |i: usize| rest.get(i..i + 2)?.parse::<i64>().ok();
+    let (month, day) = (field(0)?, field(2)?);
+    let (hour, minute, second) = (field(4)?, field(6)?, field(8)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Days from 1970-01-01 (Howard Hinnant's `days_from_civil`).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// The signing time in an RFC 3161 time-stamp token, without full CMS parsing: the token's
+/// TSTInfo (which holds `genTime`) precedes its certificates, so the first well-formed DER
+/// GeneralizedTime is the time-stamp (Swift `C2PATimestampReader`).
+fn timestamp_signing_time(token: &[u8]) -> Option<i64> {
+    const YEAR_2000: i64 = 946_684_800;
+    const YEAR_2101: i64 = 4_133_980_800;
+    (0..token.len().saturating_sub(2)).find_map(|i| {
+        if token[i] != 0x18 {
+            return None;
+        }
+        let len = token[i + 1] as usize;
+        let text = token.get(i + 2..i + 2 + len)?;
+        if !(15..=24).contains(&len) {
+            return None;
+        }
+        // Reject implausible matches (stray bytes that happen to look like a time).
+        generalized_time(std::str::from_utf8(text).ok()?)
+            .filter(|t| (YEAR_2000..YEAR_2101).contains(t))
+    })
 }
 
 /// Lightweight DER scanner for X.509 Common Name (`2.5.4.3`, OID `55 04 03`) in the subject DN.
@@ -799,5 +1351,380 @@ mod tests {
         assert_eq!(active.label, "urn:c2pa:1234");
         assert_eq!(active.claim.claim_generator, "Aagedal/5.0");
         assert_eq!(active.claim.title.as_deref(), Some("Master.mov"));
+    }
+
+    /// Minimal CBOR encoder for building test manifests.
+    fn cbor(value: &CborValue) -> Vec<u8> {
+        fn head(out: &mut Vec<u8>, major: u8, n: u64) {
+            let m = major << 5;
+            match n {
+                0..=23 => out.push(m | n as u8),
+                24..=0xFF => out.extend([m | 24, n as u8]),
+                0x100..=0xFFFF => {
+                    out.push(m | 25);
+                    out.extend((n as u16).to_be_bytes());
+                }
+                _ => {
+                    out.push(m | 26);
+                    out.extend((n as u32).to_be_bytes());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        match value {
+            CborValue::Unsigned(n) => head(&mut out, 0, *n),
+            CborValue::Negative(n) => head(&mut out, 1, (-1 - *n) as u64),
+            CborValue::Bytes(b) => {
+                head(&mut out, 2, b.len() as u64);
+                out.extend(b);
+            }
+            CborValue::Text(s) => {
+                head(&mut out, 3, s.len() as u64);
+                out.extend(s.as_bytes());
+            }
+            CborValue::Array(items) => {
+                head(&mut out, 4, items.len() as u64);
+                items.iter().for_each(|i| out.extend(cbor(i)));
+            }
+            CborValue::Map(pairs) => {
+                head(&mut out, 5, pairs.len() as u64);
+                for (k, v) in pairs {
+                    out.extend(cbor(k));
+                    out.extend(cbor(v));
+                }
+            }
+            CborValue::Tag(tag, inner) => {
+                head(&mut out, 6, *tag);
+                out.extend(cbor(inner));
+            }
+            CborValue::Bool(b) => out.push(if *b { 0xF5 } else { 0xF4 }),
+            CborValue::Null => out.push(0xF6),
+            CborValue::Float(_) => unimplemented!(),
+        }
+        out
+    }
+
+    fn text(s: &str) -> CborValue {
+        CborValue::Text(s.to_string())
+    }
+
+    fn map(pairs: &[(&str, CborValue)]) -> CborValue {
+        CborValue::Map(pairs.iter().map(|(k, v)| (text(k), v.clone())).collect())
+    }
+
+    /// One DER TLV.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            n @ 0..=0x7F => out.push(n as u8),
+            n @ 0x80..=0xFF => out.extend([0x81, n as u8]),
+            n => {
+                out.push(0x82);
+                out.extend((n as u16).to_be_bytes());
+            }
+        }
+        out.extend(content);
+        out
+    }
+
+    fn der_name(attrs: &[(&[u8; 3], &str)]) -> Vec<u8> {
+        let rdns: Vec<u8> = attrs
+            .iter()
+            .flat_map(|(oid, value)| {
+                let atv = [tlv(0x06, *oid), tlv(0x0C, value.as_bytes())].concat();
+                tlv(0x31, &tlv(0x30, &atv))
+            })
+            .collect();
+        tlv(0x30, &rdns)
+    }
+
+    /// A certificate with just the fields the reader walks, then a stub key and signature.
+    fn certificate(issuer: &[(&[u8; 3], &str)], subject: &[(&[u8; 3], &str)]) -> Vec<u8> {
+        let ecdsa_sha256 = tlv(0x30, &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]));
+        let validity = [
+            tlv(0x17, b"250101000000Z"),
+            tlv(0x18, b"20301231235959Z"),
+        ]
+        .concat();
+        let tbs = [
+            tlv(0xA0, &tlv(0x02, &[2])),
+            tlv(0x02, &[0x01, 0x23]),
+            ecdsa_sha256.clone(),
+            der_name(issuer),
+            tlv(0x30, &validity),
+            der_name(subject),
+            tlv(0x30, &[ecdsa_sha256.clone(), tlv(0x03, &[0, 4, 1, 2])].concat()),
+        ]
+        .concat();
+        tlv(
+            0x30,
+            &[tlv(0x30, &tbs), ecdsa_sha256, tlv(0x03, &[0, 0x30, 0x00])].concat(),
+        )
+    }
+
+    #[test]
+    fn reads_signer_issuer_and_expiry_from_the_leaf_certificate() {
+        let cert = certificate(
+            &[(&OID_COMMON_NAME, "Root CA"), (&OID_ORGANIZATION, "Trust Co")],
+            &[(&OID_ORGANIZATION, "Example Films"), (&OID_COMMON_NAME, "Camera 7")],
+        );
+        let details = read_certificate(&cert).unwrap();
+        assert_eq!(details.common_name.as_deref(), Some("Camera 7"));
+        assert_eq!(details.organization.as_deref(), Some("Example Films"));
+        assert_eq!(details.issuer.as_deref(), Some("Trust Co"));
+        // 2030-12-31 23:59:59 UTC
+        assert_eq!(details.expiry, Some(1_924_991_999));
+
+        // Without an issuer organization, the issuer's common name stands in.
+        let cert = certificate(&[(&OID_COMMON_NAME, "Root CA")], &[(&OID_COMMON_NAME, "Solo")]);
+        let details = read_certificate(&cert).unwrap();
+        assert_eq!(details.issuer.as_deref(), Some("Root CA"));
+        assert_eq!(details.organization, None);
+    }
+
+    #[test]
+    fn reads_der_times() {
+        assert_eq!(der_time(0x17, b"700101000000Z"), Some(0));
+        assert_eq!(der_time(0x17, b"491231235959Z"), Some(2_524_607_999));
+        assert_eq!(der_time(0x18, b"20240229120000Z"), Some(1_709_208_000));
+        assert_eq!(der_time(0x18, b"20240229120000.250Z"), Some(1_709_208_000));
+        assert_eq!(der_time(0x18, b"20241301000000Z"), None);
+        assert_eq!(der_time(0x18, b"20240229120000+0100"), None);
+    }
+
+    #[test]
+    fn finds_the_signing_time_in_a_time_stamp_token() {
+        // Stray 0x18 bytes before the real GeneralizedTime must not match.
+        let mut token = vec![0x30, 0x18, 0x02, 0x01, 0x18, 0x03, b'x', b'y', b'z'];
+        token.extend(tlv(0x18, b"20260315083000.5Z"));
+        token.extend(tlv(0x18, b"20240101000000Z")); // a later certificate date
+        // 2026-03-15 08:30:00 UTC
+        assert_eq!(timestamp_signing_time(&token), Some(1_773_563_400));
+        // Years outside 2000…2100 are rejected as implausible.
+        assert_eq!(timestamp_signing_time(&tlv(0x18, b"19990101000000Z")), None);
+    }
+
+    /// A v2 manifest with a signature, time-stamp, and the assertions Swift shows.
+    fn detailed_manifest(label: &str, generator: &str, signer: &str) -> Vec<u8> {
+        let claim = map(&[
+            (
+                "claim_generator_info",
+                CborValue::Array(vec![map(&[("name", text(generator)), ("version", text("2.1"))])]),
+            ),
+            ("dc:title", text("Finished.mp4")),
+            ("dc:format", text("video/mp4")),
+            (
+                "created_assertions",
+                CborValue::Array(vec![map(&[(
+                    "url",
+                    text("self#jumbf=c2pa.assertions/c2pa.actions.v2"),
+                )])]),
+            ),
+            (
+                "redacted_assertions",
+                CborValue::Array(vec![text("a"), text("b")]),
+            ),
+        ]);
+        let mut claim_body = BinaryWriter::new();
+        claim_body.write_iso_box(b"cbor", &cbor(&claim));
+        let claim_box = make_jumb(b"c2cl", "c2pa.claim.v2", claim_body.as_slice());
+
+        let cert = certificate(
+            &[(&OID_ORGANIZATION, "Trust Co")],
+            &[(&OID_COMMON_NAME, signer), (&OID_ORGANIZATION, "Example Films")],
+        );
+        let protected = map(&[]);
+        let protected = match protected {
+            CborValue::Map(mut pairs) => {
+                pairs.push((CborValue::Unsigned(1), CborValue::Negative(-7)));
+                pairs.push((CborValue::Unsigned(33), CborValue::Bytes(cert)));
+                CborValue::Map(pairs)
+            }
+            _ => unreachable!(),
+        };
+        let token = tlv(0x30, &tlv(0x18, b"20260315083000Z"));
+        let unprotected = map(&[(
+            "sigTst2",
+            map(&[(
+                "tstTokens",
+                CborValue::Array(vec![map(&[("val", CborValue::Bytes(token))])]),
+            )]),
+        )]);
+        let cose = CborValue::Tag(
+            18,
+            Box::new(CborValue::Array(vec![
+                CborValue::Bytes(cbor(&protected)),
+                unprotected,
+                CborValue::Null,
+                CborValue::Bytes(vec![7; 64]),
+            ])),
+        );
+        let mut sig_body = BinaryWriter::new();
+        sig_body.write_iso_box(b"cbor", &cbor(&cose));
+        let sig_box = make_jumb(b"c2cs", "c2pa.signature", sig_body.as_slice());
+
+        let assertion = |label: &str, kind: &[u8; 4], body: Vec<u8>| {
+            let mut content = BinaryWriter::new();
+            content.write_iso_box(kind, &body);
+            make_jumb(b"cbor", label, content.as_slice())
+        };
+        let actions = map(&[(
+            "actions",
+            CborValue::Array(vec![
+                map(&[
+                    ("action", text("c2pa.created")),
+                    (
+                        "digitalSourceType",
+                        text("http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture"),
+                    ),
+                ]),
+                map(&[
+                    ("action", text("c2pa.edited")),
+                    ("softwareAgent", map(&[("name", text("Editor 3"))])),
+                    ("description", text("Generative fill")),
+                    (
+                        "digitalSourceType",
+                        text("http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia"),
+                    ),
+                ]),
+            ]),
+        )]);
+        let ingredient = map(&[
+            ("dc:title", text("Camera.mov")),
+            ("dc:format", text("video/quicktime")),
+            ("relationship", text("parentOf")),
+        ]);
+        let training = map(&[(
+            "entries",
+            map(&[
+                ("c2pa.ai_generative_training", map(&[("use", text("notAllowed"))])),
+                (
+                    "c2pa.data_mining",
+                    map(&[("use", text("constrained")), ("constraint_info", text("ask first"))]),
+                ),
+            ]),
+        )]);
+        let creative_work = br#"{"@type":"CreativeWork","author":[{"@type":"Person","name":"Ada Example"},{"name":"Ada Example"}],"copyrightNotice":"(c) 2026 Example Films"}"#;
+        let iptc = br#"{"dc:creator":["Ada Example","Bo Example"],"dc:rights":"ignored once set"}"#;
+        let mut thumb_desc = vec![0x00];
+        thumb_desc.extend(b"image/jpeg\0");
+        let mut thumb = BinaryWriter::new();
+        thumb.write_iso_box(b"bfdb", &thumb_desc);
+        thumb.write_iso_box(b"bidb", &[0xFF, 0xD8, 0xFF, 0xD9]);
+        let mut ingredient_thumb = BinaryWriter::new();
+        ingredient_thumb.write_iso_box(b"bidb", &[0x89, b'P', b'N', b'G']);
+
+        let assertions = [
+            assertion("c2pa.actions.v2", b"cbor", cbor(&actions)),
+            assertion("c2pa.ingredient.v3", b"cbor", cbor(&ingredient)),
+            assertion("c2pa.training-mining", b"cbor", cbor(&training)),
+            assertion("stds.schema-org.CreativeWork", b"json", creative_work.to_vec()),
+            assertion("stds.iptc", b"json", iptc.to_vec()),
+            assertion("cawg.identity", b"cbor", cbor(&map(&[]))),
+            make_jumb(b"bfdb", "c2pa.thumbnail.claim.jpeg", thumb.as_slice()),
+            make_jumb(b"bfdb", "c2pa.thumbnail.ingredient__1.png", ingredient_thumb.as_slice()),
+        ]
+        .concat();
+        let assertion_store = make_jumb(b"c2as", "c2pa.assertions", &assertions);
+        make_jumb(
+            b"c2ma",
+            label,
+            &[claim_box, assertion_store, sig_box].concat(),
+        )
+    }
+
+    #[test]
+    fn parses_signature_and_assertion_details() {
+        let store = make_jumb(
+            b"c2pa",
+            "c2pa",
+            &[
+                detailed_manifest("urn:c2pa:first", "Camera App", "Camera 7"),
+                detailed_manifest("urn:c2pa:second", "Editor", "Desk 2"),
+            ]
+            .concat(),
+        );
+        let parsed = parse_c2pa_manifest_store(&store, "Test").unwrap();
+        assert_eq!(parsed.manifests.len(), 2);
+        let m = parsed.active_manifest().unwrap();
+        assert_eq!(m.label, "urn:c2pa:second");
+
+        assert_eq!(m.claim.claim_generator, "Editor");
+        assert_eq!(m.claim.claim_generator_info_name.as_deref(), Some("Editor"));
+        assert_eq!(m.claim.claim_generator_version.as_deref(), Some("2.1"));
+        assert_eq!(m.claim.format.as_deref(), Some("video/mp4"));
+        assert_eq!(m.claim.assertion_labels, vec!["c2pa.actions.v2"]);
+        assert_eq!(m.claim.redacted_assertion_count, 2);
+
+        let sig = &m.signature;
+        assert!(sig.signed);
+        assert_eq!(sig.algorithm.as_deref(), Some("ES256"));
+        assert_eq!(sig.cert_count, 1);
+        assert_eq!(sig.signer_description().as_deref(), Some("Desk 2 (Example Films)"));
+        assert_eq!(sig.issuer.as_deref(), Some("Trust Co"));
+        assert_eq!(sig.certificate_expiry, Some(1_924_991_999));
+        assert!(sig.has_timestamp);
+        assert_eq!(sig.timestamp, Some(1_773_563_400));
+
+        assert_eq!(m.actions.len(), 2);
+        assert_eq!(m.actions[1].software_agent.as_deref(), Some("Editor 3"));
+        assert_eq!(m.actions[1].description.as_deref(), Some("Generative fill"));
+        assert!(m.is_ai_generated);
+        assert_eq!(
+            m.ingredients,
+            vec![C2paIngredient {
+                title: Some("Camera.mov".into()),
+                format: Some("video/quicktime".into()),
+                relationship: Some("parentOf".into()),
+            }]
+        );
+        assert_eq!(m.training_mining.len(), 2);
+        assert_eq!(m.training_mining[0].category, "c2pa.ai_generative_training");
+        assert_eq!(m.training_mining[0].usage, "notAllowed");
+        assert_eq!(m.training_mining[1].constraint_info.as_deref(), Some("ask first"));
+        assert_eq!(m.authors, vec!["Ada Example", "Bo Example"]);
+        assert_eq!(m.copyright.as_deref(), Some("(c) 2026 Example Films"));
+        assert!(m.has_identity_assertion);
+
+        let claim_thumb = m.claim_thumbnail.as_ref().unwrap();
+        assert_eq!(claim_thumb.media_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(claim_thumb.data, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        let ingredient_thumb = m.ingredient_thumbnail.as_ref().unwrap();
+        assert_eq!(ingredient_thumb.media_type, None);
+        assert_eq!(ingredient_thumb.data, vec![0x89, b'P', b'N', b'G']);
+    }
+
+    #[test]
+    fn unsigned_manifests_and_plain_algorithmic_media_are_not_flagged() {
+        let actions = map(&[(
+            "actions",
+            CborValue::Array(vec![map(&[
+                ("action", text("c2pa.created")),
+                ("digitalSourceType", text("http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicMedia")),
+            ])]),
+        )]);
+        let mut content = BinaryWriter::new();
+        content.write_iso_box(b"cbor", &cbor(&actions));
+        let assertion = make_jumb(b"cbor", "c2pa.actions", content.as_slice());
+        let assertion_store = make_jumb(b"c2as", "c2pa.assertions", &assertion);
+        let manifest = make_jumb(b"c2ma", "urn:c2pa:plain", &assertion_store);
+        let store = make_jumb(b"c2pa", "c2pa", &manifest);
+        let m = parse_c2pa_manifest_store(&store, "Test").unwrap().manifests.remove(0);
+        assert!(!m.signature.signed);
+        assert!(!m.is_ai_generated);
+
+        assert!(is_generative_ai_source_type("trainedAlgorithmicMedia"));
+        assert!(is_generative_ai_source_type(
+            "http://cv.iptc.org/newscodes/digitalsourcetype/compositeSynthetic/"
+        ));
+        assert!(!is_generative_ai_source_type("algorithmicallyEnhanced"));
+    }
+
+    #[test]
+    fn strips_assertion_instance_suffixes() {
+        assert_eq!(assertion_base_label("c2pa.ingredient__12"), "c2pa.ingredient");
+        assert_eq!(assertion_base_label("c2pa.thumbnail.ingredient__1.png"), "c2pa.thumbnail.ingredient__1.png");
+        assert_eq!(assertion_base_label("odd__"), "odd__");
+        assert_eq!(assertion_base_label("c2pa.actions"), "c2pa.actions");
     }
 }

@@ -1450,72 +1450,26 @@ impl MediaMetadata {
             );
         }
 
-        // C2PA Content Credentials
+        // Content Credentials, in Swift's row order (`C2PADisplayField`).
         if files
             .iter()
             .any(|m| m.c2pa_data.is_some() || matches!(m.c2pa, C2paStatus::Present { .. }))
         {
-            let c2 = |f: fn(&C2paData) -> Option<String>| -> Vec<String> {
-                files
-                    .iter()
-                    .map(|m| {
-                        m.c2pa_data
-                            .as_ref()
-                            .and_then(f)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| dash.to_string())
-                    })
-                    .collect()
-            };
-            push(
-                "Content Credentials (C2PA)",
-                "Manifests",
-                c2(|d| Some(d.manifests.len().to_string())),
-            );
-            push(
-                "Content Credentials (C2PA)",
-                "Claim Generator",
-                c2(|d| {
-                    let g = &d.active_manifest()?.claim.claim_generator;
-                    (!g.is_empty()).then(|| g.clone())
-                }),
-            );
-            push(
-                "Content Credentials (C2PA)",
-                "Signer",
-                c2(|d| d.active_manifest()?.signature.signer_name.clone()),
-            );
-            push(
-                "Content Credentials (C2PA)",
-                "Algorithm",
-                c2(|d| d.active_manifest()?.signature.algorithm.clone()),
-            );
-            push(
-                "Content Credentials (C2PA)",
-                "Claim Title",
-                c2(|d| d.active_manifest()?.claim.title.clone()),
-            );
-            push(
-                "Content Credentials (C2PA)",
-                "Generative AI",
-                c2(|d| {
-                    let ai = d.manifests.iter().any(|m| m.is_ai_generated);
-                    Some(if ai { "Yes" } else { "No" }.to_string())
-                }),
-            );
-            push(
-                "Content Credentials (C2PA)",
-                "Actions",
-                c2(|d| {
-                    let actions = d
-                        .active_manifest()?
-                        .actions
+            for field in crate::c2pa_display::C2paDisplayField::ALL {
+                push(
+                    "Content Authenticity (C2PA)",
+                    field.label(),
+                    files
                         .iter()
-                        .map(|a| a.action.as_str())
-                        .collect::<Vec<_>>();
-                    (!actions.is_empty()).then(|| actions.join(", "))
-                }),
-            );
+                        .map(|m| {
+                            m.c2pa_data
+                                .as_ref()
+                                .and_then(|d| crate::c2pa_display::c2pa_display_value(d, field))
+                                .unwrap_or_else(|| dash.to_string())
+                        })
+                        .collect(),
+                );
+            }
         }
 
         // XMP Metadata

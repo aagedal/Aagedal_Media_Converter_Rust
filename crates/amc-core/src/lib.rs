@@ -5,6 +5,7 @@ pub mod analytics;
 pub mod audio_routing;
 pub mod av2;
 pub mod av2_audio;
+pub mod c2pa_display;
 pub mod camera_card;
 pub mod capture;
 pub mod cinema;
@@ -197,8 +198,11 @@ pub use merge::{
     check_stream_copy_compatibility,
 };
 pub use amc_metadata::{
-    AscCdl, C2paAction, C2paClaim, C2paData, C2paManifest, C2paSignatureInfo, CameraMetadata,
-    XmpData,
+    AscCdl, C2paAction, C2paClaim, C2paData, C2paIngredient, C2paManifest, C2paSignatureInfo,
+    C2paThumbnail, C2paTrainingPermission, CameraMetadata, XmpData,
+};
+pub use c2pa_display::{
+    C2paDisplayField, c2pa_declares_generative_ai, c2pa_display_rows, c2pa_display_value,
 };
 pub use metadata::{
     AttachmentStream, AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo,

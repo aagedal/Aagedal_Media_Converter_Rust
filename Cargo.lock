@@ -237,6 +237,7 @@ name = "amc-metadata"
 version = "5.0.0-alpha.1"
 dependencies = [
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
 ]
