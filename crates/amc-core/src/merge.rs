@@ -1,5 +1,5 @@
 use crate::command::{FfmpegCommand, TrimPlan};
-use crate::metadata::{MediaMetadata, format_timecode};
+use crate::metadata::{MediaMetadata, Ratio, format_timecode};
 use crate::preset::{ExportPreset, HardwareAccel, PresetOptions};
 use crate::queue::QueueItemId;
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,8 @@ pub struct MergeClip {
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u32>,
     pub start_timecode: Option<String>,
+    /// Sample (pixel) aspect ratio of the primary video stream; `None` when unknown or square.
+    pub pixel_aspect_ratio: Option<Ratio>,
 }
 
 impl MergeClip {
@@ -159,6 +161,7 @@ impl MergeClip {
             audio_sample_rate: audio.and_then(|a| a.sample_rate),
             audio_channels: audio.and_then(|a| a.channels),
             start_timecode: meta.and_then(|m| m.timecode.clone()),
+            pixel_aspect_ratio: video.and_then(|v| v.pixel_aspect_ratio.clone()),
         }
     }
 
@@ -221,6 +224,30 @@ impl MergeCompatibility {
     }
 }
 
+/// Frame-rate tolerance for merge compatibility (Swift `MergeCompatibilityPolicy`): tight enough
+/// that 29.97 vs 30 fps and 23.976 vs 24 fps are treated as different rates.
+pub const MERGE_FPS_TOLERANCE: f64 = 0.01;
+
+/// True when two probed frame rates are equal for stream-copy concatenation.
+pub fn merge_frame_rates_match(a: f64, b: f64) -> bool {
+    (a - b).abs() <= MERGE_FPS_TOLERANCE
+}
+
+/// Pixel-aspect-ratio equality used by merge compatibility (Swift `MergeCompatibilityPolicy`):
+/// an unknown PAR counts as square, and known ratios must agree within 0.001.
+pub fn merge_pixel_aspect_ratios_match(a: Option<&Ratio>, b: Option<&Ratio>) -> bool {
+    let value = |r: Option<&Ratio>| {
+        r.map(Ratio::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+    };
+    (value(a) - value(b)).abs() <= 0.001
+}
+
+fn par_label(r: Option<&Ratio>) -> String {
+    r.map(Ratio::display).unwrap_or_else(|| "1:1".to_string())
+}
+
 /// Evaluates whether a list of clips can be safely concatenated via stream copy.
 pub fn check_stream_copy_compatibility(clips: &[MergeClip]) -> MergeCompatibility {
     if clips.is_empty() {
@@ -268,10 +295,20 @@ pub fn check_stream_copy_compatibility(clips: &[MergeClip]) -> MergeCompatibilit
                 _ => {}
             }
             match (first.fps, clip.fps) {
-                (Some(a), Some(b)) if (a - b).abs() > 0.05 => {
-                    reasons.push(format!("frame rate mismatch ({a:.2} vs {b:.2} fps)"));
+                (Some(a), Some(b)) if !merge_frame_rates_match(a, b) => {
+                    reasons.push(format!("frame rate mismatch ({a:.3} vs {b:.3} fps)"));
                 }
                 _ => {}
+            }
+            if !merge_pixel_aspect_ratios_match(
+                first.pixel_aspect_ratio.as_ref(),
+                clip.pixel_aspect_ratio.as_ref(),
+            ) {
+                reasons.push(format!(
+                    "pixel aspect ratio mismatch ({} vs {})",
+                    par_label(first.pixel_aspect_ratio.as_ref()),
+                    par_label(clip.pixel_aspect_ratio.as_ref())
+                ));
             }
         }
 
@@ -331,6 +368,9 @@ pub struct ConformanceTarget {
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u32>,
     pub container_ext: String,
+    /// Reference pixel aspect ratio; `None` means square pixels.
+    #[serde(default)]
+    pub pixel_aspect_ratio: Option<Ratio>,
 }
 
 /// Per-clip conformance check result relative to a `ConformanceTarget`.
@@ -409,6 +449,10 @@ pub fn analyze_conformance(clips: &[MergeClip], reference_index: usize) -> Confo
             .and_then(|e| e.to_str())
             .unwrap_or("mp4")
             .to_ascii_lowercase(),
+        pixel_aspect_ratio: r
+            .pixel_aspect_ratio
+            .clone()
+            .filter(|par| !merge_pixel_aspect_ratios_match(Some(par), None)),
     };
 
     let mut diffs = Vec::with_capacity(clips.len());
@@ -449,9 +493,19 @@ pub fn analyze_conformance(clips: &[MergeClip], reference_index: usize) -> Confo
                 _ => {}
             }
             if let (Some(rf), Some(cf)) = (r.fps, clip.fps)
-                && (rf - cf).abs() > 0.05
+                && !merge_frame_rates_match(rf, cf)
             {
-                mismatches.push(format!("{cf:.2} fps ≠ {rf:.2} fps"));
+                mismatches.push(format!("{cf:.3} fps ≠ {rf:.3} fps"));
+            }
+            if !merge_pixel_aspect_ratios_match(
+                r.pixel_aspect_ratio.as_ref(),
+                clip.pixel_aspect_ratio.as_ref(),
+            ) {
+                mismatches.push(format!(
+                    "PAR {} ≠ {}",
+                    par_label(clip.pixel_aspect_ratio.as_ref()),
+                    par_label(r.pixel_aspect_ratio.as_ref())
+                ));
             }
             if let (Some(rp), Some(cp)) = (&target.pixel_format, &clip.pixel_format)
                 && !rp.eq_ignore_ascii_case(cp)
@@ -645,8 +699,14 @@ pub fn build_clip_conformance_command_with_hw(
         let w = target.width;
         let h = target.height;
         let fps_expr = format_conformance_fps_expr(target.fps);
+        let sar = target
+            .pixel_aspect_ratio
+            .as_ref()
+            .filter(|par| par.numerator > 0 && par.denominator > 0)
+            .map(|par| format!("{}/{}", par.numerator, par.denominator))
+            .unwrap_or_else(|| "1".to_string());
         let mut vf = format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps_expr}"
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar={sar},fps={fps_expr}"
         );
 
         // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder, honoring hardware_accel when applicable
@@ -1248,6 +1308,87 @@ impl StitchingTimeline {
             ));
         }
         out
+    }
+}
+
+/// True while any part of `group` is encoding. The Timeline Editor is read-only then
+/// (Swift `StitchingEditorView` is disabled while the group is converting).
+pub fn group_timeline_locked(group: &crate::group::EncodingGroup) -> bool {
+    use crate::queue::ConversionStatus;
+    group.status == ConversionStatus::Converting
+        || group
+            .items
+            .iter()
+            .any(|i| i.status == ConversionStatus::Converting)
+}
+
+/// What `apply_timeline_edits_to_group` changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupTimelineSave {
+    /// Anything in the group changed (clips, order, markers or name).
+    pub changed: bool,
+    /// Clips whose conversion state was reset because their output is now stale.
+    pub reset_item_ids: Vec<QueueItemId>,
+}
+
+/// Writes Timeline Editor clips, markers and name back into `group`.
+///
+/// A merged output depends on every clip, the order, the markers and the group name, so any
+/// change resets the whole group. Without a merge each clip is saved as its own file: only
+/// clips whose source or trim changed (or that are new) are reset, matching Swift, where the
+/// editor edits the group in place and only split or range-deleted clips lose their state.
+pub fn apply_timeline_edits_to_group(
+    group: &mut crate::group::EncodingGroup,
+    clips: &[MergeClip],
+    markers: &[TimelineMarker],
+    master_name: &str,
+) -> GroupTimelineSave {
+    let merges = group.concat_enabled;
+    let old_items = std::mem::take(&mut group.items);
+    let mut rebuilt = Vec::with_capacity(clips.len());
+    let mut changed = old_items.len() != clips.len();
+    let mut reset_item_ids = Vec::new();
+    for (idx, mc) in clips.iter().enumerate() {
+        let existing = old_items
+            .iter()
+            .find(|i| i.id == mc.id)
+            .or_else(|| old_items.iter().find(|i| i.source_path == mc.path));
+        let (item_changed, moved) = match existing {
+            Some(orig) => (
+                orig.id != mc.id || orig.source_path != mc.path || orig.trim != mc.trim,
+                old_items.get(idx).is_none_or(|at| at.id != orig.id),
+            ),
+            None => (true, true),
+        };
+        let mut item = existing
+            .cloned()
+            .unwrap_or_else(|| crate::queue::QueueItem::new(mc.path.clone()));
+        item.id = mc.id;
+        item.trim = mc.trim.clone();
+        if item_changed || (merges && moved) {
+            item.reset();
+            reset_item_ids.push(item.id);
+        }
+        changed |= item_changed || moved;
+        rebuilt.push(item);
+    }
+    group.items = rebuilt;
+    if group.markers != markers {
+        group.markers = markers.to_vec();
+        changed = true;
+    }
+    if !master_name.trim().is_empty() && group.name != master_name {
+        group.name = master_name.to_string();
+        changed = true;
+    }
+    group.normalize_sequential_naming();
+    if changed && merges {
+        group.reset();
+        reset_item_ids = group.items.iter().map(|i| i.id).collect();
+    }
+    GroupTimelineSave {
+        changed,
+        reset_item_ids,
     }
 }
 
@@ -2115,7 +2256,145 @@ mod tests {
             audio_sample_rate: Some(48000),
             audio_channels: Some(2),
             start_timecode: None,
+            pixel_aspect_ratio: None,
         }
+    }
+
+    fn done_group(concat: bool) -> crate::group::EncodingGroup {
+        use crate::queue::{ConversionStatus, QueueItem};
+        let items: Vec<QueueItem> = ["/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4"]
+            .into_iter()
+            .map(|p| {
+                let mut it = QueueItem::new(PathBuf::from(p));
+                it.status = ConversionStatus::Done;
+                it.output_path = Some(PathBuf::from(format!("{p}.out")));
+                it
+            })
+            .collect();
+        let mut group = crate::group::EncodingGroup::new("Group", items);
+        group.concat_enabled = concat;
+        group.status = ConversionStatus::Done;
+        group
+    }
+
+    fn group_clips(group: &crate::group::EncodingGroup) -> Vec<MergeClip> {
+        group
+            .items
+            .iter()
+            .map(|i| MergeClip::from_metadata(i.id, i.source_path.clone(), i.trim.clone(), None))
+            .collect()
+    }
+
+    #[test]
+    fn saving_timeline_edits_resets_only_changed_clips_without_a_merge() {
+        use crate::queue::ConversionStatus;
+        let mut group = done_group(false);
+        let mut clips = group_clips(&group);
+        clips[1].trim = TrimPlan { start: Some(1.0), end: None };
+        clips.swap(0, 2);
+        let markers = vec![TimelineMarker::new(1.0, "Note")];
+        let outcome = apply_timeline_edits_to_group(&mut group, &clips, &markers, "Renamed");
+        assert!(outcome.changed);
+        assert_eq!(outcome.reset_item_ids, vec![clips[1].id]);
+        let status = |id| group.items.iter().find(|i| i.id == id).unwrap().status;
+        assert_eq!(status(clips[0].id), ConversionStatus::Done);
+        assert_eq!(status(clips[1].id), ConversionStatus::Waiting);
+        assert_eq!(status(clips[2].id), ConversionStatus::Done);
+        assert_eq!(group.items[0].id, clips[0].id, "order follows the timeline");
+        assert_eq!(group.name, "Renamed");
+        assert_eq!(group.markers, markers);
+
+        // A split adds a new clip from the same source: only the two halves reset.
+        let mut group = done_group(false);
+        let mut clips = group_clips(&group);
+        let mut second = clips[0].clone();
+        second.id = Uuid::new_v4();
+        second.trim = TrimPlan { start: Some(2.0), end: None };
+        clips[0].trim = TrimPlan { start: None, end: Some(2.0) };
+        clips.insert(1, second.clone());
+        let outcome = apply_timeline_edits_to_group(&mut group, &clips, &[], "");
+        assert_eq!(outcome.reset_item_ids, vec![clips[0].id, second.id]);
+        assert_eq!(group.items.len(), 4);
+        assert!(group.items[1].output_path.is_none());
+        assert_eq!(group.items[2].status, ConversionStatus::Done);
+        assert_eq!(group.name, "Group", "a blank name keeps the group name");
+    }
+
+    #[test]
+    fn saving_timeline_edits_resets_the_whole_merge() {
+        use crate::queue::ConversionStatus;
+        let mut group = done_group(true);
+        let mut clips = group_clips(&group);
+        clips.swap(1, 2);
+        let outcome = apply_timeline_edits_to_group(&mut group, &clips, &[], "Group");
+        assert!(outcome.changed);
+        assert_eq!(outcome.reset_item_ids.len(), 3);
+        assert_eq!(group.status, ConversionStatus::Waiting);
+        assert!(group.items.iter().all(|i| i.status == ConversionStatus::Waiting));
+
+        // Saving without edits leaves a finished merge alone.
+        let mut group = done_group(true);
+        let clips = group_clips(&group);
+        let outcome = apply_timeline_edits_to_group(&mut group, &clips, &[], "Group");
+        assert_eq!(outcome, GroupTimelineSave::default());
+        assert_eq!(group.status, ConversionStatus::Done);
+    }
+
+    #[test]
+    fn timeline_editing_locks_while_any_part_of_the_group_encodes() {
+        use crate::queue::ConversionStatus;
+        let mut group = done_group(false);
+        assert!(!group_timeline_locked(&group));
+        group.items[1].status = ConversionStatus::Converting;
+        assert!(group_timeline_locked(&group));
+        let mut merge = done_group(true);
+        merge.status = ConversionStatus::Converting;
+        assert!(group_timeline_locked(&merge));
+    }
+
+    #[test]
+    fn stream_copy_compatibility_separates_ntsc_and_integer_frame_rates() {
+        let mut a = sample_clip("/tmp/a.mp4", 5.0);
+        let mut b = sample_clip("/tmp/b.mp4", 5.0);
+        for (x, y) in [(30000.0 / 1001.0, 30.0), (24000.0 / 1001.0, 24.0), (25.0, 24.99)] {
+            a.fps = Some(x);
+            b.fps = Some(y);
+            let compat = check_stream_copy_compatibility(&[a.clone(), b.clone()]);
+            assert!(
+                matches!(&compat, MergeCompatibility::Incompatible { reasons }
+                    if reasons.iter().any(|r| r.contains("frame rate"))),
+                "{x} vs {y} must not stream-copy: {compat:?}"
+            );
+            let report = analyze_conformance(&[a.clone(), b.clone()], 0);
+            assert!(!report.clips[1].conforms, "{x} vs {y} must need conformance");
+        }
+        a.fps = Some(30000.0 / 1001.0);
+        b.fps = Some(29.97);
+        assert!(check_stream_copy_compatibility(&[a, b]).is_compatible());
+        assert!(merge_frame_rates_match(25.0, 25.004));
+        assert!(!merge_frame_rates_match(30.0, 29.97));
+    }
+
+    #[test]
+    fn stream_copy_compatibility_checks_pixel_aspect_ratio() {
+        let a = sample_clip("/tmp/a.mp4", 5.0);
+        let mut b = sample_clip("/tmp/b.mp4", 5.0);
+        // Unknown PAR counts as square.
+        b.pixel_aspect_ratio = Ratio::new(1, 1);
+        assert!(check_stream_copy_compatibility(&[a.clone(), b.clone()]).is_compatible());
+        b.pixel_aspect_ratio = Ratio::new(4, 3);
+        let compat = check_stream_copy_compatibility(&[a.clone(), b.clone()]);
+        assert!(matches!(&compat, MergeCompatibility::Incompatible { reasons }
+            if reasons.iter().any(|r| r.contains("pixel aspect ratio"))));
+        let report = analyze_conformance(&[b.clone(), a.clone()], 0);
+        assert!(!report.clips[1].conforms);
+        let target = report.target.unwrap();
+        assert_eq!(target.pixel_aspect_ratio, Ratio::new(4, 3));
+        let cmd = build_clip_conformance_command(&a, &target, Path::new("/tmp/out.mp4"));
+        assert!(cmd.args.iter().any(|arg| arg.contains("setsar=4/3")));
+        assert!(merge_pixel_aspect_ratios_match(Ratio::new(4, 3).as_ref(), Ratio::new(8, 6).as_ref()));
+        assert!(merge_pixel_aspect_ratios_match(None, Ratio::new(1, 1).as_ref()));
+        assert!(!merge_pixel_aspect_ratios_match(None, Ratio::new(4, 3).as_ref()));
     }
 
     #[test]
@@ -2358,6 +2637,7 @@ mod tests {
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
             container_ext: "mov".into(),
+            pixel_aspect_ratio: None,
         };
         let vt_cmd = build_clip_conformance_command_with_hw(
             &clip,
@@ -2407,6 +2687,7 @@ mod tests {
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
             container_ext: "mp4".into(),
+            pixel_aspect_ratio: None,
         };
         let qsv_cmd = build_clip_conformance_command_with_hw(
             &clip,

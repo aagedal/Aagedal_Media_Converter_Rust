@@ -1613,6 +1613,17 @@ impl ConverterAppView {
         } else {
             preset
         };
+        let locked = amc_core::merge::group_timeline_locked(grp);
+        let app = cx.entity().downgrade();
+        let lock_probe: crate::merge_view::GroupLockProbe = std::rc::Rc::new(move |cx: &App| {
+            app.upgrade().is_some_and(|app| {
+                app.read(cx)
+                    .groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .is_some_and(amc_core::merge::group_timeline_locked)
+            })
+        });
         let bins = self.binaries.clone();
         let out_dir = self.settings.output_dir.clone();
         let opts = self.settings.preset_options.clone();
@@ -1628,6 +1639,7 @@ impl ConverterAppView {
                 window,
                 cx,
             );
+            mv.set_group_lock_probe(locked, Some(lock_probe), cx);
             mv.focus_view(window, cx);
         });
         self.active_page = ActivePage::Merge;

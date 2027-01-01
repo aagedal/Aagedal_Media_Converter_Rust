@@ -589,46 +589,22 @@ impl ConverterAppView {
                 master_name,
             } => {
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
-                    let old_items = std::mem::take(&mut group.items);
-                    let mut rebuilt = Vec::with_capacity(clips.len());
-                    let mut any_changed = old_items.len() != clips.len();
-                    for (idx, mc) in clips.iter().enumerate() {
-                        let existing = old_items
-                            .iter()
-                            .find(|i| i.id == mc.id)
-                            .or_else(|| old_items.iter().find(|i| i.source_path == mc.path));
-                        let changed = match existing {
-                            Some(orig) => {
-                                orig.source_path != mc.path
-                                    || orig.trim != mc.trim
-                                    || old_items.get(idx).is_none_or(|at| at.id != orig.id)
-                            }
-                            None => true,
-                        };
-                        let mut item = existing
-                            .cloned()
-                            .unwrap_or_else(|| QueueItem::new(mc.path.clone()));
-                        item.id = mc.id;
-                        item.trim = mc.trim.clone();
-                        if changed {
-                            item.reset();
-                            any_changed = true;
-                        }
-                        rebuilt.push(item);
+                    if amc_core::merge::group_timeline_locked(group) {
+                        // Swift disables the editor while the group encodes; never rewrite
+                        // clips under a running job.
+                        let name = group.name.clone();
+                        this.merge_view.update(cx, |mv, cx| {
+                            mv.notify_group_save_blocked(&name, cx);
+                        });
+                        cx.notify();
+                        return;
                     }
-                    group.items = rebuilt;
-                    if group.markers != *markers {
-                        group.markers = markers.clone();
-                        any_changed = true;
-                    }
-                    if !master_name.trim().is_empty() && group.name != *master_name {
-                        group.name = master_name.clone();
-                        any_changed = true;
-                    }
-                    group.normalize_sequential_naming();
-                    if any_changed {
-                        group.reset();
-                    }
+                    amc_core::merge::apply_timeline_edits_to_group(
+                        group,
+                        clips,
+                        markers,
+                        master_name,
+                    );
                     let new_ids: Vec<QueueItemId> = group
                         .items
                         .iter()

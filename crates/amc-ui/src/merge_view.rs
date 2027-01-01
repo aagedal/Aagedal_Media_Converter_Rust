@@ -52,6 +52,9 @@ pub enum MergeEvent {
     Close,
 }
 
+/// Answers whether the group open in the editor is encoding.
+pub type GroupLockProbe = Rc<dyn Fn(&App) -> bool>;
+
 #[derive(Clone)]
 struct DraggedTimelineClip {
     index: usize,
@@ -218,6 +221,10 @@ pub struct MergeView {
     /// Two-step Conformance ("Force") Merge modal dialog (`Some(1)` = Pick Reference, `Some(2)` = Review & Confirm).
     conformance_dialog_step: Option<u8>,
     conformance_dialog_ref_idx: usize,
+    /// Reports whether the group being edited is encoding (set by the queue when it opens a group).
+    group_lock_probe: Option<GroupLockProbe>,
+    /// Last probe result, refreshed on render. Timeline edits and Save are blocked while true.
+    group_locked: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -335,6 +342,8 @@ impl MergeView {
             notice: None,
             conformance_dialog_step: None,
             conformance_dialog_ref_idx: 0,
+            group_lock_probe: None,
+            group_locked: false,
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -452,6 +461,8 @@ impl MergeView {
     pub fn set_clips(&mut self, clips: Vec<MergeClip>, cx: &mut Context<Self>) {
         self.pause_playback(cx);
         self.editing_group_id = None;
+        self.group_lock_probe = None;
+        self.group_locked = false;
         self.history.clear();
         self.markers.clear();
         self.range_in = None;
@@ -644,6 +655,7 @@ impl MergeView {
                 clip.audio_sample_rate = probed.audio_sample_rate;
                 clip.audio_channels = probed.audio_channels;
                 clip.start_timecode = probed.start_timecode.clone();
+                clip.pixel_aspect_ratio = probed.pixel_aspect_ratio.clone();
                 updated = true;
             }
         }
@@ -710,6 +722,45 @@ impl MergeView {
 
     pub fn has_clips(&self) -> bool {
         !self.clips.is_empty()
+    }
+
+    /// Installs the check for whether the opened group is encoding. Swift disables the
+    /// editor while its group converts; here edits and Save to Group are blocked instead.
+    ///
+    /// The probe runs only while this view renders: the caller usually holds the queue
+    /// entity when installing it, so `locked` carries the current state.
+    pub fn set_group_lock_probe(
+        &mut self,
+        locked: bool,
+        probe: Option<GroupLockProbe>,
+        cx: &mut Context<Self>,
+    ) {
+        self.group_locked = locked;
+        self.group_lock_probe = probe;
+        cx.notify();
+    }
+
+    /// Called when Save to Group was refused because the group started encoding.
+    pub fn notify_group_save_blocked(&mut self, group_name: &str, cx: &mut Context<Self>) {
+        self.group_locked = true;
+        self.notice = Some(format!(
+            "\"{group_name}\" is encoding. Save to Group is available when it finishes."
+        ));
+        cx.notify();
+    }
+
+    fn edits_locked(&self) -> bool {
+        self.editing_group_id.is_some() && self.group_locked
+    }
+
+    /// Returns true (and explains why) when a timeline edit must be refused.
+    fn reject_locked_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.edits_locked() {
+            return false;
+        }
+        self.notice = Some("This group is encoding. Timeline editing is disabled until it finishes.".into());
+        cx.notify();
+        true
     }
 
     fn sequence_fps(&self) -> f64 {
@@ -1007,6 +1058,9 @@ impl MergeView {
     // ── NON-DESTRUCTIVE TIMELINE EDITS ──────────────────────────────────────────
 
     fn split_at_playhead(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         if let Some(new_id) = StitchingTimeline::split_at(&mut self.clips, self.playhead) {
@@ -1026,6 +1080,9 @@ impl MergeView {
     }
 
     fn ripple_trim_at_playhead(&mut self, trim_start: bool, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         let old_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
@@ -1054,6 +1111,9 @@ impl MergeView {
     }
 
     fn reset_selected_trim(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let Some(id) = self.selected_clip_id else {
             return;
         };
@@ -1069,6 +1129,9 @@ impl MergeView {
     }
 
     fn remove_clip(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if idx >= self.clips.len() {
             return;
         }
@@ -1094,6 +1157,9 @@ impl MergeView {
     }
 
     fn move_clip(&mut self, from_idx: usize, to_idx: usize, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         if StitchingTimeline::move_clip(&mut self.clips, from_idx, to_idx) {
@@ -1107,6 +1173,9 @@ impl MergeView {
     }
 
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if self.history.undo_with_markers(&mut self.clips, &mut self.markers) {
             self.editing_marker_idx = None;
             self.loaded_clip_index = None;
@@ -1121,6 +1190,9 @@ impl MergeView {
     }
 
     fn redo_edit(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if self.history.redo_with_markers(&mut self.clips, &mut self.markers) {
             self.editing_marker_idx = None;
             self.loaded_clip_index = None;
@@ -1173,6 +1245,9 @@ impl MergeView {
     }
 
     fn delete_selected_range(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let total = StitchingTimeline::total_duration(&self.clips);
         let Some((start, end)) = normalized_range(self.range_in, self.range_out, total) else {
             self.notice = Some("Mark both Range In ([) and Range Out (]) before deleting a range.".into());
@@ -1218,6 +1293,9 @@ impl MergeView {
     }
 
     fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if self.clips.is_empty() {
             return;
         }
@@ -1254,6 +1332,9 @@ impl MergeView {
     }
 
     fn reset_all_trims(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let targets: HashSet<QueueItemId> = if !self.selected_clip_ids.is_empty() {
             self.selected_clip_ids.clone()
         } else {
@@ -1283,6 +1364,9 @@ impl MergeView {
     }
 
     fn sort_clips(&mut self, mode: u8, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if self.clips.len() < 2 {
             return;
         }
@@ -1335,6 +1419,9 @@ impl MergeView {
     /// Adds a marker at the playhead, or opens the note editor if a marker already exists on
     /// the exact same frame (Swift `StitchingEditorView.addMarker` parity).
     fn add_or_edit_marker_at_playhead(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if self.clips.is_empty() {
             return;
         }
@@ -1490,6 +1577,9 @@ impl MergeView {
     }
 
     fn add_clips_from_disk(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let ffprobe = self.binaries.ffprobe.clone();
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -2010,6 +2100,13 @@ fn nearest_merge_fps(fps: f64) -> u32 {
 
 impl Render for MergeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(probe) = self.group_lock_probe.clone() {
+            let locked = probe(cx);
+            if locked && !self.group_locked && self.is_playing {
+                self.pause_playback(cx);
+            }
+            self.group_locked = locked;
+        }
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
         let theme_border = cx.theme().border;
@@ -2167,7 +2264,7 @@ impl Render for MergeView {
                                     Button::new("merge-save-group")
                                         .primary()
                                         .small()
-                                        .disabled(self.is_merging)
+                                        .disabled(self.is_merging || self.group_locked)
                                         .label("✓ Save to Group")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pause_playback(cx);
@@ -2207,7 +2304,7 @@ impl Render for MergeView {
                                 Button::new("merge-add-disk")
                                     .outline()
                                     .small()
-                                    .disabled(self.is_merging)
+                                    .disabled(self.is_merging || self.edits_locked())
                                     .label("+ Add Clips…")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.add_clips_from_disk(cx);
@@ -2293,6 +2390,21 @@ impl Render for MergeView {
                     )
                 },
             )
+            // Read-only banner while the opened group encodes (Swift disables the editor)
+            .when(self.edits_locked(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .bg(design::banner::WARNING.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::WARNING.border)
+                        .text_xs()
+                        .text_color(rgb(0xfcd34d))
+                        .child("This group is encoding. The timeline is read-only until it finishes."),
+                )
+            })
             // Notice banner
             .when_some(self.notice.clone(), |el, msg| {
                 el.child(
@@ -3602,6 +3714,9 @@ impl Render for MergeView {
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
                                                                             cx.stop_propagation();
+                                                                            if this.reject_locked_edit(cx) {
+                                                                                return;
+                                                                            }
                                                                             if midx < this.markers.len() {
                                                                                 this.history
                                                                                     .push_snapshot_with_markers(
@@ -3664,6 +3779,9 @@ impl Render for MergeView {
                                                                 b.ghost()
                                                             };
                                                             b.on_click(cx.listener(move |this, _, _, cx| {
+                                                                if this.reject_locked_edit(cx) {
+                                                                    return;
+                                                                }
                                                                 if midx < this.markers.len() {
                                                                     this.history.push_snapshot_with_markers(
                                                                         &this.clips,
@@ -3690,6 +3808,7 @@ impl Render for MergeView {
                                                                     .to_string();
                                                                 if !text.is_empty()
                                                                     && midx < this.markers.len()
+                                                                    && !this.reject_locked_edit(cx)
                                                                 {
                                                                     this.history.push_snapshot_with_markers(
                                                                         &this.clips,

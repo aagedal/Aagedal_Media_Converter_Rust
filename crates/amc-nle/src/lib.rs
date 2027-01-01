@@ -501,6 +501,7 @@ mod tests {
                 audio_sample_rate: Some(48_000),
                 audio_channels: Some(2),
                 start_timecode: Some("01:00:00:00".into()),
+                pixel_aspect_ratio: None,
             },
             MergeClip {
                 id: Uuid::new_v4(),
@@ -517,6 +518,7 @@ mod tests {
                 audio_sample_rate: Some(48_000),
                 audio_channels: Some(2),
                 start_timecode: Some("10:00:00:00".into()),
+                pixel_aspect_ratio: None,
             },
         ]
     }
