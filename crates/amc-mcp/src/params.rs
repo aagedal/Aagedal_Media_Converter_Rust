@@ -52,6 +52,10 @@ pub(crate) fn parse_crop_aspect(raw: &str) -> Option<CropAspectPreset> {
         "1:1" => Some(CropAspectPreset::Ratio1x1),
         "4:3" => Some(CropAspectPreset::Ratio4x3),
         "2.39:1" | "2.39" => Some(CropAspectPreset::Ratio239x1),
+        "21:9" => Some(CropAspectPreset::Ratio21x9),
+        "3:2" => Some(CropAspectPreset::Ratio3x2),
+        "3:4" => Some(CropAspectPreset::Ratio3x4),
+        "2:3" => Some(CropAspectPreset::Ratio2x3),
         _ => None,
     }
 }
@@ -170,6 +174,9 @@ pub(crate) fn apply_preset_option_overrides(
             "app2e" | "app2e_j2k" | "j2k" => amc_core::ImfProfile::App2eJ2k,
             "prores_hq" | "hq" | "rdd45_hq" => amc_core::ImfProfile::Rdd45ProResHq,
             "prores_4444" | "4444" | "rdd45_4444" => amc_core::ImfProfile::Rdd45ProRes4444,
+            "prores_4444_xq" | "prores_4444xq" | "4444_xq" | "4444xq" | "rdd45_4444_xq" => {
+                amc_core::ImfProfile::Rdd45ProRes4444Xq
+            }
             other => return Err(format!("Unknown imf_profile `{other}`")),
         };
     }
@@ -193,6 +200,9 @@ pub(crate) fn apply_preset_option_overrides(
             "vertical" | "9:16" => amc_core::WaveformResolution::Vertical1080,
             other => return Err(format!("Unknown waveform_resolution `{other}`")),
         };
+        // An explicit preset resolution replaces a custom aspect × short-edge size saved in
+        // Settings, which would otherwise take precedence in `waveform_dimensions()`.
+        options.waveform_custom_size = false;
     }
     if let Some(fmt) = args.get("image_sequence_format").and_then(Value::as_str) {
         options.image_sequence_format = match fmt.trim().to_ascii_lowercase().as_str() {

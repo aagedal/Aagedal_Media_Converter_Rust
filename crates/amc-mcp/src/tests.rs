@@ -1,7 +1,7 @@
 use crate::handle_request;
 use crate::params::{
-    apply_preset_option_overrides, parse_loudness_target, parse_media_adjustments,
-    validate_container_for_preset,
+    apply_preset_option_overrides, parse_crop_aspect, parse_loudness_target,
+    parse_media_adjustments, validate_container_for_preset,
 };
 use crate::policy::enforce_mcp_approved_folders;
 use crate::schema::tool_definitions;
@@ -1328,4 +1328,27 @@ fn scene_optimize_media_mcp_tool_runs_and_enforces_sandbox() {
     assert_eq!(payload["status"], "done");
     assert!(Path::new(payload["output_path"].as_str().unwrap()).is_file());
     assert!(payload["stats"]["completed_scenes"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn parses_swift_crop_ratios_imf_xq_and_resets_custom_waveform_size() {
+    use amc_core::{CropAspectPreset, ImfProfile, WaveformResolution};
+    assert_eq!(parse_crop_aspect("21:9"), Some(CropAspectPreset::Ratio21x9));
+    assert_eq!(parse_crop_aspect("3:2"), Some(CropAspectPreset::Ratio3x2));
+    assert_eq!(parse_crop_aspect("3:4"), Some(CropAspectPreset::Ratio3x4));
+    assert_eq!(parse_crop_aspect("2:3"), Some(CropAspectPreset::Ratio2x3));
+    assert_eq!(parse_crop_aspect("5:4"), None);
+
+    let mut options = PresetOptions {
+        waveform_custom_size: true,
+        ..PresetOptions::default()
+    };
+    apply_preset_option_overrides(
+        &json!({"imf_profile": "prores-4444-xq", "waveform_resolution": "720p"}),
+        &mut options,
+    )
+    .unwrap();
+    assert_eq!(options.imf_profile, ImfProfile::Rdd45ProRes4444Xq);
+    assert_eq!(options.waveform_resolution, WaveformResolution::Hd720p);
+    assert!(!options.waveform_custom_size);
 }
