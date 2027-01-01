@@ -37,9 +37,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **A14 Loudness has no "Audio levels over time" chart** (sample peak + RMS in 100 ms windows; `AnalyticsResultsView.swift:647-672`). **M**
 - [x] **A15 Auto-analytics results aren't kept on the queue item.** Switching clips wipes results and cancels running jobs (`analytics_view.rs:312-390`). **M**
 - [ ] **A16 Quality inspection has no in-place A/B player.** Clicking a point leaves for the Queue page. There's no bitrate overlay under the quality chart and no XPSNR timeline (`AnalyticsResultsView.swift:992-1230`). **L**
-- [~] **A17 Per-analysis JSON exports don't follow Swift's versioned schemas** (`AnalyticsExporter.swift`; `docs/audio-*-report-format.md` in the Swift repo). **M**
+- [x] **A17 Per-analysis JSON exports don't follow Swift's versioned schemas** (`AnalyticsExporter.swift`; `docs/audio-*-report-format.md` in the Swift repo). **M**
 
-  Status: Loudness, Silence and Peaks export Swift's versioned JSON. **Left:** Phase, whose Rust analysis has no per-window energy sums to fill the schema.
+  Status: All done. Phase now keeps 4,800-frame energy windows from its sample pass and exports `<file>_audio_phase.json` in Swift's schema 1. Differences: window times start at the first decoded sample, not the file timeline's audio offset; the windows aren't kept in saved reports, so a restored result has to be measured again before export; reports over 100,000 windows can be viewed but not exported.
 - [x] **A18 Phase scope (mid/side goniometer) missing** (`AudioPhaseAnalysisView.swift:300-340`). **M**
 - [x] **A19 Metadata field coverage:**
   - Source URL, FS date-modified fallback, one timecode row per source;

@@ -742,6 +742,9 @@ pub struct AudioPhaseReport {
     /// Whole-source mid/side sample density, when the sample pass ran.
     #[serde(default)]
     pub scope: Option<AudioPhaseScope>,
+    /// Per-window energy sums for the versioned JSON export. Not kept in saved reports.
+    #[serde(default, skip_serializing)]
+    pub windows: Option<AudioPhaseWindows>,
 }
 
 /// Whole-source phase scope (Swift `AudioPhaseScope`): a `dimension`² grid, row-major with
@@ -754,16 +757,120 @@ pub struct AudioPhaseScope {
     pub clipped_samples: u64,
 }
 
-/// Accumulates stereo samples into the phase scope and the energy sums for the mono
-/// fold-down change (Swift `AudioPhaseSampleCollector`).
+/// Energy sums over a block of stereo samples (Swift `AudioPhaseMeasurement`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhaseEnergySums {
+    pub sample_count: u64,
+    /// ΣL²
+    pub left: f64,
+    /// ΣR²
+    pub right: f64,
+    /// Σ((L+R)/2)²
+    pub mid: f64,
+    /// Σ((L−R)/2)²
+    pub side: f64,
+    /// ΣLR
+    pub cross: f64,
+}
+
+impl PhaseEnergySums {
+    fn push(&mut self, l: f64, r: f64, m: f64, side: f64) {
+        self.sample_count += 1;
+        self.left += l * l;
+        self.right += r * r;
+        self.mid += m * m;
+        self.side += side * side;
+        self.cross += l * r;
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.sample_count += other.sample_count;
+        self.left += other.left;
+        self.right += other.right;
+        self.mid += other.mid;
+        self.side += other.side;
+        self.cross += other.cross;
+    }
+
+    /// Uncentered normalized cross-product; `None` when either channel has zero energy.
+    pub fn correlation(&self) -> Option<f64> {
+        (self.left > 0.0 && self.right > 0.0)
+            .then(|| (self.cross / self.left.sqrt() / self.right.sqrt()).clamp(-1.0, 1.0))
+    }
+
+    /// Mono energy relative to the mean channel energy, in dB. `None` is silence; negative
+    /// infinity is exact cancellation of non-silent channels.
+    pub fn mono_folddown_db(&self) -> Option<f64> {
+        let reference = self.left / 2.0 + self.right / 2.0;
+        (reference > 0.0).then(|| {
+            if self.mid == 0.0 {
+                f64::NEG_INFINITY
+            } else {
+                10.0 * (self.mid / reference).log10()
+            }
+        })
+    }
+
+    pub fn mid_rms(&self) -> f64 {
+        (self.mid / self.sample_count.max(1) as f64).sqrt()
+    }
+
+    pub fn side_rms(&self) -> f64 {
+        (self.side / self.sample_count.max(1) as f64).sqrt()
+    }
+
+    fn is_valid(&self) -> bool {
+        let energies = [self.left, self.right, self.mid, self.side];
+        let total = self.left + self.right;
+        let tolerance = (total * 1e-9).max(1e-12);
+        self.sample_count > 0
+            && energies.iter().all(|e| e.is_finite() && *e >= 0.0)
+            && self.cross.is_finite()
+            && (2.0 * (self.mid + self.side) - total).abs() <= tolerance
+            && ((self.mid - self.side) - self.cross).abs() <= tolerance
+    }
+
+    /// Swift's `AudioPhaseMeasurement` encoding.
+    fn json(&self) -> Value {
+        serde_json::json!({
+            "sampleCount": self.sample_count,
+            "leftEnergy": self.left,
+            "rightEnergy": self.right,
+            "midEnergy": self.mid,
+            "sideEnergy": self.side,
+            "crossProduct": self.cross,
+            "correlation": finite_or_null(self.correlation()),
+            "monoFoldDownDeltaDB": match self.mono_folddown_db() {
+                None => Value::Null,
+                Some(db) if db == f64::NEG_INFINITY => "-Infinity".into(),
+                Some(db) => db.into(),
+            },
+            "midRMS": self.mid_rms(),
+            "sideRMS": self.side_rms(),
+        })
+    }
+}
+
+/// Consecutive 4,800-frame energy windows of a phase analysis (Swift
+/// `AudioPhaseAnalysisResult.windows`); the final window may be shorter.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioPhaseWindows {
+    pub sample_rate: u32,
+    pub windows: Vec<PhaseEnergySums>,
+    /// More windows than the 100,000 Swift keeps; the export refuses such reports.
+    pub truncated: bool,
+}
+
+/// Accumulates stereo samples into the phase scope, the per-window energy sums and the
+/// whole-source totals (Swift `AudioPhaseSampleCollector`).
 #[derive(Debug, Clone)]
 pub struct PhaseScopeAccumulator {
     bins: Vec<u64>,
     clipped: u64,
-    count: u64,
-    left: f64,
-    right: f64,
-    mid: f64,
+    totals: PhaseEnergySums,
+    window: PhaseEnergySums,
+    windows: Vec<PhaseEnergySums>,
+    truncated: bool,
 }
 
 impl Default for PhaseScopeAccumulator {
@@ -774,9 +881,20 @@ impl Default for PhaseScopeAccumulator {
 
 impl PhaseScopeAccumulator {
     pub const DIMENSION: usize = 33;
+    /// Source sample frames per energy window (100 ms at 48 kHz).
+    pub const WINDOW_FRAMES: u64 = 4_800;
+    /// Windows kept before the report is marked truncated (about 2 h 46 min at 48 kHz).
+    pub const MAX_WINDOWS: usize = 100_000;
 
     pub fn new() -> Self {
-        Self { bins: vec![0; Self::DIMENSION * Self::DIMENSION], clipped: 0, count: 0, left: 0.0, right: 0.0, mid: 0.0 }
+        Self {
+            bins: vec![0; Self::DIMENSION * Self::DIMENSION],
+            clipped: 0,
+            totals: PhaseEnergySums::default(),
+            window: PhaseEnergySums::default(),
+            windows: Vec::new(),
+            truncated: false,
+        }
     }
 
     pub fn push(&mut self, l: f64, r: f64) {
@@ -791,10 +909,40 @@ impl PhaseScopeAccumulator {
         if m.abs() > 1.0 || side.abs() > 1.0 {
             self.clipped += 1;
         }
-        self.left += l * l;
-        self.right += r * r;
-        self.mid += m * m;
-        self.count += 1;
+        self.window.push(l, r, m, side);
+        if self.window.sample_count == Self::WINDOW_FRAMES {
+            self.flush_window();
+        }
+    }
+
+    fn flush_window(&mut self) {
+        if self.window.sample_count == 0 {
+            return;
+        }
+        self.totals.add(&self.window);
+        if self.windows.len() < Self::MAX_WINDOWS {
+            self.windows.push(self.window);
+        } else {
+            self.truncated = true;
+        }
+        self.window = PhaseEnergySums::default();
+    }
+
+    /// Whole-source energy totals, including the unfinished window.
+    pub fn totals(&self) -> PhaseEnergySums {
+        let mut totals = self.totals;
+        totals.add(&self.window);
+        totals
+    }
+
+    /// The energy windows at `sample_rate`, closing the final partial window.
+    pub fn finish_windows(&mut self, sample_rate: u32) -> AudioPhaseWindows {
+        self.flush_window();
+        AudioPhaseWindows {
+            sample_rate,
+            windows: self.windows.clone(),
+            truncated: self.truncated,
+        }
     }
 
     /// Consumes whole interleaved little-endian f32 stereo frames and returns the bytes used
@@ -810,7 +958,7 @@ impl PhaseScopeAccumulator {
     }
 
     pub fn sample_count(&self) -> u64 {
-        self.count
+        self.totals().sample_count
     }
 
     pub fn scope(&self) -> AudioPhaseScope {
@@ -821,8 +969,7 @@ impl PhaseScopeAccumulator {
     /// `monoFoldDownDeltaDB`). `None` when both channels are silent; negative infinity when
     /// non-silent channels cancel exactly.
     pub fn mono_folddown_db(&self) -> Option<f64> {
-        let reference = self.left / 2.0 + self.right / 2.0;
-        (reference > 0.0).then(|| if self.mid == 0.0 { f64::NEG_INFINITY } else { 10.0 * (self.mid / reference).log10() })
+        self.totals().mono_folddown_db()
     }
 }
 
@@ -936,6 +1083,7 @@ pub fn parse_audio_phase_output(output: &str, warn_threshold: f64) -> Option<Aud
         mono_folddown_db: Some(estimated_folddown),
         mono_folddown_measured: false,
         scope: None,
+        windows: None,
     })
 }
 
@@ -2347,6 +2495,107 @@ pub fn silence_report_json(
     }))
 }
 
+/// Source stereo phase report, schema version 1 (Swift `audioPhaseJSON`): every 4,800-frame
+/// window's energy sums, the totals and the 33 × 33 mid/side density.
+pub fn audio_phase_report_json(
+    report: &AudioPhaseReport,
+    presentation: AnalysisPresentation,
+    source_file_name: &str,
+    timestamp_secs: u64,
+) -> Result<String, String> {
+    let invalid = || "Invalid stereo phase report.".to_string();
+    let kind = match presentation {
+        AnalysisPresentation::Track(_) => "track",
+        AnalysisPresentation::Stereo(_) => "stereo",
+        AnalysisPresentation::Surround51(_) => return Err(invalid()),
+    };
+    let (Some(data), Some(scope)) = (report.windows.as_ref(), report.scope.as_ref()) else {
+        return Err("Run the phase analysis again to export it.".to_string());
+    };
+    if data.truncated {
+        return Err("Phase analysis exceeded the 100,000-window limit.".to_string());
+    }
+    let window = PhaseScopeAccumulator::WINDOW_FRAMES;
+    let last = data.windows.len().saturating_sub(1);
+    if !presentation.is_valid()
+        || data.sample_rate == 0
+        || data.windows.is_empty()
+        || data
+            .windows
+            .iter()
+            .enumerate()
+            .any(|(i, w)| !w.is_valid() || w.sample_count > window || (i < last && w.sample_count != window))
+    {
+        return Err(invalid());
+    }
+    let mut totals = PhaseEnergySums::default();
+    let rate = f64::from(data.sample_rate);
+    let mut elapsed = 0u64;
+    let windows: Vec<Value> = data
+        .windows
+        .iter()
+        .map(|w| {
+            totals.add(w);
+            let start = elapsed as f64 / rate;
+            elapsed += w.sample_count;
+            serde_json::json!({ "start": start, "end": elapsed as f64 / rate, "measurement": w.json() })
+        })
+        .collect();
+    let binned: u64 = scope.bins.iter().sum();
+    if scope.dimension != PhaseScopeAccumulator::DIMENSION
+        || scope.bins.len() != scope.dimension * scope.dimension
+        || binned != totals.sample_count
+        || scope.clipped_samples > totals.sample_count
+    {
+        return Err(invalid());
+    }
+    let duration = elapsed as f64 / rate;
+    finish_report(serde_json::json!({
+        "schemaVersion": 1,
+        "analysis": "source_stereo_phase_analysis",
+        "sourceFileName": source_file_name,
+        "timestamp": format_utc_iso8601(timestamp_secs),
+        "presentation": {
+            "type": kind,
+            "audioRelativeTrackIndices": presentation.indices(),
+            "channelOrder": ["L", "R"],
+        },
+        "semantics": {
+            "scope": "complete_source_presentation_independent_of_volume_mute_and_conversion_trims",
+            "timeUnit": "seconds",
+            "timeline": "file_relative_including_initial_audio_offset",
+            "duration": "end_of_decoded_audio_on_file_timeline",
+            "trackIndexing": "zero_based_audio_relative_matching_0:a:index",
+            "correlation": "uncentered_sum_LR_divided_by_sqrt_sum_L2_sum_R2_no_DC_removal",
+            "unavailableCorrelation": "null_when_either_channel_has_zero_energy",
+            "monoFoldDown": "M=(L+R)/2",
+            "monoFoldDownDeltaDB": "10_log10_sum_M2_divided_by_mean_sum_L2_sum_R2",
+            "unavailableMonoFoldDown": "null_when_both_channels_are_silent",
+            "negativeInfinity": "-Infinity_means_exact_mono_cancellation_of_non_silent_channels",
+            "midSide": "mid=(L+R)/2_side=(L-R)/2",
+            "rmsUnit": "linear_full_scale",
+            "weighting": "unweighted_source_samples_not_LUFS_or_frequency_dependent_phase",
+            "windowing": "4800_native_sample_frames_unpadded_final_window",
+            "sourceTimestampTolerance": "1_ms_container_rounding_before_reframing",
+            "totals": "sample_energy_sums_not_average_window_correlations",
+            "phaseDisplay": "33_by_33_row_major_y_mid_x_side_nearest_bins_fixed_minus1_plus1_clamped_no_gain_normalization",
+        },
+        "result": {
+            "presentation": presentation.swift_enum_json(),
+            "sampleRate": data.sample_rate,
+            "windowSourceSamples": window,
+            "windows": windows,
+            "totals": totals.json(),
+            "scope": {
+                "dimension": scope.dimension,
+                "bins": scope.bins,
+                "clippedSampleCount": scope.clipped_samples,
+            },
+            "duration": duration,
+        },
+    }))
+}
+
 /// Sample peak and channel balance report (Swift `audioPeakJSON`): schema version 1 for one
 /// track, 2 for a mono pair or 5.1 group, 3 when estimated true peaks were measured.
 pub fn audio_peak_report_json(
@@ -3090,6 +3339,54 @@ lavfi.astats.Overall.Peak_level=-0.9
         let mut streamed = PhaseScopeAccumulator::new();
         assert_eq!(streamed.push_f32le_stereo(&bytes), 8, "half a frame waits for more bytes");
         assert_eq!(streamed.sample_count(), 1);
+    }
+
+    #[test]
+    fn phase_windows_and_report_follow_swift_schema() {
+        let mut acc = PhaseScopeAccumulator::new();
+        // 1.5 windows of identical channels, then silence in the right channel.
+        for i in 0..7_200u32 {
+            let v = ((i % 100) as f64 / 100.0) - 0.5;
+            acc.push(v, if i < 4_800 { v } else { 0.0 });
+        }
+        let totals = acc.totals();
+        let windows = acc.finish_windows(48_000);
+        assert_eq!(windows.windows.len(), 2);
+        assert_eq!(windows.windows[0].sample_count, 4_800);
+        assert_eq!(windows.windows[1].sample_count, 2_400);
+        assert_eq!(windows.windows[0].correlation(), Some(1.0));
+        assert_eq!(windows.windows[1].correlation(), None, "silent right channel");
+        assert!((windows.windows[1].mono_folddown_db().unwrap() + 3.0103).abs() < 1e-3);
+        assert_eq!(acc.totals(), totals, "closing the last window keeps the totals");
+
+        let report = AudioPhaseReport {
+            scope: Some(acc.scope()),
+            windows: Some(windows),
+            ..Default::default()
+        };
+        let json = audio_phase_report_json(&report, AnalysisPresentation::Stereo([0, 1]), "clip.mov", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 1);
+        assert_eq!(v["analysis"], "source_stereo_phase_analysis");
+        assert_eq!(v["presentation"]["type"], "stereo");
+        assert_eq!(v["presentation"]["channelOrder"], serde_json::json!(["L", "R"]));
+        assert_eq!(v["result"]["presentation"]["stereo"]["right"], 1);
+        assert_eq!(v["result"]["windowSourceSamples"], 4_800);
+        assert_eq!(v["result"]["windows"][1]["start"], 0.1);
+        assert_eq!(v["result"]["windows"][1]["end"], 0.15);
+        assert!(v["result"]["windows"][1]["measurement"]["correlation"].is_null());
+        assert_eq!(v["result"]["totals"]["sampleCount"], 7_200);
+        assert_eq!(v["result"]["duration"], 0.15);
+        assert_eq!(v["result"]["scope"]["bins"].as_array().unwrap().len(), 33 * 33);
+
+        // Inverted channels cancel to "-Infinity"; 5.1 and saved reports can't be exported.
+        let mut inverted = PhaseEnergySums::default();
+        inverted.push(0.5, -0.5, 0.0, 0.5);
+        assert_eq!(inverted.json()["monoFoldDownDeltaDB"], "-Infinity");
+        assert!(audio_phase_report_json(&report, AnalysisPresentation::Surround51([0, 1, 2, 3, 4, 5]), "c", 0).is_err());
+        let saved: AudioPhaseReport = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert!(saved.windows.is_none());
+        assert!(audio_phase_report_json(&saved, AnalysisPresentation::Track(0), "c", 0).is_err());
     }
 
     #[test]
