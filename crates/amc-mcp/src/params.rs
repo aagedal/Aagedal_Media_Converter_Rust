@@ -63,16 +63,16 @@ pub(crate) fn apply_preset_option_overrides(
     if let Some(raw) = args.get("container").and_then(Value::as_str) {
         match raw.trim().to_ascii_lowercase().as_str() {
             "mp4" => {
-                options.container = CodecContainer::Mp4;
+                options.edit_all_web_codecs(|c| c.container = CodecContainer::Mp4);
                 options.stream_copy_container = amc_core::StreamCopyContainer::Mp4;
             }
             "mov" => {
-                options.container = CodecContainer::Mov;
+                options.edit_all_web_codecs(|c| c.container = CodecContainer::Mov);
                 options.stream_copy_container = amc_core::StreamCopyContainer::Mov;
                 options.dnxhr_container = amc_core::DnxHrContainer::Mov;
             }
             "mkv" => {
-                options.container = CodecContainer::Mkv;
+                options.edit_all_web_codecs(|c| c.container = CodecContainer::Mkv);
                 options.stream_copy_container = amc_core::StreamCopyContainer::Mkv;
                 options.vp9_container = Vp9Container::Mkv;
             }
@@ -86,7 +86,7 @@ pub(crate) fn apply_preset_option_overrides(
         }
     }
     if let Some(raw) = args.get("quality").and_then(Value::as_str) {
-        options.quality = match raw.trim().to_ascii_lowercase().as_str() {
+        let quality = match raw.trim().to_ascii_lowercase().as_str() {
             "high" => CodecQualityLevel::High,
             "good" => CodecQualityLevel::Good,
             "balanced" => CodecQualityLevel::Balanced,
@@ -97,9 +97,10 @@ pub(crate) fn apply_preset_option_overrides(
                 ));
             }
         };
+        options.edit_all_web_codecs(|c| c.quality = quality);
     }
     if let Some(raw) = args.get("hardware_accel").and_then(Value::as_str) {
-        options.hardware_accel = match raw.trim().to_ascii_lowercase().as_str() {
+        let hardware_accel = match raw.trim().to_ascii_lowercase().as_str() {
             "software" | "cpu" => HardwareAccel::Software,
             "nvenc" => HardwareAccel::Nvenc,
             "vaapi" => HardwareAccel::Vaapi,
@@ -113,6 +114,7 @@ pub(crate) fn apply_preset_option_overrides(
                 ));
             }
         };
+        options.edit_all_web_codecs(|c| c.hardware_accel = hardware_accel);
     }
     if let Some(raw) = args.get("prores_profile").and_then(Value::as_str) {
         options.prores_profile = match raw

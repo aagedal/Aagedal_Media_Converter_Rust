@@ -1534,6 +1534,7 @@ impl AppSettings {
             .preset_options
             .hardware_accel
             .effective_for_current_platform();
+        self.preset_options.migrate_web_codec_settings();
         if self.whisper_max_line_length < 16 {
             self.whisper_max_line_length = default_whisper_max_line_length();
         }
@@ -1700,6 +1701,7 @@ impl AppSettings {
         self.mcp_enabled = local.mcp_enabled;
         self.mcp_approved_folders = local.mcp_approved_folders.clone();
         self.preset_options.hardware_accel = local.preset_options.hardware_accel;
+        self.preset_options.copy_web_codec_hardware_from(&local.preset_options);
         self.window_width = local.window_width;
         self.window_height = local.window_height;
         self.window_x = local.window_x;

@@ -1014,6 +1014,33 @@ impl SettingsView {
             )
     }
 
+    /// "Encoder" row for the shared hardware encoder used by ProRes (VideoToolbox on macOS)
+    /// and Proxy. H.264, H.265 and AV1 each pick their own encoder.
+    fn shared_encoder_row(&self, id_prefix: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let current = self.settings.preset_options.hardware_accel;
+        Self::preset_form_row(
+            fg,
+            "Encoder",
+            HardwareAccel::all()
+                .iter()
+                .copied()
+                .map(|hw| {
+                    let b = Button::new(SharedString::from(format!("{id_prefix}-{hw:?}")))
+                        .xsmall()
+                        .label(hw.label());
+                    let b = if current == hw { b.primary() } else { b.outline() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.preset_options.hardware_accel = hw;
+                        this.commit(cx);
+                    }))
+                    .into_any_element()
+                })
+                .collect(),
+        )
+        .into_any_element()
+    }
+
     fn append_web_codec_preset_rows(
         &self,
         selected: ExportPreset,
@@ -1025,23 +1052,33 @@ impl SettingsView {
         let opts = &self.settings.preset_options;
         match selected {
             ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 => {
+                // Each of these codecs keeps its own settings (Swift parity).
+                let codec = opts.web_codec(selected);
                 detail_rows.push(
                     Self::preset_form_row(fg, 
                         "Encoder",
                         HardwareAccel::all()
                             .iter()
                             .copied()
+                            // AV1 has no VideoToolbox encoder; it would silently fall back to software.
+                            .filter(|hw| {
+                                selected != ExportPreset::Av1 || *hw != HardwareAccel::VideoToolbox
+                            })
                             .map(|hw| {
                                 let b = Button::new(SharedString::from(format!("pmd-hw-{hw:?}")))
                                     .xsmall()
                                     .label(hw.label());
-                                let b = if opts.hardware_accel == hw {
+                                let b = if codec.hardware_accel == hw {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.hardware_accel = hw;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.hardware_accel = hw;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1060,13 +1097,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-q-{q:?}")))
                                     .xsmall()
                                     .label(q.label());
-                                let b = if opts.quality == q {
+                                let b = if codec.quality == q {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.quality = q;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.quality = q;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1085,13 +1126,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-sp-{sp:?}")))
                                     .xsmall()
                                     .label(sp.label());
-                                let b = if opts.speed == sp {
+                                let b = if codec.speed == sp {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.speed = sp;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.speed = sp;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1110,20 +1155,22 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-c-{c:?}")))
                                     .xsmall()
                                     .label(c.label());
-                                let b = if opts.container == c {
+                                let b = if codec.container == c {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.container = c;
-                                    // Opus is MKV-only; auto-reset to AAC when switching away from MKV (Swift parity)
-                                    if c != CodecContainer::Mkv
-                                        && this.settings.preset_options.audio_format
-                                            == CodecAudioFormat::Opus
+                                    if let Some(codec) =
+                                        this.settings.preset_options.web_codec_mut(selected)
                                     {
-                                        this.settings.preset_options.audio_format =
-                                            CodecAudioFormat::Aac;
+                                        codec.container = c;
+                                        // Opus is MKV-only; auto-reset to AAC when switching away from MKV (Swift parity)
+                                        if c != CodecContainer::Mkv
+                                            && codec.audio_format == CodecAudioFormat::Opus
+                                        {
+                                            codec.audio_format = CodecAudioFormat::Aac;
+                                        }
                                     }
                                     this.commit(cx);
                                 }))
@@ -1143,13 +1190,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-r-{r:?}")))
                                     .xsmall()
                                     .label(r.label());
-                                let b = if opts.resolution_limit == r {
+                                let b = if codec.resolution_limit == r {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.resolution_limit = r;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.resolution_limit = r;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1166,19 +1217,23 @@ impl SettingsView {
                             .copied()
                             .filter(|a| {
                                 *a != CodecAudioFormat::Opus
-                                    || opts.container == CodecContainer::Mkv
+                                    || codec.container == CodecContainer::Mkv
                             })
                             .map(|a| {
                                 let b = Button::new(SharedString::from(format!("pmd-a-{a:?}")))
                                     .xsmall()
                                     .label(a.label());
-                                let b = if opts.audio_format == a {
+                                let b = if codec.audio_format == a {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.audio_format = a;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.audio_format = a;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1197,13 +1252,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-br-{br:?}")))
                                     .xsmall()
                                     .label(br.label());
-                                let b = if opts.audio_bitrate == br {
+                                let b = if codec.audio_bitrate == br {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.audio_bitrate = br;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.audio_bitrate = br;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1993,6 +2052,10 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                // Only macOS has a hardware ProRes encoder (VideoToolbox).
+                if cfg!(target_os = "macos") {
+                    detail_rows.push(self.shared_encoder_row("pmd-pr-hw", cx));
+                }
             }
             ExportPreset::DnxHr => {
                 detail_rows.push(
@@ -2589,6 +2652,11 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                if opts.proxy_codec == ProxyCodec::Hevc
+                    || (opts.proxy_codec == ProxyCodec::ProRes && cfg!(target_os = "macos"))
+                {
+                    detail_rows.push(self.shared_encoder_row("pmd-px-hw", cx));
+                }
             }
             _ => {}
         }
