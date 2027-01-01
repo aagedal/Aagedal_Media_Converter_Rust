@@ -184,6 +184,7 @@ pub use metadata::{
 pub use metadata::{
     audio_stream_summary, filter_comparison_rows, subtitle_stream_summary, video_stream_summary,
 };
+pub use metadata::language_name;
 pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, TimecodeMode, format_frames_to_timecode,
     is_drop_frame_rate, offset_timecode_by_seconds, parse_timecode_jump, parse_timecode_to_frames,

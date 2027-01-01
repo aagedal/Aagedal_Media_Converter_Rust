@@ -111,9 +111,37 @@ pub struct VideoStream {
     pub hdr: Option<HdrInfo>,
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
+    /// Chroma sample siting (`left`, `topleft`, …); `None` when unspecified.
+    #[serde(default)]
+    pub chroma_location: Option<String>,
+    /// Embedded CEA-608/708 captions in the video bitstream.
+    #[serde(default)]
+    pub has_closed_captions: bool,
 }
 
 impl VideoStream {
+    /// Chroma subsampling read from the pixel format (Swift `chromaSubsampling`): `4:2:0`,
+    /// `4:2:2`, `4:4:4`, `4:1:1`, `4:1:0` or `4:0:0`; `None` for RGB and unknown formats.
+    pub fn chroma_subsampling(&self) -> Option<&'static str> {
+        let pf = self.pixel_format.as_deref()?.to_ascii_lowercase();
+        let family = |prefixes: &[&str]| prefixes.iter().any(|p| pf.starts_with(p));
+        if family(&["yuv420", "yuva420", "yuvj420", "nv12", "nv21", "p010", "p012", "p016"]) {
+            Some("4:2:0")
+        } else if family(&["yuv422", "yuva422", "yuvj422", "nv16", "nv20", "p210", "p212", "p216", "uyvy422", "yuyv422", "yvyu422", "v210", "y210", "y212"]) {
+            Some("4:2:2")
+        } else if family(&["yuv444", "yuva444", "yuvj444", "nv24", "nv42", "p410", "p412", "p416", "ayuv", "vuya", "vuyx", "xv30", "xv36", "v30x", "y410", "y412"]) {
+            Some("4:4:4")
+        } else if family(&["yuv411", "yuvj411", "uyyvyy411"]) {
+            Some("4:1:1")
+        } else if family(&["yuv410"]) {
+            Some("4:1:0")
+        } else if family(&["gray", "ya8", "ya16", "y400"]) {
+            Some("4:0:0")
+        } else {
+            None
+        }
+    }
+
     pub fn is_quarter_turn_rotated(&self) -> bool {
         self.rotation.map(|r| r.abs() % 180 == 90).unwrap_or(false)
     }
@@ -342,6 +370,22 @@ pub struct SubtitleStream {
     pub is_default: bool,
     #[serde(default)]
     pub is_forced: bool,
+    /// Marked for the deaf and hard of hearing (SDH).
+    #[serde(default)]
+    pub is_hearing_impaired: bool,
+}
+
+/// "nor" -> "Norwegian (NOR)" (Swift `MetadataTable.languageName`); undetermined and unknown
+/// codes stay as written, in upper case.
+pub fn language_name(code: &str) -> String {
+    let upper = code.trim().to_uppercase();
+    if upper.is_empty() || upper == "UND" {
+        return upper;
+    }
+    match crate::subtitle_routing::language_display_name(code) {
+        "Undetermined" => upper,
+        name => format!("{name} ({upper})"),
+    }
 }
 
 impl SubtitleStream {
@@ -768,6 +812,7 @@ impl MediaMetadata {
                 vs(|v| v.frame_rate.as_ref().map(FrameRate::display)),
             );
             push(&sec, "Pixel Format", vs(|v| v.pixel_format.clone()));
+            push(&sec, "Chroma Subsampling", vs(|v| v.chroma_subsampling().map(str::to_string)));
             push(
                 &sec,
                 "Bit Depth",
@@ -810,6 +855,12 @@ impl MediaMetadata {
             push(&sec, "Color Transfer", vs(|v| v.color_transfer.clone()));
             push(&sec, "Color Space", vs(|v| v.color_space.clone()));
             push(&sec, "Color Range", vs(|v| v.color_range.clone()));
+            push(&sec, "Chroma Location", vs(|v| v.chroma_location.clone()));
+            push(
+                &sec,
+                "Closed Captions",
+                vs(|v| v.has_closed_captions.then(|| "Embedded (CEA-608/708)".to_string())),
+            );
             push(
                 &sec,
                 "HDR Mastering Display",
@@ -902,7 +953,7 @@ impl MediaMetadata {
                 "Bitrate",
                 aud(|a| a.bit_rate.map(format_bitrate)),
             );
-            push(&sec, "Language", aud(|a| a.language.clone()));
+            push(&sec, "Language", aud(|a| a.language.as_deref().map(language_name)));
             push(&sec, "Title", aud(|a| a.title.clone()));
             push(
                 &sec,
@@ -986,7 +1037,7 @@ impl MediaMetadata {
                     .map(|m| {
                         m.subtitle_streams
                             .get(idx)
-                            .and_then(|s| s.language.clone())
+                            .and_then(|s| s.language.as_deref().map(language_name))
                             .unwrap_or_else(|| dash.to_string())
                     })
                     .collect(),
@@ -1001,6 +1052,17 @@ impl MediaMetadata {
                             .get(idx)
                             .and_then(|s| s.title.clone())
                             .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect(),
+            );
+            push(
+                &sec,
+                "Hearing Impaired (SDH)",
+                files
+                    .iter()
+                    .map(|m| match m.subtitle_streams.get(idx) {
+                        Some(s) if s.is_hearing_impaired => "Yes".to_string(),
+                        _ => dash.to_string(),
                     })
                     .collect(),
             );
@@ -1464,7 +1526,7 @@ pub fn audio_stream_summary(a: &AudioStream) -> String {
 pub fn subtitle_stream_summary(s: &SubtitleStream) -> String {
     [
         s.codec.as_ref().map(|c| c.to_uppercase()),
-        s.language.as_ref().filter(|l| !l.trim().is_empty()).map(|l| l.to_uppercase()),
+        s.language.as_deref().filter(|l| !l.trim().is_empty()).map(language_name),
         s.title.clone().filter(|t| !t.trim().is_empty()),
     ]
     .into_iter()
@@ -1658,6 +1720,47 @@ mod tests {
             title: Some("SDH".into()),
             ..Default::default()
         };
-        assert_eq!(subtitle_stream_summary(&s), "SUBRIP · NOR · SDH");
+        assert_eq!(subtitle_stream_summary(&s), "SUBRIP · Norwegian (NOR) · SDH");
+    }
+
+    #[test]
+    fn chroma_subsampling_language_names_and_sdh_rows() {
+        let with_pf = |pf: &str| VideoStream { pixel_format: Some(pf.into()), ..Default::default() };
+        assert_eq!(with_pf("yuv420p10le").chroma_subsampling(), Some("4:2:0"));
+        assert_eq!(with_pf("nv12").chroma_subsampling(), Some("4:2:0"));
+        assert_eq!(with_pf("yuv422p").chroma_subsampling(), Some("4:2:2"));
+        assert_eq!(with_pf("v210").chroma_subsampling(), Some("4:2:2"));
+        assert_eq!(with_pf("yuva444p12le").chroma_subsampling(), Some("4:4:4"));
+        assert_eq!(with_pf("yuv411p").chroma_subsampling(), Some("4:1:1"));
+        assert_eq!(with_pf("gray10le").chroma_subsampling(), Some("4:0:0"));
+        assert_eq!(with_pf("rgb24").chroma_subsampling(), None);
+        assert_eq!(with_pf("gbrp10le").chroma_subsampling(), None);
+
+        assert_eq!(language_name("nor"), "Norwegian (NOR)");
+        assert_eq!(language_name("en"), "English (EN)");
+        assert_eq!(language_name("und"), "UND");
+        assert_eq!(language_name("qaa"), "QAA");
+
+        let file = MediaMetadata {
+            video_streams: vec![VideoStream {
+                pixel_format: Some("yuv422p".into()),
+                chroma_location: Some("left".into()),
+                has_closed_captions: true,
+                ..Default::default()
+            }],
+            subtitle_streams: vec![SubtitleStream {
+                language: Some("nor".into()),
+                is_hearing_impaired: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rows = MediaMetadata::comparison_table(&[&file, &MediaMetadata::default()]);
+        let value = |label: &str| rows.iter().find(|r| r.label == label).map(|r| r.values[0].clone());
+        assert_eq!(value("Chroma Subsampling").as_deref(), Some("4:2:2"));
+        assert_eq!(value("Chroma Location").as_deref(), Some("left"));
+        assert_eq!(value("Closed Captions").as_deref(), Some("Embedded (CEA-608/708)"));
+        assert_eq!(value("Hearing Impaired (SDH)").as_deref(), Some("Yes"));
+        assert_eq!(value("Language").as_deref(), Some("Norwegian (NOR)"));
     }
 }

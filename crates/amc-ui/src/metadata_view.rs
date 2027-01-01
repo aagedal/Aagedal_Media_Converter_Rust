@@ -1120,6 +1120,9 @@ fn render_single_metadata(
                 },
             ));
         }
+        if let Some(cs) = v.chroma_subsampling() {
+            rows.push(("Chroma Subsampling", cs.to_string()));
+        }
         if let Some(bd) = v.bit_depth {
             rows.push(("Bit Depth", format!("{bd}-bit")));
         }
@@ -1141,6 +1144,9 @@ fn render_single_metadata(
         if let Some(cr) = &v.color_range {
             rows.push(("Color Range", cr.clone()));
         }
+        if let Some(cl) = &v.chroma_location {
+            rows.push(("Chroma Location", cl.clone()));
+        }
         if let Some(fo) = &v.field_order {
             rows.push(("Field Order", fo.clone()));
         }
@@ -1160,6 +1166,9 @@ fn render_single_metadata(
             if let Some(cll) = &hdr.content_light_level {
                 rows.push(("Content Light Level", cll.clone()));
             }
+        }
+        if v.has_closed_captions {
+            rows.push(("Closed Captions", "Embedded (CEA-608/708)".to_string()));
         }
         if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
             sections.push(section_card(
@@ -1195,7 +1204,7 @@ fn render_single_metadata(
             rows.push(("Bitrate", format_bitrate(br)));
         }
         if let Some(lang) = &a.language {
-            rows.push(("Language", lang.clone()));
+            rows.push(("Language", amc_core::language_name(lang)));
         }
         if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
             sections.push(section_card(
@@ -1213,10 +1222,13 @@ fn render_single_metadata(
         for (i, s) in meta.subtitle_streams.iter().enumerate() {
             let mut desc = s.codec.as_deref().unwrap_or("unknown").to_string();
             if let Some(lang) = s.language.as_deref() {
-                desc.push_str(&format!(" ({lang})"));
+                desc.push_str(&format!(" ({})", amc_core::language_name(lang)));
             }
             if let Some(title) = s.title.as_deref().filter(|t| !t.is_empty()) {
                 desc.push_str(&format!(" — {title}"));
+            }
+            if s.is_hearing_impaired {
+                desc.push_str(" · SDH");
             }
             rows.push((
                 if i == 0 { "Subtitle" } else { "Subtitle +" },
