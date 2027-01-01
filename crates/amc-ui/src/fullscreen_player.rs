@@ -1568,6 +1568,7 @@ impl FullscreenPlayerView {
                     if !query.is_empty() {
                         if let Some(target) = parse_timecode_jump(
                             &query,
+                            self.timecode_mode.setting(),
                             self.state.position,
                             self.state.duration.max(0.0),
                             self.source_fps,

@@ -125,6 +125,14 @@ impl TimecodeDisplayMode {
         }
     }
 
+    pub(crate) fn setting(self) -> amc_core::PlayerTimecodeDisplayMode {
+        match self {
+            Self::Smpte => amc_core::PlayerTimecodeDisplayMode::RelativeSmpte,
+            Self::SourceTimecode => amc_core::PlayerTimecodeDisplayMode::SourceTimecode,
+            Self::Frames => amc_core::PlayerTimecodeDisplayMode::Frames,
+        }
+    }
+
     pub(crate) fn next(self) -> Self {
         match self {
             Self::Smpte => Self::SourceTimecode,
@@ -2156,6 +2164,7 @@ impl MpvPreviewView {
                     self.tc_jump_buffer.clear();
                     if let Some(target) = parse_timecode_jump(
                         &expr,
+                        self.timecode_mode.setting(),
                         self.state.position,
                         self.state.duration,
                         self.source_fps,

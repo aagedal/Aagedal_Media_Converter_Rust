@@ -1,4 +1,5 @@
 use crate::metadata::{MediaMetadata, format_bitrate, format_bytes, format_duration};
+use crate::settings::PlayerTimecodeDisplayMode;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -712,13 +713,26 @@ pub fn offset_timecode_by_seconds(tc: &str, offset_secs: f64, fps: f64) -> Optio
     step_timecode(tc, delta_frames, rate)
 }
 
-/// Parses SwiftUI-style timecode jump expressions into a target timeline position in seconds:
-/// - Relative: `+10`, `-5.5`, `+01:00`, `-00:00:02:12`
-/// - Frame-only: `..15` (same HH:MM:SS, jump to frame 15) or `f120` (absolute frame 120)
-/// - Absolute SMPTE: `HH:MM:SS:FF` or `HH:MM:SS;FF` (if `source_tc` is provided and input is >= source TC, subtracts source TC offset)
-/// - Short time: `MM:SS` or plain seconds (`42.5`)
+/// Parses a typed timecode jump into a timeline position in seconds, the way Swift's
+/// `PreviewTrimControls.parseTimecodeToSeconds` does for the player's current display `mode`.
+/// Fields may be separated by `:`, `;` or `.`.
+///
+/// - Frames mode: `N` jumps to frame N; `+N` / `-N` step N frames.
+/// - `..N` jumps to frame N within the current second (N must be below the frame rate).
+/// - `+..N` / `-..N` step N frames.
+/// - `+X` / `-X` step by an offset: `S`, `MM.SS` (or `SS.FF` once a field reaches 60),
+///   `HH.MM.SS` or `HH:MM:SS:FF`.
+/// - Anything else is an absolute time: `S`, `MM.SS`, `HH.MM.SS` or `HH:MM:SS:FF`, with every
+///   field in range. In Source Timecode mode it is read as a source timecode, so `source_tc` is
+///   subtracted; in the other modes it counts from zero.
+/// - `fN` (a Rust addition) jumps to frame N in any mode.
+///
+/// Absolute entries count frames at the nominal rate, which makes them the exact inverse of the
+/// player's SMPTE and SRC readouts (including drop-frame source timecodes). The result is clamped
+/// to `0..=duration_secs`.
 pub fn parse_timecode_jump(
     raw: &str,
+    mode: PlayerTimecodeDisplayMode,
     current_secs: f64,
     duration_secs: f64,
     fps: f64,
@@ -733,6 +747,7 @@ pub fn parse_timecode_jump(
     } else {
         25.0
     };
+    let nom = nominal_fps(rate);
     let clamp_pos = |pos: f64| {
         if duration_secs > 0.0 {
             pos.clamp(0.0, duration_secs)
@@ -740,79 +755,106 @@ pub fn parse_timecode_jump(
             pos.max(0.0)
         }
     };
+    let sign_of = |text: &str| if text.starts_with('-') { -1.0 } else { 1.0 };
+    let signed_rest = s.strip_prefix('+').or_else(|| s.strip_prefix('-'));
 
-    // Frame-only shorthand `..FF`
-    if let Some(ff_str) = s.strip_prefix("..") {
-        let ff: i64 = ff_str.parse().ok()?;
-        let whole_sec = current_secs.floor();
-        let nom = nominal_fps(rate);
-        let target = whole_sec + (ff.clamp(0, nom - 1) as f64 / rate);
-        return Some(clamp_pos(target));
+    if mode == PlayerTimecodeDisplayMode::Frames {
+        if let Some(rest) = signed_rest
+            && let Ok(frames) = rest.parse::<i64>()
+            && frames >= 0
+        {
+            return Some(clamp_pos(current_secs + sign_of(s) * frames as f64 / rate));
+        }
+        if let Ok(frame) = s.parse::<i64>()
+            && frame >= 0
+        {
+            return Some(clamp_pos(frame as f64 / rate));
+        }
     }
 
-    // Absolute frame index `f123` / `F123`
     if let Some(f_str) = s.strip_prefix('f').or_else(|| s.strip_prefix('F')) {
         let frames: i64 = f_str.trim().parse().ok()?;
         return Some(clamp_pos(frames.max(0) as f64 / rate));
     }
 
-    // Relative offset `+...` or `-...`
-    if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
-        let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
-        let delta_secs = parse_duration_or_smpte_secs(rest.trim(), rate)?;
-        return Some(clamp_pos(current_secs + sign * delta_secs));
-    }
-
-    // Full SMPTE timecode `HH:MM:SS:FF` / `HH:MM:SS;FF`
-    if validate_timecode(s) {
-        let frames = parse_timecode_to_frames(s, rate)?;
-        if let Some(src) = source_tc
-            && let Some(src_frames) = parse_timecode_to_frames(src, rate)
-            && frames >= src_frames
-        {
-            let rel_secs = (frames - src_frames) as f64 / rate;
-            if duration_secs <= 0.0 || rel_secs <= duration_secs + 0.5 {
-                return Some(clamp_pos(rel_secs));
-            }
+    if let Some(ff_str) = s.strip_prefix("..") {
+        let ff: i64 = ff_str.parse().ok()?;
+        if ff < 0 || ff >= nom {
+            return None;
         }
-        return Some(clamp_pos(frames as f64 / rate));
+        return Some(clamp_pos(current_secs.floor() + ff as f64 / rate));
     }
 
-    let abs_secs = parse_duration_or_smpte_secs(s, rate)?;
-    Some(clamp_pos(abs_secs))
+    if let Some(rest) = signed_rest {
+        let delta = if let Some(ff_str) = rest.strip_prefix("..") {
+            let ff: i64 = ff_str.parse().ok()?;
+            if ff < 0 {
+                return None;
+            }
+            ff as f64 / rate
+        } else {
+            parse_timecode_offset_secs(rest, rate)?
+        };
+        return Some(clamp_pos(current_secs + sign_of(s) * delta));
+    }
+
+    let [hh, mm, ss, ff] = timecode_entry_fields(s)?;
+    let in_range = (0..24).contains(&hh)
+        && (0..60).contains(&mm)
+        && (0..60).contains(&ss)
+        && (0..nom).contains(&ff);
+    if !in_range {
+        return None;
+    }
+    if mode == PlayerTimecodeDisplayMode::SourceTimecode
+        && let Some(src) = source_tc.map(str::trim)
+        && let Some(src_frames) = parse_timecode_to_frames(src, rate)
+    {
+        let sep = if src.as_bytes()[8] == b';' { ';' } else { ':' };
+        let label = format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}");
+        let frames = parse_timecode_to_frames(&label, rate)?;
+        return Some(clamp_pos((frames - src_frames) as f64 / rate));
+    }
+    let frames = (hh * 3600 + mm * 60 + ss) * nom + ff;
+    Some(clamp_pos(frames as f64 / rate))
 }
 
-fn parse_duration_or_smpte_secs(s: &str, rate: f64) -> Option<f64> {
-    if validate_timecode(s) {
-        return parse_timecode_to_frames(s, rate).map(|f| f as f64 / rate);
-    }
-    if s.contains(':') || s.contains(';') {
-        let parts: Vec<&str> = s.split([':', ';']).collect();
-        match parts.len() {
-            2 => {
-                let mm: f64 = parts[0].parse().ok()?;
-                let ss: f64 = parts[1].parse().ok()?;
-                return Some(mm * 60.0 + ss);
-            }
-            3 => {
-                let hh: f64 = parts[0].parse().ok()?;
-                let mm: f64 = parts[1].parse().ok()?;
-                let ss: f64 = parts[2].parse().ok()?;
-                return Some(hh * 3600.0 + mm * 60.0 + ss);
-            }
-            4 => {
-                let hh: i64 = parts[0].parse().ok()?;
-                let mm: i64 = parts[1].parse().ok()?;
-                let ss: i64 = parts[2].parse().ok()?;
-                let ff: i64 = parts[3].parse().ok()?;
-                let nom = nominal_fps(rate);
-                let total_frames = ((hh * 3600 + mm * 60 + ss) * nom) + ff;
-                return Some(total_frames as f64 / rate);
-            }
-            _ => return None,
-        }
-    }
-    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+/// Splits a typed timecode on `:`, `;` and `.` into `[hours, minutes, seconds, frames]` for an
+/// absolute entry (`S`, `MM.SS`, `HH.MM.SS` or `HH:MM:SS:FF`).
+fn timecode_entry_fields(s: &str) -> Option<[i64; 4]> {
+    let parts = split_timecode_fields(s)?;
+    Some(match parts[..] {
+        [ss] => [0, 0, ss, 0],
+        [mm, ss] => [0, mm, ss, 0],
+        [hh, mm, ss] => [hh, mm, ss, 0],
+        [hh, mm, ss, ff] => [hh, mm, ss, ff],
+        _ => return None,
+    })
+}
+
+/// Reads a relative jump offset in seconds (Swift `parseTimecodeOffset`). Two fields are
+/// `MM.SS` while both are below 60, otherwise `SS.FF`.
+fn parse_timecode_offset_secs(s: &str, rate: f64) -> Option<f64> {
+    let parts = split_timecode_fields(s)?;
+    let [hh, mm, ss, ff] = match parts[..] {
+        [ss] => [0, 0, ss, 0],
+        [a, b] if a < 60 && b < 60 => [0, a, b, 0],
+        [ss, ff] => [0, 0, ss, ff],
+        [hh, mm, ss] => [hh, mm, ss, 0],
+        [hh, mm, ss, ff] => [hh, mm, ss, ff],
+        _ => return None,
+    };
+    Some((hh * 3600 + mm * 60 + ss) as f64 + ff as f64 / rate)
+}
+
+/// Splits on `:`, `;` and `.`, skipping empty fields like Swift's `split`; at most four fields.
+fn split_timecode_fields(s: &str) -> Option<Vec<i64>> {
+    let parts = s
+        .split([':', ';', '.'])
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<i64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty() && parts.len() <= 4).then_some(parts)
 }
 
 #[cfg(test)]
@@ -859,20 +901,66 @@ mod tests {
 
     #[test]
     fn parses_timecode_jump_expressions() {
-        let p = parse_timecode_jump("+10", 15.0, 120.0, 25.0, None).unwrap();
-        assert!((p - 25.0).abs() < 1e-6);
+        use PlayerTimecodeDisplayMode::{Frames, RelativeSmpte as Rel, SourceTimecode as Src};
+        let jump = |raw: &str, mode, current: f64, fps: f64, src: Option<&str>| {
+            parse_timecode_jump(raw, mode, current, 120.0, fps, src)
+        };
+        let close = |got: Option<f64>, want: f64| {
+            let got = got.unwrap_or(f64::NAN);
+            assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+        };
 
-        let p2 = parse_timecode_jump("-01:00", 80.0, 120.0, 25.0, None).unwrap();
-        assert!((p2 - 20.0).abs() < 1e-6);
+        close(jump("+10", Rel, 15.0, 25.0, None), 25.0);
+        close(jump("-01:00", Rel, 80.0, 25.0, None), 20.0);
+        close(jump("f50", Rel, 0.0, 25.0, None), 2.0);
+        close(jump("..12", Rel, 5.0, 24.0, None), 5.5);
 
-        let p3 = parse_timecode_jump("f50", 0.0, 120.0, 25.0, None).unwrap();
-        assert!((p3 - 2.0).abs() < 1e-6);
+        // "." separates fields: MM.SS, HH.MM.SS, and SS.FF for offsets once a field reaches 60.
+        close(jump("1.30", Rel, 0.0, 25.0, None), 90.0);
+        close(jump("+1.30", Rel, 0.0, 25.0, None), 90.0);
+        close(jump("+75.10", Rel, 0.0, 25.0, None), 75.4);
+        close(jump("0.1.5", Rel, 0.0, 25.0, None), 65.0);
+        close(jump("00.00.10.12", Rel, 0.0, 25.0, None), 10.48);
+        close(jump("+00:00:01:05", Rel, 10.0, 25.0, None), 11.2);
 
-        let p4 = parse_timecode_jump("01:00:10:00", 0.0, 120.0, 25.0, Some("01:00:00:00")).unwrap();
-        assert!((p4 - 10.0).abs() < 1e-6);
+        // "+..N" / "-..N" step by frames; "..N" must stay inside the second.
+        close(jump("+..5", Rel, 10.0, 25.0, None), 10.2);
+        close(jump("-..25", Rel, 10.0, 25.0, None), 9.0);
+        assert_eq!(jump("..25", Rel, 10.0, 25.0, None), None);
 
-        let p5 = parse_timecode_jump("..12", 5.0, 120.0, 24.0, None).unwrap();
-        assert!((p5 - 5.5).abs() < 1e-6);
+        // Frames mode: "N" is a frame number and "+N" / "-N" step frames.
+        close(jump("50", Frames, 0.0, 25.0, None), 2.0);
+        close(jump("+5", Frames, 2.0, 25.0, None), 2.2);
+        close(jump("-50", Frames, 3.0, 25.0, None), 1.0);
+        // The same entries are seconds in the other modes.
+        close(jump("+5", Rel, 2.0, 25.0, None), 7.0);
+        close(jump("50", Rel, 0.0, 25.0, None), 50.0);
+
+        // Source TC is subtracted only in SRC mode.
+        close(jump("01:00:10:00", Src, 0.0, 25.0, Some("01:00:00:00")), 10.0);
+        close(jump("01.00.10.00", Src, 0.0, 25.0, Some("01:00:00:00")), 10.0);
+        close(jump("00:00:10:00", Rel, 0.0, 25.0, Some("01:00:00:00")), 10.0);
+        // Before the source start clamps to the first frame.
+        close(jump("00:59:00:00", Src, 30.0, 25.0, Some("01:00:00:00")), 0.0);
+        // Drop-frame source TC: the inverse of the SRC readout.
+        let src_df = "00:00:59;00";
+        let pos = jump("00:01:00;02", Src, 0.0, 29.97, Some(src_df)).unwrap();
+        assert_eq!(
+            offset_timecode_by_seconds(src_df, pos, 29.97).as_deref(),
+            Some("00:01:00;02")
+        );
+
+        // Fields must be in range for absolute entries.
+        assert_eq!(jump("90", Rel, 0.0, 25.0, None), None);
+        assert_eq!(jump("00:00:00:25", Rel, 0.0, 25.0, None), None);
+        assert_eq!(jump("24:00:00:00", Rel, 0.0, 25.0, None), None);
+        assert_eq!(jump("1:2:3:4:5", Rel, 0.0, 25.0, None), None);
+        assert_eq!(jump("+", Rel, 0.0, 25.0, None), None);
+        assert_eq!(jump("abc", Frames, 0.0, 25.0, None), None);
+
+        // Results clamp to the clip.
+        close(jump("+500", Rel, 10.0, 25.0, None), 120.0);
+        close(jump("-500", Frames, 1.0, 25.0, None), 0.0);
     }
 
     #[test]
