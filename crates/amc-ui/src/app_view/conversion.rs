@@ -429,6 +429,20 @@ impl ConverterAppView {
         .detach();
     }
 
+    /// Per-row "Cancel analytics" (Swift `cancelAnalyticsButton`): stops the running
+    /// post-conversion analytics for `item_id`.
+    pub(super) fn cancel_item_analytics(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        if let Some(flag) = self.item_analytics_cancel_flags.remove(&item_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(item) = self.find_item_mut(item_id)
+            && matches!(item.analytics_status, FollowUpStatus::Running(_))
+        {
+            item.analytics_status = FollowUpStatus::Running("Cancelling...".into());
+            cx.notify();
+        }
+    }
+
     /// Runs configured post-conversion quality analytics (`PSNR`/`XPSNR`/`SSIM`/`VMAF`/`SSIMULACRA2`)
     /// comparing `source_path` against `output_path` and optionally writes an HTML sidecar report.
     pub(super) fn spawn_post_conversion_analytics(
@@ -462,6 +476,7 @@ impl ConverterAppView {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_followups += 1;
         self.followup_cancel_flags.push(cancel.clone());
+        self.item_analytics_cancel_flags.insert(item_id, cancel.clone());
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2401,6 +2416,27 @@ impl ConverterAppView {
             item.crop = None;
             item.audio_routing = None;
         }
+    }
+
+    /// Encodes running right now (Swift `EncodeHistoryStore.runningItemCount`): converting
+    /// clips, converting merged groups and an active Scene Optimizer job. At least 1 while busy.
+    pub(super) fn running_encode_count(&self, cx: &App) -> usize {
+        let converting = |i: &QueueItem| i.status == ConversionStatus::Converting;
+        let clips = self.items.iter().filter(|i| converting(i)).count();
+        let groups: usize = self
+            .groups
+            .iter()
+            .map(|g| {
+                if g.concat_enabled {
+                    usize::from(g.status == ConversionStatus::Converting)
+                } else {
+                    g.items.iter().filter(|i| converting(i)).count()
+                }
+            })
+            .sum();
+        let scene = usize::from(self.scene_encode_view.read(cx).is_running());
+        let total = clips + groups + scene;
+        if total == 0 && self.is_converting { 1 } else { total }
     }
 
     pub(super) fn reset_all_items_with_policy(&mut self, clear_edits: bool, cx: &mut Context<Self>) {

@@ -1833,6 +1833,8 @@ impl ConverterAppView {
                 url_clip_start_sub,
                 url_clip_end_sub,
             ],
+            quit_dont_ask_again: false,
+            item_analytics_cancel_flags: HashMap::new(),
         };
 
         view.start_watch_folder_loop(cx);

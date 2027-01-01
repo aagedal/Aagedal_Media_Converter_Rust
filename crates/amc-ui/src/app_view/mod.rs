@@ -433,6 +433,10 @@ pub struct ConverterAppView {
     syncing_output_input: bool,
     tip_index: usize,
     _subscriptions: Vec<Subscription>,
+    /// "Don't ask again" checkbox state of the quit-while-encoding dialog.
+    quit_dont_ask_again: bool,
+    /// Cancel flags of running post-conversion analytics, for the per-row cancel button.
+    item_analytics_cancel_flags: HashMap<QueueItemId, CancelFlag>,
 }
 
 impl Drop for ConverterAppView {
@@ -817,6 +821,7 @@ impl ConverterAppView {
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         let busy = self.is_converting || self.scene_encode_view.read(cx).is_running();
         if busy && self.settings.confirm_quit_while_encoding {
+            self.quit_dont_ask_again = false;
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
         } else {
@@ -829,6 +834,7 @@ impl ConverterAppView {
     pub fn should_block_window_close(&mut self, cx: &mut Context<Self>) -> bool {
         let busy = self.is_converting || self.scene_encode_view.read(cx).is_running();
         if busy && self.settings.confirm_quit_while_encoding {
+            self.quit_dont_ask_again = false;
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
             true

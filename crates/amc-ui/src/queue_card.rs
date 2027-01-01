@@ -236,6 +236,8 @@ pub struct QueueCardCallbacks {
     pub on_reencode_output: QueueCardAction,
     pub on_reset: QueueCardAltAction,
     pub on_remove: QueueCardAction,
+    /// Cancels running post-conversion analytics (Swift `cancelAnalyticsButton`).
+    pub on_cancel_analytics: QueueCardAction,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -595,6 +597,7 @@ pub fn render_queue_card(
     let on_reencode_output = callbacks.on_reencode_output;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
+    let on_cancel_analytics = callbacks.on_cancel_analytics;
 
     let is_muted = item.audio_routing.as_ref().is_some_and(|r| r.mute_all);
     let has_bitmap_subtitles = item.metadata.as_ref().is_some_and(|m| {
@@ -1918,7 +1921,47 @@ pub fn render_queue_card(
                             el.child(chip_pill(design::chip::INDIGO, label))
                         })
                         .when_some(analytics_followup_badge, |el, (tint, label)| {
-                            el.child(chip_pill(tint, label))
+                            let is_running_analytics =
+                                matches!(item.analytics_status, FollowUpStatus::Running(_));
+                            if is_running_analytics {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(design::radius::XS)
+                                        .bg(tint.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(tint.border)
+                                        .child(div().text_xs().text_color(tint.fg).child(label))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "cancel-analytics-{id}"
+                                                )))
+                                                .px_1()
+                                                .rounded(design::radius::XS)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xfca5a5))
+                                                .hover(|s| s.bg(design::banner::DANGER.bg))
+                                                .tooltip(design::tooltip("Cancel analytics"))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_cancel_analytics(id, window, cx);
+                                                })
+                                                .child("×"),
+                                        ),
+                                )
+                            } else {
+                                el.child(chip_pill(tint, label))
+                            }
                         })
                         .when_some(subtitle_followup_badge, |el, (tint, label)| {
                             let is_running_sub = matches!(

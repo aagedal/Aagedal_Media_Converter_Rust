@@ -1509,12 +1509,21 @@ impl ConverterAppView {
                     "Delete Group",
                 )
             }
-            ConfirmAction::QuitWhileEncoding => (
-                "Encoding in Progress".to_string(),
-                "Active media conversions are still running. Quitting now will cancel them and discard incomplete output files.".to_string(),
-                "Stop & Quit",
-            ),
+            // Swift `AppDelegate.confirmQuitWhileEncoding`.
+            ConfirmAction::QuitWhileEncoding => {
+                let running = self.running_encode_count(cx);
+                (
+                    if running == 1 {
+                        "1 encode is still running".to_string()
+                    } else {
+                        format!("{running} encodes are still running")
+                    },
+                    "Quitting stops the encode. Unfinished items can be restored from Last Session the next time you open the app.".to_string(),
+                    "Quit",
+                )
+            }
         };
+        let dont_ask = self.quit_dont_ask_again;
 
         div()
             .id("confirm-modal-backdrop")
@@ -1553,6 +1562,44 @@ impl ConverterAppView {
                             .child(title),
                     )
                     .child(div().text_xs().text_color(muted).child(body))
+                    .when(action == ConfirmAction::QuitWhileEncoding, |el| {
+                        el.child(
+                            div()
+                                .id("quit-dont-ask-again")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.quit_dont_ask_again = !this.quit_dont_ask_again;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .rounded(px(4.0))
+                                        .bg(if dont_ask {
+                                            rgb(0x2563eb)
+                                        } else {
+                                            design::surface::WELL
+                                        })
+                                        .border(design::HAIRLINE)
+                                        .border_color(if dont_ask {
+                                            rgb(0x60a5fa)
+                                        } else {
+                                            design::ring::STRONG
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(dont_ask, |el| {
+                                            el.child(icon(AmcIcon::Check, 10.0, rgb(0xffffff)))
+                                        }),
+                                )
+                                .child(div().text_xs().text_color(fg).child("Don’t ask again")),
+                        )
+                    })
                     .child(
                         div()
                             .pt_1()
@@ -1630,6 +1677,11 @@ impl ConverterAppView {
                                                 this.delete_group_confirmed(gid, window, cx);
                                             }
                                             ConfirmAction::QuitWhileEncoding => {
+                                                if this.quit_dont_ask_again {
+                                                    this.settings.confirm_quit_while_encoding =
+                                                        false;
+                                                    this.save_settings_safely();
+                                                }
                                                 this.cancel_and_quit(cx);
                                             }
                                         }

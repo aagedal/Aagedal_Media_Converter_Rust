@@ -644,6 +644,7 @@ impl Render for ConverterAppView {
                 let e_date = entity.clone();
                 let e_remove = entity.clone();
 
+                let e_cancel_analytics = entity.clone();
                 let callbacks = QueueCardCallbacks {
                     on_select: Box::new(move |id, modifiers, window, cx| {
                         e_select.update(cx, |this, cx| {
@@ -969,6 +970,11 @@ impl Render for ConverterAppView {
                             }
                             this.persist_last_session();
                             cx.notify();
+                        });
+                    }),
+                    on_cancel_analytics: Box::new(move |id, _, cx| {
+                        e_cancel_analytics.update(cx, |this, cx| {
+                            this.cancel_item_analytics(id, cx);
                         });
                     }),
                 };
