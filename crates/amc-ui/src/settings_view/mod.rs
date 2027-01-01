@@ -2898,6 +2898,24 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn waveform_reset_clears_the_custom_size() {
+        let mut opts = amc_core::PresetOptions {
+            waveform_custom_size: true,
+            waveform_short_edge: 1234,
+            waveform_custom_fg_hex: Some("#ff0000".into()),
+            waveform_normalize: !amc_core::PresetOptions::default().waveform_normalize,
+            ..Default::default()
+        };
+        opts.waveform_aspect_ratio = amc_core::WaveformAspectRatio::ALL
+            .iter()
+            .copied()
+            .find(|r| *r != opts.waveform_aspect_ratio)
+            .unwrap();
+        waveform::reset_waveform_options(&mut opts);
+        assert_eq!(opts, amc_core::PresetOptions::default());
+    }
+
+    #[::core::prelude::v1::test]
     fn quick_jump_keys_match_the_swift_settings_shortcuts() {
         let expected = [
             ("1", SettingsTab::General),

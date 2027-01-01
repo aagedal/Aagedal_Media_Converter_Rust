@@ -1,6 +1,46 @@
 use super::*;
 
+/// Puts every waveform appearance and size setting back to its default, custom hex
+/// colours and the custom size included (Audio Waveform and Presets › Waveform Video).
+pub(super) fn reset_waveform_options(opts: &mut amc_core::PresetOptions) {
+    let d = amc_core::PresetOptions::default();
+    opts.waveform_style = d.waveform_style;
+    opts.waveform_color = d.waveform_color;
+    opts.waveform_gradient_color = d.waveform_gradient_color;
+    opts.waveform_custom_fg_hex = None;
+    opts.waveform_custom_fg_gradient_hex = None;
+    opts.waveform_custom_bg_hex = None;
+    opts.waveform_custom_bg_gradient_hex = None;
+    opts.waveform_resolution = d.waveform_resolution;
+    opts.waveform_custom_size = d.waveform_custom_size;
+    opts.waveform_aspect_ratio = d.waveform_aspect_ratio;
+    opts.waveform_short_edge = d.waveform_short_edge;
+    opts.waveform_transparent = d.waveform_transparent;
+    opts.waveform_opacity = d.waveform_opacity;
+    opts.waveform_fps = d.waveform_fps;
+    opts.waveform_bands = d.waveform_bands;
+    opts.waveform_normalize = d.waveform_normalize;
+}
+
 impl SettingsView {
+    /// "Reset Waveform Defaults" / "Reset Defaults": resets the waveform settings and
+    /// clears the hex colour fields.
+    pub(super) fn reset_waveform_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        reset_waveform_options(&mut self.settings.preset_options);
+        self.syncing_inputs = true;
+        for input in [
+            &self.wf_fg_hex_input,
+            &self.wf_bg_hex_input,
+            &self.wf_grad_hex_input,
+            &self.wf_fg_grad_hex_input,
+        ] {
+            input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        }
+        self.syncing_inputs = false;
+        self.render_waveform_preview_frame();
+        self.commit(cx);
+    }
+
     pub(super) fn start_waveform_preview_loop(&mut self, cx: &mut Context<Self>) {
         self.render_waveform_preview_frame();
         self._waveform_timer_task = Some(cx.spawn(async move |this, cx| {
@@ -559,49 +599,7 @@ impl SettingsView {
                                 .xsmall()
                                 .label("Reset Waveform Defaults")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let d = amc_core::PresetOptions::default();
-                                    this.settings.preset_options.waveform_style = d.waveform_style;
-                                    this.settings.preset_options.waveform_color = d.waveform_color;
-                                    this.settings.preset_options.waveform_gradient_color =
-                                        d.waveform_gradient_color;
-                                    this.settings.preset_options.waveform_custom_fg_hex = None;
-                                    this.settings.preset_options.waveform_custom_fg_gradient_hex =
-                                        None;
-                                    this.settings.preset_options.waveform_custom_bg_hex = None;
-                                    this.settings.preset_options.waveform_custom_bg_gradient_hex =
-                                        None;
-                                    this.settings.preset_options.waveform_resolution =
-                                        d.waveform_resolution;
-                                    this.settings.preset_options.waveform_custom_size =
-                                        d.waveform_custom_size;
-                                    this.settings.preset_options.waveform_aspect_ratio =
-                                        d.waveform_aspect_ratio;
-                                    this.settings.preset_options.waveform_short_edge =
-                                        d.waveform_short_edge;
-                                    this.settings.preset_options.waveform_transparent =
-                                        d.waveform_transparent;
-                                    this.settings.preset_options.waveform_opacity =
-                                        d.waveform_opacity;
-                                    this.settings.preset_options.waveform_fps = d.waveform_fps;
-                                    this.settings.preset_options.waveform_bands = d.waveform_bands;
-                                    this.settings.preset_options.waveform_normalize =
-                                        d.waveform_normalize;
-                                    this.syncing_inputs = true;
-                                    this.wf_fg_hex_input.update(cx, |i, cx| {
-                                        i.set_value(String::new(), window, cx)
-                                    });
-                                    this.wf_bg_hex_input.update(cx, |i, cx| {
-                                        i.set_value(String::new(), window, cx)
-                                    });
-                                    this.wf_grad_hex_input.update(cx, |i, cx| {
-                                        i.set_value(String::new(), window, cx)
-                                    });
-                                    this.wf_fg_grad_hex_input.update(cx, |i, cx| {
-                                        i.set_value(String::new(), window, cx)
-                                    });
-                                    this.syncing_inputs = false;
-                                    this.render_waveform_preview_frame();
-                                    this.commit(cx);
+                                    this.reset_waveform_defaults(window, cx);
                                 })),
                         ),
                 )
