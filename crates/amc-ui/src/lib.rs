@@ -378,8 +378,23 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
                     let weak_close = view.downgrade();
                     let slot_close = app_entity_slot.clone();
                     window.on_window_should_close(cx, move |window, cx| {
-                        if let Some(v) = weak_close.upgrade() {
-                            let bounds = window.bounds();
+                        let Some(v) = weak_close.upgrade() else {
+                            return true;
+                        };
+                        let bounds = window.bounds();
+                        // Swift `MainWindowCoordinator`: on macOS the close button hides
+                        // the window instead, so the queue, groups and running
+                        // conversions survive. The Dock icon (or ⌘Tab) brings it back;
+                        // quitting still closes it normally.
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = &slot_close;
+                            v.update(cx, |app, _| app.save_window_bounds(bounds));
+                            cx.hide();
+                            false
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
                             let should_block = v.update(cx, |app, cx| {
                                 app.save_window_bounds(bounds);
                                 app.should_block_window_close(cx)
@@ -388,8 +403,6 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
                                 *slot_close.borrow_mut() = None;
                             }
                             !should_block
-                        } else {
-                            true
                         }
                     });
                     view
