@@ -126,6 +126,7 @@ pub use filename::{
     render_filename_stem, render_filename_stem_full, render_filename_stem_with_comment,
     sanitize_output_stem,
 };
+pub use filename::{DateTimeParts, format_date_pattern};
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
     CategoryStatsRow, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,

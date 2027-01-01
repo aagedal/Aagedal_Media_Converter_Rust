@@ -669,6 +669,8 @@ pub struct SettingsView {
     mcp_test_report: Option<McpSelfTestReport>,
     mcp_test_running: bool,
     filename_template_input: Entity<InputState>,
+    filename_date_pattern_input: Entity<InputState>,
+    filename_counter_input: Entity<InputState>,
     output_subfolder_input: Entity<InputState>,
     comment_prefix_input: Entity<InputState>,
     comment_suffix_input: Entity<InputState>,
@@ -724,6 +726,20 @@ impl SettingsView {
         let filename_template_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("{name}{suffix}");
             s.set_value(settings.filename_template.clone(), window, cx);
+            s
+        });
+        let filename_date_pattern_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Custom pattern, e.g. yyyyMMdd_HHmm");
+            s.set_value(
+                settings.filename_processing.date_pattern.clone().unwrap_or_default(),
+                window,
+                cx,
+            );
+            s
+        });
+        let filename_counter_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("1");
+            s.set_value(settings.filename_processing.next_counter.to_string(), window, cx);
             s
         });
         let output_subfolder_input = cx.new(|cx| {
@@ -955,6 +971,36 @@ impl SettingsView {
                         this.settings.filename_custom_template_enabled = true;
                     }
                     this.settings.filename_template = val;
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_fn_date_pattern = cx.subscribe_in(
+            &filename_date_pattern_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().to_string();
+                this.settings.filename_processing.date_pattern =
+                    (!val.trim().is_empty()).then_some(val);
+                this.commit(cx);
+            },
+        );
+        let sub_fn_counter = cx.subscribe_in(
+            &filename_counter_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                // Ignore partial or invalid input; the field resyncs from settings later.
+                if let Ok(next) = state.read(cx).value().trim().parse::<u64>()
+                    && next >= 1
+                    && next != this.settings.filename_processing.next_counter
+                {
+                    this.settings.filename_processing.next_counter = next;
                     this.commit(cx);
                 }
             },
@@ -1395,6 +1441,8 @@ impl SettingsView {
             mcp_test_report: None,
             mcp_test_running: false,
             filename_template_input,
+            filename_date_pattern_input,
+            filename_counter_input,
             output_subfolder_input,
             comment_prefix_input,
             comment_suffix_input,
@@ -1424,6 +1472,8 @@ impl SettingsView {
                 sub_search,
                 sub_shortcut_search,
                 sub_tpl,
+                sub_fn_date_pattern,
+                sub_fn_counter,
                 sub_out_sub,
                 sub_c_prefix,
                 sub_c_suffix,
@@ -1592,6 +1642,31 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Set the next `{counter}` value from a button and mirror it in the counter field.
+    fn set_next_filename_counter(&mut self, next: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let next = next.max(1);
+        self.settings.filename_processing.next_counter = next;
+        self.filename_counter_input.update(cx, |i, cx| {
+            i.set_value(next.to_string(), window, cx);
+        });
+        self.commit(cx);
+    }
+
+    /// Use one of the built-in `{date}` formats, clearing any custom pattern.
+    fn set_filename_date_format(
+        &mut self,
+        format: amc_core::CommentDateFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.filename_date_format = format;
+        self.settings.filename_processing.date_pattern = None;
+        self.filename_date_pattern_input.update(cx, |i, cx| {
+            i.set_value(String::new(), window, cx);
+        });
+        self.commit(cx);
+    }
+
     /// Collapse the sidebar to icons only, or expand it again. Collapsing clears the
     /// search filter, because the search field is hidden while collapsed.
     fn set_sidebar_collapsed(
@@ -1652,6 +1727,19 @@ impl SettingsView {
         let tpl = self.settings.filename_template.clone();
         self.filename_template_input.update(cx, |i, cx| {
             i.set_value(tpl, window, cx);
+        });
+        let date_pattern = self
+            .settings
+            .filename_processing
+            .date_pattern
+            .clone()
+            .unwrap_or_default();
+        self.filename_date_pattern_input.update(cx, |i, cx| {
+            i.set_value(date_pattern, window, cx);
+        });
+        let next_counter = self.settings.filename_processing.next_counter.to_string();
+        self.filename_counter_input.update(cx, |i, cx| {
+            i.set_value(next_counter, window, cx);
         });
         let sub_name = self.settings.output_destination.custom_subfolder_name.clone();
         self.output_subfolder_input.update(cx, |i, cx| {
