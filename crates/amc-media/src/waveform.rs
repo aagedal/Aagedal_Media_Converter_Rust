@@ -1,7 +1,8 @@
 use crate::converter::{CancelFlag, wait_child_cancellable};
 use amc_core::{
     AudioFrequencyAnalyzer, BgraCanvas, FfmpegProgress, NativeWaveformRenderConfig,
-    TrimPlan, WaveformAnimationState, extract_ffmpeg_error_reason,
+    StreamingWaveformEnvelope, TrimPlan, WaveformAnimationState, WaveformEnvelope,
+    extract_ffmpeg_error_reason,
     render_waveform_frame_with_background,
 };
 use std::io::{Read, Write};
@@ -247,6 +248,147 @@ pub fn extract_waveform_png_for_stream_channels(
         return Err(WaveformError::EmptyOutput);
     }
     Ok(output.stdout)
+}
+
+/// Sample rate of the PCM decoded for waveform envelopes. Full-rate decoding keeps
+/// transients that a downsampled decode would filter away.
+pub const WAVEFORM_ENVELOPE_SAMPLE_RATE: u32 = 48_000;
+
+fn envelope_cache_params(stream: usize, channel: usize, channels: usize) -> String {
+    format!("a{stream}_c{channel}_of{channels}_peaks_v2")
+}
+
+/// Decodes one audio stream once and builds a peak and RMS envelope per channel (Swift
+/// `NativeWaveformRenderer.generateChannelWaveforms`). `on_progress` receives the envelopes
+/// decoded so far, at most every 250 ms, so the waveform can draw in while it decodes.
+/// Envelopes are cached per channel in the preview cache; cache failures never fail a decode.
+pub fn decode_waveform_envelopes(
+    ffmpeg_path: &Path,
+    input: &Path,
+    audio_stream_index: Option<usize>,
+    channels: u32,
+    duration: f64,
+    cancel: &CancelFlag,
+    mut on_progress: impl FnMut(Vec<WaveformEnvelope>),
+) -> Result<Vec<WaveformEnvelope>, WaveformError> {
+    let channels = channels.clamp(1, 64) as usize;
+    let stream = audio_stream_index.unwrap_or(0);
+    let cached: Vec<WaveformEnvelope> = (0..channels)
+        .map_while(|channel| {
+            crate::system::read_preview_cache_bytes(
+                "waveform_envelope",
+                input,
+                &envelope_cache_params(stream, channel, channels),
+                "bin",
+            )
+            .and_then(|bytes| WaveformEnvelope::from_cache_bytes(&bytes))
+        })
+        .collect();
+    if cached.len() == channels {
+        return Ok(cached);
+    }
+
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.push(input.to_string_lossy().into_owned());
+    args.extend(["-vn".into(), "-map".into(), format!("0:a:{stream}")]);
+    // The interleaved PCM must have exactly `channels` channels, or envelopes mix channels
+    // and stretch in time. Wider streams map channels one to one without remixing.
+    let mut filters = Vec::new();
+    if channels == 1 {
+        args.extend(["-ac".into(), "1".into()]);
+    } else {
+        let mapping: Vec<String> = (0..channels).map(|c| format!("c{c}=c{c}")).collect();
+        filters.push(format!("pan={channels}c|{}", mapping.join("|")));
+    }
+    // Keep delayed tracks and timestamp gaps on the source timeline.
+    let rate = WAVEFORM_ENVELOPE_SAMPLE_RATE;
+    filters.push(format!("aresample={rate}:async=1:first_pts=0"));
+    args.extend([
+        "-af".into(),
+        filters.join(","),
+        "-ar".into(),
+        rate.to_string(),
+        "-f".into(),
+        "f32le".into(),
+        "-c:a".into(),
+        "pcm_f32le".into(),
+        "pipe:1".into(),
+    ]);
+
+    let mut child = Command::new(ffmpeg_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr = child.stderr.take();
+    let stderr_reader = thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(stderr) = stderr.as_mut() {
+            let _ = stderr.take(64 * 1024).read_to_string(&mut text);
+        }
+        text
+    });
+    let mut builder = StreamingWaveformEnvelope::new(
+        channels,
+        f64::from(rate),
+        duration,
+        StreamingWaveformEnvelope::DEFAULT_MAX_BINS,
+    );
+    let mut stdout = child.stdout.take().ok_or(WaveformError::EmptyOutput)?;
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WaveformError::Cancelled);
+        }
+        let read = match stdout.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
+        };
+        builder.append(&buffer[..read]);
+        if let Some(partial) = builder.snapshot_if_due() {
+            on_progress(partial);
+        }
+    }
+    let status = child.wait()?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(WaveformError::Cancelled);
+    }
+    if !status.success() {
+        return Err(if stderr.trim().is_empty() {
+            WaveformError::EmptyOutput
+        } else {
+            WaveformError::EncodeFailed(extract_ffmpeg_error_reason(&stderr, status.code()))
+        });
+    }
+    if builder.frame_count() == 0 {
+        return Err(WaveformError::EmptyOutput);
+    }
+    let envelopes = builder.channel_envelopes();
+    for (channel, envelope) in envelopes.iter().enumerate() {
+        if let Some(bytes) = envelope.to_cache_bytes() {
+            crate::system::write_preview_cache_bytes(
+                "waveform_envelope",
+                input,
+                &envelope_cache_params(stream, channel, channels),
+                "bin",
+                &bytes,
+            );
+        }
+    }
+    Ok(envelopes)
 }
 
 /// Renders an audio clip into an animated native waveform video using AMC's pure-Rust BGRA
@@ -972,6 +1114,54 @@ mod tests {
     };
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn decodes_per_channel_envelopes_with_progress() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("stereo.wav");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.5*sin(2*PI*440*t)|0.1*sin(2*PI*220*t):d=1.5:s=44100",
+                "-c:a",
+                "pcm_f32le",
+            ])
+            .arg(&audio)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let envelopes =
+            decode_waveform_envelopes(&ffmpeg, &audio, None, 2, 1.5, &cancel, |_| {}).unwrap();
+        assert_eq!(envelopes.len(), 2);
+        let left = &envelopes[0];
+        assert!((left.duration() - 1.5).abs() < 0.01, "{}", left.duration());
+        let peak = left.peak(0.0, 1.5, left.level(1.5));
+        assert!((peak.max - 0.5).abs() < 0.01 && (peak.min + 0.5).abs() < 0.01);
+        // A sine's RMS is its amplitude over root two.
+        let rms = left.rms(0.0, 1.5, left.level(1.5)).unwrap();
+        assert!((rms - 0.5 / 2f32.sqrt()).abs() < 0.01, "{rms}");
+        let right = envelopes[1].peak(0.0, 1.5, 0);
+        assert!((right.max - 0.1).abs() < 0.01);
+        // The second decode reads the cache.
+        let cached =
+            decode_waveform_envelopes(&ffmpeg, &audio, None, 2, 1.5, &cancel, |_| {}).unwrap();
+        assert_eq!(cached, envelopes);
+        // A cancelled decode stops without output.
+        cancel.store(true, Ordering::Relaxed);
+        let err = decode_waveform_envelopes(&ffmpeg, &audio, None, 1, 1.5, &cancel, |_| {});
+        assert!(matches!(err, Err(WaveformError::Cancelled)));
+    }
 
     #[test]
     fn extracts_waveform_png_and_renders_waveform_video() {

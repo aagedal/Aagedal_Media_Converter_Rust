@@ -88,9 +88,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   Swift: `PreviewTrimControls.swift:163-176`, `TrimTimelineView.swift:1451-1560`. **M**
 - [x] **B12 Main-row In/Out jump buttons with timecodes;** "Generating waveform…" and "No thumbnails" placeholders (`PreviewTrimControls.swift:183-241`, `TrimTimelineView.swift:753, 859`). **S**
-- [~] **B13 Waveform drawing:** needs an RMS core, yellow clipping caps with gain applied, channel lane labels and a progressive draw-in. Also, "Lin" is actually sqrt (`TrimTimelineView.swift:1599-1666, 885-898`). **L**
+- [x] **B13 Waveform drawing:** needs an RMS core, yellow clipping caps with gain applied, channel lane labels and a progressive draw-in. Also, "Lin" is actually sqrt (`TrimTimelineView.swift:1599-1666, 885-898`). **L**
 
-  Status: Lane labels, clipping caps and a truly linear Lin scale are done. **Left:** RMS core and progressive draw-in.
+  Status: Done. The trim timeline now draws Swift's vector waveform instead of an FFmpeg `showwavespic` PNG. `amc_core::waveform_envelope` ports `WaveformEnvelope` (the peak and mean-square pyramid), `StreamingWaveformEnvelope` and the `AMCPEAK2` cache. `decode_waveform_envelopes` decodes the stream once, at 48 kHz, and hands over snapshots. Each lane is painted as a pink peak band with a lighter RMS core, and yellow caps mark columns that clip after gain. The part still decoding is dimmed with a spinner. Gain and Lin/Log changes only repaint. The stitching (Merge Clips) timeline and the fullscreen player still use PNG waveforms.
 - [~] **B14 Audio meter has no per-channel peak/RMS dBFS readouts** and no "Playback β" decoded-level mode (`AudioMeterView.swift:542-570`). **S / M–L**
 
   Status: Per-channel peak/RMS readouts are done. **Left:** the "Playback β" decoded-level mode.
@@ -250,7 +250,6 @@ These are smaller problems that reviewers noticed and that weren't fixed on the 
   - Pressing O in the moment while a clip loads sets Out near 0 and clears In, because mpv reports the playhead at 0 until the clip is loaded.
   - Turning loudness normalization on or off in the Inspector doesn't update an already open trim view.
   - A retried mpv load doesn't restore the loop.
-  - A volume change in the Inspector moves the volume line, but the waveform isn't redrawn at the new scale until it is next extracted.
 - **P2 import:**
   - A P2 drop waiting behind another preparation is kept only in memory. If the app quits first, those watch-folder files are lost.
   - The launch cache prune could race a P2 drop made at launch that reuses an old rewrap. Swift protects in-flight keys.

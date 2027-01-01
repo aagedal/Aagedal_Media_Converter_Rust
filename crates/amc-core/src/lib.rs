@@ -40,6 +40,7 @@ pub mod subtitles;
 pub mod transcription;
 pub mod trim_editor;
 pub mod upload;
+pub mod waveform_envelope;
 pub mod waveform_render;
 pub mod ytdlp_router;
 
@@ -299,6 +300,10 @@ pub use subtitle_ocr::{
     parse_vobsub_idx_sub, tesseract_language_display_name,
 };
 pub use trim_editor::TrimEditor;
+pub use waveform_envelope::{
+    EnvelopeColumn, EnvelopeLayout, EnvelopePeak, StreamingWaveformEnvelope, WaveformAmplitudeScale,
+    WaveformEnvelope, envelope_columns,
+};
 pub use waveform_render::{
     BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState,
     render_simulated_waveform_preview_rgba, render_waveform_frame,

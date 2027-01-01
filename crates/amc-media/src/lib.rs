@@ -154,7 +154,8 @@ pub use wav2vec2::{
     find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
 };
 pub use waveform::{
-    WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
+    WAVEFORM_ENVELOPE_SAMPLE_RATE, WaveformError, decode_waveform_envelopes, extract_waveform_png,
+    extract_waveform_png_for_channel,
     extract_waveform_png_for_channel_scaled, extract_waveform_png_for_stream_channels,
     extract_waveform_png_for_stream_scaled, extract_waveform_png_with_scale,
     render_native_waveform_av2, render_native_waveform_video,
