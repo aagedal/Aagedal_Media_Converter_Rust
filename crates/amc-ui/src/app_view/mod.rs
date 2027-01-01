@@ -311,7 +311,8 @@ pub(super) struct UrlOverlayState {
     /// Instagram carousel / X post picker (Swift post picker): the post URL and its videos
     /// or the error listing them.
     pub(super) post_videos: Option<(String, Result<Vec<amc_core::PostVideo>, String>)>,
-    pub(super) post_loading: bool,
+    /// The post URL whose videos are being listed; another URL in the input is not loading.
+    pub(super) post_loading_for: Option<String>,
     /// Chosen video numbers (`PostVideo::index`).
     pub(super) post_selected: HashSet<usize>,
 }

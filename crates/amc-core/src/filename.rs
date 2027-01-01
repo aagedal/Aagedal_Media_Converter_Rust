@@ -188,7 +188,7 @@ impl FileNameProcessingSettings {
 /// - `{resolution}`: target resolution label if known (e.g. `1080p`), else empty
 /// - `{framerate}`: target or source frame rate label if known (e.g. `25p`), else empty
 /// - `{counter}`: zero-padded sequence counter
-/// - `{date}`: current UTC date (`YYYY-MM-DD`)
+/// - `{date}`: current local date (`YYYY-MM-DD`, or the custom date format or pattern)
 /// - `{comment}`: optional per-clip comment (sanitized)
 pub fn render_filename_stem(
     template: &str,
@@ -250,10 +250,12 @@ pub fn render_filename_stem_full(
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty());
+    // Local time, like Swift's `DateFormatter` in `FileNameProcessor`.
+    let now = DateTimeParts::now_local();
     let date = if let Some(pattern) = custom_date_pattern {
-        format_date_pattern(pattern, &DateTimeParts::now_utc())
+        format_date_pattern(pattern, &now)
     } else {
-        let raw_date = current_utc_date();
+        let raw_date = format!("{:04}-{:02}-{:02}", now.year, now.month, now.day);
         processing
             .date_format
             .map(|fmt| fmt.format_ymd(&raw_date))
@@ -365,27 +367,7 @@ pub fn sanitize_output_stem(raw: &str) -> Option<String> {
     }
 }
 
-/// Converts current UTC unix timestamp to `YYYY-MM-DD` (Howard Hinnant's civil-from-days algorithm).
-fn current_utc_date() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
-}
-
-/// Calendar and clock fields for [`format_date_pattern`] (UTC, like the `{date}` token).
+/// Calendar and clock fields for [`format_date_pattern`] and the `{date}` token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DateTimeParts {
     pub year: i64,
@@ -426,13 +408,27 @@ impl DateTimeParts {
         }
     }
 
-    pub fn now_utc() -> Self {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        Self::from_unix_secs(secs)
+    /// Local calendar and clock fields at the instant `secs`, with the local offset east of
+    /// UTC that `utc_offset_at` gives for it (e.g. [`crate::local_utc_offset_at`]).
+    pub fn from_unix_secs_local(secs: i64, utc_offset_at: &dyn Fn(i64) -> i64) -> Self {
+        Self::from_unix_secs(secs.saturating_add(utc_offset_at(secs)))
     }
+
+    pub fn now_utc() -> Self {
+        Self::from_unix_secs(now_unix_secs())
+    }
+
+    /// The current local date and time (Swift's `DateFormatter` uses the local time zone).
+    pub fn now_local() -> Self {
+        Self::from_unix_secs_local(now_unix_secs(), &crate::local_time::local_utc_offset_at)
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 const MONTH_NAMES: [&str; 12] = [
@@ -527,10 +523,17 @@ mod tests {
             (leap.year, leap.month, leap.day, leap.hour, leap.minute, leap.second, leap.weekday),
             (2024, 2, 29, 13, 5, 9, 3)
         );
-        assert_eq!(
-            format_date_pattern("yyyy-MM-dd", &DateTimeParts::now_utc()),
-            current_utc_date()
-        );
+    }
+
+    #[test]
+    fn date_parts_use_local_time() {
+        // 2027-01-04 23:30 UTC is 2027-01-05 00:30 in Oslo (CET, +1 h).
+        let oslo = crate::local_time::tests::oslo_2027;
+        let p = DateTimeParts::from_unix_secs_local(1_799_105_400, &oslo);
+        assert_eq!(format_date_pattern("yyyyMMdd_HHmm", &p), "20270105_0030");
+        // Summer time: 2027-07-01 22:30 UTC is 2027-07-02 00:30 CEST.
+        let p = DateTimeParts::from_unix_secs_local(1_814_481_000, &oslo);
+        assert_eq!(format_date_pattern("yyyy-MM-dd HH:mm", &p), "2027-07-02 00:30");
     }
 
     #[test]
@@ -556,7 +559,7 @@ mod tests {
 
     #[test]
     fn custom_date_pattern_overrides_the_date_format_in_templates() {
-        let today = DateTimeParts::now_utc();
+        let today = DateTimeParts::now_local();
         let proc = FileNameProcessingSettings {
             date_format: Some(crate::settings::CommentDateFormat::DdMmYyyyDot),
             date_pattern: Some("yyyyMMdd".into()),

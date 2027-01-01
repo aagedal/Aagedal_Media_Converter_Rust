@@ -2091,7 +2091,7 @@ impl ConverterAppView {
                 clip_end: url_overlay_clip_end,
                 schedule_time: url_overlay_schedule_time,
                 post_videos: None,
-                post_loading: false,
+                post_loading_for: None,
                 post_selected: HashSet::new(),
             },
             dcp_draft_kind: init_dcp_kind,

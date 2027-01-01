@@ -6,8 +6,8 @@ use amc_core::{
     CaptureFrameRate, CapturePreset, CaptureQuality, CaptureRegion, CaptureRequest,
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, default_capture_dir, format_bytes,
     format_duration, format_wall_clock_hhmm, format_wall_clock_with_day,
-    generate_capture_output_path, generate_screenshot_output_path, minute_start,
-    parse_wall_clock_hhmm_to_delay_secs,
+    generate_capture_output_path, generate_screenshot_output_path, local_utc_offset_at,
+    minute_start, parse_wall_clock_hhmm_to_delay_secs,
 };
 use amc_media::{
     CaptureCapabilities, MediaBinaries, ScreenCaptureSession, capture_preview_png,
@@ -296,7 +296,7 @@ impl CaptureView {
     /// item), for use outside the Capture page. Clicking the time opens the Capture page.
     pub fn render_status_pill(&self, cx: &mut Context<Self>) -> AnyElement {
         use crate::icons::{AmcIcon, icon};
-        let offset = local_utc_offset_secs();
+        let offset = &local_utc_offset_at;
         let remaining = self
             .active_auto_stop_secs
             .map(|limit| (limit as f64 - self.elapsed_secs).max(0.0));
@@ -494,7 +494,7 @@ impl CaptureView {
     fn apply_wall_clock_schedule(&mut self, cx: &mut Context<Self>) {
         let raw = self.schedule_time_input.read(cx).value().trim().to_string();
         let now = now_epoch_secs();
-        let offset = local_utc_offset_secs();
+        let offset = &local_utc_offset_at;
         if let Some(delay) = parse_wall_clock_hhmm_to_delay_secs(&raw, now, offset) {
             self.schedule_start_pinned = Some(now + delay);
             self.notice = Some(format!(
@@ -921,7 +921,7 @@ impl CaptureView {
         let starts = format_wall_clock_with_day(
             entry.start_epoch_secs,
             now_epoch_secs(),
-            local_utc_offset_secs(),
+            &local_utc_offset_at,
         );
         self.schedule_start_pinned = Some(entry.start_epoch_secs);
         self.schedule_duration_secs = entry.duration_secs;
@@ -975,7 +975,7 @@ impl CaptureView {
                 ));
             }
             self.reset_schedule_form();
-            let offset = local_utc_offset_secs();
+            let offset = &local_utc_offset_at;
             let stop_text = stops_at
                 .map(|end| format!(", stops at {}", format_wall_clock_hhmm(end, offset)))
                 .unwrap_or_default();
@@ -1094,81 +1094,6 @@ fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-pub(crate) fn local_utc_offset_secs() -> i64 {
-    #[cfg(unix)]
-    {
-        #[repr(C)]
-        struct Tm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            tm_gmtoff: isize,
-            tm_zone: *const std::ffi::c_char,
-        }
-        unsafe extern "C" {
-            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
-        }
-        let now = now_epoch_secs() as i64;
-        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
-        let ptr = unsafe { localtime_r(&now, tm.as_mut_ptr()) };
-        if !ptr.is_null() {
-            let tm = unsafe { tm.assume_init() };
-            return tm.tm_gmtoff as i64;
-        }
-        0
-    }
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct SystemTime {
-            w_year: u16,
-            w_month: u16,
-            w_day_of_week: u16,
-            w_day: u16,
-            w_hour: u16,
-            w_minute: u16,
-            w_second: u16,
-            w_milliseconds: u16,
-        }
-        #[repr(C)]
-        struct TimeZoneInformation {
-            bias: i32,
-            standard_name: [u16; 32],
-            standard_date: SystemTime,
-            standard_bias: i32,
-            daylight_name: [u16; 32],
-            daylight_date: SystemTime,
-            daylight_bias: i32,
-        }
-        unsafe extern "system" {
-            fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
-        }
-        let mut tzi = std::mem::MaybeUninit::<TimeZoneInformation>::zeroed();
-        let mode = unsafe { GetTimeZoneInformation(tzi.as_mut_ptr()) };
-        if mode != u32::MAX {
-            let tzi = unsafe { tzi.assume_init() };
-            // Windows Bias is UTC = local + bias (minutes), so UTC offset = -(bias + extra_bias) * 60.
-            let extra = match mode {
-                1 => tzi.standard_bias,
-                2 => tzi.daylight_bias,
-                _ => 0,
-            };
-            return -(i64::from(tzi.bias) + i64::from(extra)) * 60;
-        }
-        0
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        0
-    }
 }
 
 impl Render for CaptureView {
@@ -2350,7 +2275,7 @@ impl Render for CaptureView {
                                 let has_conflict =
                                     self.schedule_queue.conflict(&preview_entry).is_some();
                                 let is_editing = self.schedule_editing_id.is_some();
-                                let offset = local_utc_offset_secs();
+                                let offset = &local_utc_offset_at;
                                 let form_times_text = match preview_entry.end_epoch_secs() {
                                     Some(end) => format!(
                                         "Starts {} · Stops at {}",
@@ -2596,7 +2521,7 @@ impl Render for CaptureView {
                             .children(self.schedule_queue.entries().iter().map(|entry| {
                                 let id = entry.id;
                                 let remaining = entry.start_epoch_secs.saturating_sub(now);
-                                let offset = local_utc_offset_secs();
+                                let offset = &local_utc_offset_at;
                                 let starts = format_wall_clock_with_day(entry.start_epoch_secs, now, offset);
                                 let stop_label = entry
                                     .end_epoch_secs()

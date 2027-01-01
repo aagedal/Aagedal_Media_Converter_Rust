@@ -793,6 +793,8 @@ impl DownloadView {
         while self.active_count() < MAX_CONCURRENT_PLAYLIST_DOWNLOADS
             && !self.pending_playlist_queue.is_empty()
         {
+            // An entry that cannot start fails its row and the loop moves on to the next one
+            // (no job was added, so the active count is unchanged).
             let entry = self.pending_playlist_queue.remove(0);
             let mut options = entry.options;
             options.deno_path = self.binaries.deno.clone();
@@ -1256,6 +1258,22 @@ impl DownloadView {
         self.start_download_url_with_context(url, quality, options, None, hint_title, hint_thumb, cx)
     }
 
+    /// A download that could not start: shows why, and fails the scheduled or playlist row
+    /// waiting for it (no job exists for Cancel or Skip to find).
+    fn reject_start(&mut self, scheduled_id: Option<Uuid>, msg: &str, cx: &mut Context<Self>) {
+        self.notice = Some(msg.to_string());
+        if let Some(sid) = scheduled_id {
+            cx.emit(DownloadEvent::Failed {
+                job_id: sid,
+                error: msg.to_string(),
+                existing_path: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Starts a download. `scheduled_id` is the scheduled download or playlist placeholder
+    /// row this job replaces; every early `false` return fails that row.
     #[allow(clippy::too_many_arguments)]
     fn start_download_url_with_context(
         &mut self,
@@ -1269,22 +1287,12 @@ impl DownloadView {
     ) -> bool {
         let url_lower = url.to_ascii_lowercase();
         if !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
-            self.notice = Some("URL must start with http:// or https://".to_string());
-            cx.notify();
+            self.reject_start(scheduled_id, "URL must start with http:// or https://", cx);
             return false;
         }
         if self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none() {
             if self.is_installing_tools {
-                let msg = "Downloading yt-dlp & Deno… please wait.".to_string();
-                self.notice = Some(msg.clone());
-                if let Some(sid) = scheduled_id {
-                    cx.emit(DownloadEvent::Failed {
-                        job_id: sid,
-                        error: msg,
-                        existing_path: None,
-                    });
-                }
-                cx.notify();
+                self.reject_start(scheduled_id, "Downloading yt-dlp & Deno… please wait.", cx);
                 return false;
             }
             let cancel = Arc::new(AtomicBool::new(false));

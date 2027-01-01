@@ -1167,7 +1167,7 @@ impl SettingsView {
             .filter(|p| !p.is_empty())
             .map(str::to_owned);
         let date_preview = custom_date_pattern.as_deref().map(|pattern| {
-            amc_core::format_date_pattern(pattern, &amc_core::DateTimeParts::now_utc())
+            amc_core::format_date_pattern(pattern, &amc_core::DateTimeParts::now_local())
         });
         let token_help: &[(&str, &str)] = &[
             ("{name} / {sourceName}", "original file name (sanitized)"),
@@ -1176,7 +1176,7 @@ impl SettingsView {
             ("{resolution}", "preset's target resolution (e.g. 1080p), empty if unlimited"),
             ("{framerate}", "target frame rate (e.g. 50p, 24), empty if source"),
             ("{counter}", "sequence number, allocated per imported file"),
-            ("{date}", "current date (UTC) using the format below"),
+            ("{date}", "current local date using the format below"),
             ("{comment}", "the clip's comment, if any"),
         ];
         let naming_card = self.section_box(
