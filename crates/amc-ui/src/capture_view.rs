@@ -12,7 +12,7 @@ use amc_core::{
 use amc_media::{
     CAPTURE_METER_FLOOR_DB, CaptureAudioLevels, CaptureCapabilities, CaptureLevelMonitor,
     CaptureMeterSource, MediaBinaries, ScreenCaptureSession, capture_meter_command,
-    capture_preview_png,
+    capture_preview_png, discover_audio_apps,
     discover_audio_devices, discover_capture_displays, pick_region_interactive,
     take_screenshot_to_file,
 };
@@ -93,6 +93,8 @@ pub struct CaptureView {
     displays: Vec<CaptureDisplay>,
     selected_display_idx: usize,
     audio_devices: Vec<CaptureAudioDevice>,
+    /// Applications playing sound, for "Exclude Sound" (GPU Screen Recorder).
+    audio_apps: Vec<String>,
     settings: CaptureSettings,
 
     // Preview & active recording state
@@ -211,6 +213,7 @@ impl CaptureView {
             displays: Vec::new(),
             selected_display_idx: 0,
             audio_devices: Vec::new(),
+            audio_apps: Vec::new(),
             settings,
             preview_image: None,
             is_refreshing_preview: false,
@@ -536,13 +539,14 @@ impl CaptureView {
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         let bins = self.binaries.clone();
         cx.spawn(async move |this, cx| {
-            let (caps, displays, audio) = cx
+            let (caps, displays, audio, apps) = cx
                 .background_executor()
                 .spawn(async move {
                     let caps = CaptureCapabilities::discover(&bins);
                     let displays = discover_capture_displays(&caps);
                     let audio = discover_audio_devices(&caps);
-                    (caps, displays, audio)
+                    let apps = discover_audio_apps(&caps);
+                    (caps, displays, audio, apps)
                 })
                 .await;
 
@@ -564,11 +568,40 @@ impl CaptureView {
                         .unwrap_or(0);
                 }
                 view.audio_devices = audio;
+                view.audio_apps = apps;
                 view.notice = None;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Re-lists the applications playing sound.
+    fn refresh_audio_apps(&mut self, cx: &mut Context<Self>) {
+        let caps = self.caps.clone();
+        cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_executor()
+                .spawn(async move { discover_audio_apps(&caps) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.audio_apps = apps;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Adds or removes an application from "Exclude Sound".
+    fn toggle_excluded_audio_app(&mut self, app: String, cx: &mut Context<Self>) {
+        let excluded = &mut self.settings.excluded_audio_apps;
+        if let Some(index) = excluded.iter().position(|a| a.eq_ignore_ascii_case(&app)) {
+            excluded.remove(index);
+        } else {
+            excluded.push(app);
+        }
+        self.emit_settings(cx);
+        cx.notify();
     }
 
     /// Starts, restarts or stops the level meters to follow the enabled audio sources. Only
@@ -2141,6 +2174,84 @@ impl Render for CaptureView {
                                         })),
                                 )
                             })
+                            // Swift "Hide and Exclude Sound", audio only: GPU Screen Recorder
+                            // records every other app's sound (it can't hide windows).
+                            .when(
+                                self.settings.include_system_audio
+                                    && self.selected_backend == Some(CaptureBackend::GpuScreenRecorder),
+                                |el| {
+                                    let excluded = self.settings.excluded_audio_apps.clone();
+                                    let mut apps = self.audio_apps.clone();
+                                    for app in &excluded {
+                                        if !apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+                                            apps.push(app.clone());
+                                        }
+                                    }
+                                    apps.sort_by_key(|a| a.to_lowercase());
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(105.0))
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Exclude Sound:"),
+                                            )
+                                            .when(apps.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child("No apps are playing sound. Start playback, then refresh."),
+                                                )
+                                            })
+                                            .children(apps.into_iter().enumerate().map(|(i, app)| {
+                                                let on = excluded.iter().any(|a| a.eq_ignore_ascii_case(&app));
+                                                let btn = Button::new(SharedString::from(format!("cap-excl-{i}")))
+                                                    .xsmall()
+                                                    .disabled(busy)
+                                                    .label(if on {
+                                                        format!("☑ {app}")
+                                                    } else {
+                                                        format!("☐ {app}")
+                                                    });
+                                                let btn = if on { btn.warning() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_excluded_audio_app(app.clone(), cx);
+                                                }))
+                                            }))
+                                            .child(
+                                                Button::new("cap-excl-refresh")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(busy)
+                                                    .label("Refresh")
+                                                    .tooltip("List the apps playing sound now")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_audio_apps(cx);
+                                                    })),
+                                            )
+                                            .when(!excluded.is_empty(), |row| {
+                                                row.child(
+                                                    Button::new("cap-excl-clear")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(busy)
+                                                        .label("Clear All")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.settings.excluded_audio_apps.clear();
+                                                            this.emit_settings(cx);
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                },
+                            )
                             // Microphone device selector when enabled
                             .when(self.settings.include_microphone && !mics.is_empty(), |el| {
                                 el.child(

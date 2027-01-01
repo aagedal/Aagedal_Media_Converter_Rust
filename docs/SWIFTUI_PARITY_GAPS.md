@@ -244,7 +244,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   Status: Done. The Capture page shows L/R sample-peak meters for System Audio and Microphone, using Swift's -50…0 dB scale and green, yellow and red gradient. The levels come from a `parec` recorder, or from FFmpeg's PulseAudio input when `parec` is missing, at 50 ms readings. A source is metered only while it's enabled, so the microphone isn't opened unless it will be recorded, and a source that's off is dimmed. The meters stop when the page isn't shown. The meters are horizontal, to fit the Rust form layout; Swift's sit as two tall bars beside the preview.
 - [ ] **F18 No multi-display recording.** Platform-equivalent. **L**
-- [ ] **F19 No per-app audio exclusion.** Platform-equivalent: gpu-screen-recorder `app-inverse:`. **M**
+- [x] **F19 No per-app audio exclusion.** Platform-equivalent: gpu-screen-recorder `app-inverse:`. **M**
+
+  Status: Done, for sound only. With GPU Screen Recorder, the Capture page shows an "Exclude Sound" row that lists the apps playing sound (`--list-application-audio`) and the apps already excluded, with Refresh and Clear All. The choice is saved as `CaptureSettings.excluded_audio_apps`. The system audio track then records `app-inverse:a|app-inverse:b`, meaning every app except those, instead of the output device. The microphone stays its own track. Other backends show a warning that they record all system audio. Swift's picker also hides those apps' windows; that isn't possible here (see E17). The System Audio level meter still follows the output device, so it includes the excluded apps.
 
 ## Follow-ups found while reviewing the parity work
 

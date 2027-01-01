@@ -871,6 +871,35 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
     displays
 }
 
+/// Parses `gpu-screen-recorder --list-application-audio`: one application name per line.
+pub fn parse_gsr_application_audio(raw: &str) -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    for name in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if !apps.iter().any(|app| app.eq_ignore_ascii_case(name)) {
+            apps.push(name.to_string());
+        }
+    }
+    apps.sort_by_key(|app| app.to_lowercase());
+    apps
+}
+
+/// Applications currently playing sound, for excluding their audio from a GPU Screen
+/// Recorder capture. Empty without GPU Screen Recorder.
+pub fn discover_audio_apps(caps: &CaptureCapabilities) -> Vec<String> {
+    let Some(gsr) = &caps.gpu_screen_recorder else {
+        return Vec::new();
+    };
+    Command::new(gsr)
+        .arg("--list-application-audio")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_gsr_application_audio(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default()
+}
+
 /// Discovers PulseAudio/PipeWire audio sources on Linux or AVFoundation audio devices on macOS.
 pub fn discover_audio_devices(caps: &CaptureCapabilities) -> Vec<CaptureAudioDevice> {
     #[cfg(target_os = "macos")]
@@ -1437,6 +1466,12 @@ impl Drop for ScreenCaptureSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_gsr_application_audio_list() {
+        let apps = parse_gsr_application_audio("firefox\n\nSpotify\nFirefox\n  mpv \n");
+        assert_eq!(apps, vec!["firefox", "mpv", "Spotify"]);
+    }
 
     #[test]
     fn capture_meter_reads_stereo_peaks_and_picks_a_recorder() {
