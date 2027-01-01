@@ -93,15 +93,16 @@ impl ConverterAppView {
         group.items.iter().any(|i| self.item_matches_queue_search(i))
     }
 
+    /// Clips in the order the queue shows them: expanded groups' clips first
+    /// (groups render above single clips), then the single clips. Arrow keys,
+    /// Shift-click ranges and Select All follow this order.
     pub(super) fn visible_queue_item_ids(&self) -> Vec<QueueItemId> {
-        let mut out: Vec<QueueItemId> = self
-            .items
-            .iter()
-            .filter(|i| self.queue_filter.matches(i.status) && self.item_matches_queue_search(i))
-            .map(|i| i.id)
-            .collect();
+        let mut out: Vec<QueueItemId> = Vec::new();
         for g in &self.groups {
-            if g.is_expanded && self.group_matches_queue_search(g) {
+            if g.is_expanded
+                && self.queue_filter.matches(g.effective_status())
+                && self.group_matches_queue_search(g)
+            {
                 for child in &g.items {
                     if self.queue_filter.matches(child.status)
                         && self.item_matches_queue_search(child)
@@ -111,6 +112,14 @@ impl ConverterAppView {
                 }
             }
         }
+        out.extend(
+            self.items
+                .iter()
+                .filter(|i| {
+                    self.queue_filter.matches(i.status) && self.item_matches_queue_search(i)
+                })
+                .map(|i| i.id),
+        );
         out
     }
 
