@@ -1091,6 +1091,14 @@ impl ScheduledCapture {
             .map(|d| self.start_epoch_secs.saturating_add(d))
     }
 
+    /// Auto-stop limit (seconds after the recording starts at `started_epoch_secs`) that ends
+    /// the recording at its planned end, however late it started. `None` = until stopped.
+    /// Matches Swift `setAutoStop(after: max(1, end.timeIntervalSinceNow))`.
+    pub fn auto_stop_after_start(&self, started_epoch_secs: u64) -> Option<u64> {
+        self.end_epoch_secs()
+            .map(|end| end.saturating_sub(started_epoch_secs).max(1))
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
         let self_end = self.end_epoch_secs().unwrap_or(u64::MAX);
         let other_end = other.end_epoch_secs().unwrap_or(u64::MAX);
@@ -1299,6 +1307,21 @@ mod tests {
         let first = q.take_due(1005).expect("first should be due");
         assert_eq!(first.label, "First");
         assert_eq!(q.entries().len(), 1);
+    }
+
+    #[test]
+    fn late_scheduled_start_still_stops_at_planned_end() {
+        let entry = ScheduledCapture::new(1000, Some(600), "Late");
+        // On time: the full duration.
+        assert_eq!(entry.auto_stop_after_start(1000), Some(600));
+        // Started 4 minutes late (app busy, previous recording overran): only the rest.
+        assert_eq!(entry.auto_stop_after_start(1240), Some(360));
+        // At or past the planned end: stop right away rather than record unbounded.
+        assert_eq!(entry.auto_stop_after_start(1600), Some(1));
+        assert_eq!(entry.auto_stop_after_start(5000), Some(1));
+        // "Until stopped" entries have no planned end.
+        let open = ScheduledCapture::new(1000, None, "Open");
+        assert_eq!(open.auto_stop_after_start(1240), None);
     }
 
     #[test]

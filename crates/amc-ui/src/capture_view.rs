@@ -101,6 +101,9 @@ pub struct CaptureView {
     region_w_input: Entity<InputState>,
     region_h_input: Entity<InputState>,
     _schedule_guard: Option<amc_media::PowerAssertionGuard>,
+    /// Keeps the display awake and the session unlocked while recording (Swift
+    /// `recordingPowerAssertion`): a blanked or locked session stops delivering frames.
+    _recording_guard: Option<amc_media::PowerAssertionGuard>,
 
     // History of captures in this session
     recent_captures: Vec<CompletedCaptureItem>,
@@ -188,8 +191,11 @@ impl CaptureView {
             region_w_input,
             region_h_input,
             _schedule_guard: has_schedules.then(|| {
-                amc_media::PowerAssertionGuard::acquire("Waiting for scheduled screen recording")
+                amc_media::PowerAssertionGuard::acquire_display(
+                    "Waiting for scheduled screen recording",
+                )
             }),
+            _recording_guard: None,
             recent_captures: Vec::new(),
             notice: None,
             _tick_task: None,
@@ -602,6 +608,8 @@ impl CaptureView {
 
         match ScreenCaptureSession::start(&self.caps, &request) {
             Ok(session) => {
+                self._recording_guard =
+                    Some(amc_media::PowerAssertionGuard::acquire_display("Screen recording"));
                 self.active_session = Some(Arc::new(Mutex::new(Some(session))));
                 self.active_output_path = Some(output_path);
                 self.active_auto_stop_secs = match auto_stop_override {
@@ -633,6 +641,7 @@ impl CaptureView {
         }
         let Some(slot) = self.active_session.take() else {
             self.is_recording = false;
+            self._recording_guard = None;
             cx.notify();
             return;
         };
@@ -659,6 +668,7 @@ impl CaptureView {
             let _ = this.update(cx, |view, cx| {
                 view.is_recording = false;
                 view.is_stopping = false;
+                view._recording_guard = None;
                 view.active_output_path = None;
                 view.active_auto_stop_secs = None;
                 cx.emit(CaptureEvent::RecordingStateChanged {
@@ -721,7 +731,7 @@ impl CaptureView {
         if self.schedule_queue.save(entry) {
             self.schedule_queue.save_default();
             if self._schedule_guard.is_none() {
-                self._schedule_guard = Some(amc_media::PowerAssertionGuard::acquire(
+                self._schedule_guard = Some(amc_media::PowerAssertionGuard::acquire_display(
                     "Waiting for scheduled screen recording",
                 ));
             }
@@ -778,15 +788,20 @@ impl CaptureView {
                     {
                         if let Some(due) = view.schedule_queue.take_due(now) {
                             view.schedule_queue.save_default();
-                            if view.schedule_queue.entries().is_empty() {
-                                view._schedule_guard = None;
-                            }
+                            // Stop at the planned end, however late the start (Swift
+                            // `fireScheduledRecording`).
+                            let auto_stop = due.auto_stop_after_start(now);
                             view.start_recording_with_override(
-                                Some(due.duration_secs),
+                                Some(auto_stop),
                                 due.settings_snapshot,
                                 due.display_id,
                                 cx,
                             );
+                            // Released only after the recording took its own display
+                            // assertion, so the display can't sleep in between.
+                            if view.schedule_queue.entries().is_empty() {
+                                view._schedule_guard = None;
+                            }
                         } else {
                             // Refresh countdown labels
                             cx.notify();
@@ -802,6 +817,23 @@ impl CaptureView {
             }
         });
         self._tick_task = Some(task);
+    }
+}
+
+/// What "Show in Folder" reveals for the captures saved this session: the file itself when
+/// there is one, their shared folder when there are several (Swift selects them all in Finder,
+/// which Linux file managers can't do portably).
+fn session_reveal_target(paths: &[PathBuf]) -> Option<PathBuf> {
+    match paths {
+        [] => None,
+        [only] => Some(only.clone()),
+        [first, rest @ ..] => {
+            let folder = first.parent()?;
+            rest.iter()
+                .all(|p| p.parent() == Some(folder))
+                .then(|| folder.to_path_buf())
+                .or_else(|| Some(first.clone()))
+        }
     }
 }
 
@@ -2281,6 +2313,19 @@ impl Render for CaptureView {
                     )
                     // ── RECENT CAPTURES LIST ──────────────────────────────────
                     .when(!self.recent_captures.is_empty(), |el| {
+                        let session_recordings: Vec<PathBuf> = self
+                            .recent_captures
+                            .iter()
+                            .filter(|c| !c.is_screenshot)
+                            .map(|c| c.path.clone())
+                            .collect();
+                        let reveal_target = session_reveal_target(
+                            &self
+                                .recent_captures
+                                .iter()
+                                .map(|c| c.path.clone())
+                                .collect::<Vec<_>>(),
+                        );
                         el.child(
                             div()
                                 .w_full()
@@ -2295,13 +2340,72 @@ impl Render for CaptureView {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme_muted)
-                                        .child(format!(
-                                            "RECENT CAPTURES ({})",
-                                            self.recent_captures.len()
-                                        )),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme_muted)
+                                                .child(format!(
+                                                    "SAVED THIS SESSION ({})",
+                                                    self.recent_captures.len()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .when(!session_recordings.is_empty(), |el| {
+                                                    let count = session_recordings.len();
+                                                    el.child(
+                                                        Button::new("cap-session-enqueue-all")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label(if count == 1 {
+                                                                "Add to Encoding Queue"
+                                                            } else {
+                                                                "Add All to Encoding Queue"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    for path in &session_recordings {
+                                                                        cx.emit(
+                                                                            CaptureEvent::EnqueueRecording(
+                                                                                path.clone(),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when_some(reveal_target, |el, target| {
+                                                    el.child(
+                                                        Button::new("cap-session-reveal")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Show in Folder")
+                                                            .on_click(move |_, _, _| {
+                                                                crate::reveal_path_on_disk(&target);
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("cap-session-clear")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .tooltip("Clear this list (files stay on disk)")
+                                                        .label("Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.recent_captures.clear();
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
                                 )
                                 .children(self.recent_captures.iter().map(|item| {
                                     let id = item.id;
@@ -2444,5 +2548,22 @@ impl Render for CaptureView {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn session_reveal_target_picks_file_or_shared_folder() {
+        assert_eq!(session_reveal_target(&[]), None);
+        let one = PathBuf::from("/caps/a.mov");
+        assert_eq!(session_reveal_target(std::slice::from_ref(&one)), Some(one.clone()));
+        let same_dir = [one.clone(), PathBuf::from("/caps/b.mov")];
+        assert_eq!(session_reveal_target(&same_dir), Some(PathBuf::from("/caps")));
+        // Output folder changed mid-session: reveal the newest file's folder instead.
+        let mixed = [one.clone(), PathBuf::from("/other/b.mov")];
+        assert_eq!(session_reveal_target(&mixed), Some(one));
     }
 }
