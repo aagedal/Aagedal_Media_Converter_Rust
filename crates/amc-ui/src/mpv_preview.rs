@@ -387,11 +387,6 @@ pub(crate) fn render_audio_meter(
         } else {
             rgb(0x22c55e) // Safe / Green
         };
-        let readout = if hold_db <= METER_FLOOR_DB + 0.5 {
-            "-∞".to_string()
-        } else {
-            format!("{hold_db:+.1}")
-        };
         div()
             .flex()
             .items_center()
@@ -453,18 +448,28 @@ pub(crate) fn render_audio_meter(
                         )
                     }),
             )
+            // Per-channel sample peak and RMS readouts in dBFS (Swift `AudioMeterView`).
             .child(
                 div()
-                    .w(px(40.0))
+                    .w(px(34.0))
                     .text_right()
                     .text_xs()
                     .font_family(mono_font.clone())
-                    .text_color(if hold_db >= -1.0 {
+                    .text_color(if peak_db >= -1.0 {
                         Hsla::from(rgb(0xf87171))
                     } else {
-                        muted
+                        Hsla::from(rgb(0xe4e4e7))
                     })
-                    .child(readout),
+                    .child(meter_reading(peak_db)),
+            )
+            .child(
+                div()
+                    .w(px(34.0))
+                    .text_right()
+                    .text_xs()
+                    .font_family(mono_font.clone())
+                    .text_color(muted)
+                    .child(meter_reading(rms_db)),
             )
     };
 
@@ -480,11 +485,33 @@ pub(crate) fn render_audio_meter(
         .flex()
         .flex_col()
         .gap(px(row_gap))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_1()
+                .text_size(px(9.0))
+                .font_family(mono_font.clone())
+                .text_color(muted)
+                .child(div().child("Source dBFS"))
+                .child(div().w(px(34.0)).text_right().child("peak"))
+                .child(div().w(px(34.0)).text_right().child("RMS")),
+        )
         .children((0..ch_n).map(|ch| {
             let lbl = labels.get(ch).copied().unwrap_or("Ch");
             meter_bar(lbl, sample.rms_db(ch), sample.peak_db(ch), peak_hold_db[ch])
         }))
         .into_any_element()
+}
+
+/// A meter reading in dBFS with one decimal, or "−∞" at the meter floor (Swift
+/// `AudioMeterView.reading`).
+fn meter_reading(db: f32) -> String {
+    if !db.is_finite() || db <= METER_FLOOR_DB + 0.05 {
+        "−∞".to_string()
+    } else {
+        format!("{db:.1}")
+    }
 }
 
 /// Renders a compact broadcast stereo L/R dBFS VU meter with peak-hold ticks.
@@ -562,7 +589,8 @@ pub(crate) fn render_vertical_audio_meter(
                 .child(
                     div()
                         .w(px(20.0))
-                        .pb(px(16.0))
+                        // Leaves room for the label, peak and RMS rows under each bar.
+                        .pb(px(46.0))
                         .flex()
                         .flex_col()
                         .justify_between()
@@ -647,10 +675,32 @@ pub(crate) fn render_vertical_audio_meter(
                         )
                         .child(
                             div()
+                                .h(px(11.0))
                                 .text_size(px(9.0))
                                 .font_family(mono_font.clone())
                                 .text_color(muted)
                                 .child(lbl),
+                        )
+                        // Per-channel sample peak and RMS in dBFS (Swift `AudioMeterView`).
+                        .child(
+                            div()
+                                .h(px(11.0))
+                                .text_size(px(8.0))
+                                .font_family(mono_font.clone())
+                                .text_color(if peak_db >= -1.0 {
+                                    Hsla::from(rgb(0xf87171))
+                                } else {
+                                    Hsla::from(rgb(0xe4e4e7))
+                                })
+                                .child(meter_reading(peak_db)),
+                        )
+                        .child(
+                            div()
+                                .h(px(11.0))
+                                .text_size(px(8.0))
+                                .font_family(mono_font.clone())
+                                .text_color(muted)
+                                .child(meter_reading(rms_db)),
                         )
                 })),
         )
@@ -5890,5 +5940,13 @@ mod tests {
         assert_eq!(display.label(), "4×");
         assert_eq!(VolumeLine { decibels: 0.0, ..display }.label(), "1×");
         assert_eq!(VolumeLine { decibels: 3.0, ..display }.label(), "1.4×");
+    }
+
+    #[::core::prelude::v1::test]
+    fn meter_readings_show_one_decimal_or_minus_infinity() {
+        assert_eq!(meter_reading(-12.345), "-12.3");
+        assert_eq!(meter_reading(0.0), "0.0");
+        assert_eq!(meter_reading(METER_FLOOR_DB), "−∞");
+        assert_eq!(meter_reading(f32::NEG_INFINITY), "−∞");
     }
 }
