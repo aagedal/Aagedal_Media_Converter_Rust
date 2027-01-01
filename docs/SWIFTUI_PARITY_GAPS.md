@@ -144,14 +144,12 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **D6 Quit-while-encoding dialog** lacks the count, the Last Session text and "Don't ask again" (`App.swift:382-396`). **S**
 - [x] **D7 ⌥I with several clips selected** should open the metadata comparison. **S**
 - [x] **D8 No per-row "Cancel analytics" button** (`VideoFileCellView+Actions.swift:210-212`). **S**
-- [~] **D9 UI text that doesn't track state or settings:**
+- [x] **D9 UI text that doesn't track state or settings:**
   - shortcut labels are hard-coded ("Control + R", "(Ctrl+P)") instead of reading the bindings;
   - Play and Reset tooltips don't change with state;
   - tips advance in order instead of randomly.
 
   **S**
-
-  Status: Toolbar tooltips follow state and bindings, and tips are random. **Left:** a few queue-row tooltips still hard-code their shortcut.
 - [x] **D10 Recursive encoding can't take an exact number** (Swift: 2–100 dialog, row button; `VideoFileCellView.swift:1745`). **S**
 - [~] **D11 Groups and single clips can't share one interleaved queue order.** Arrow navigation order is also reversed relative to the display (`VideoQueueTableView.swift:209, 727-762`). **L**
 
@@ -162,6 +160,8 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   Status: one difference from Swift. At Start, the clips are moved into a visible `<first clip>_merge` Encoding Group, which is then encoded. Swift merges them without creating a group.
 - [ ] **D14 Agent/MCP jobs don't appear in the queue** (`ContentView.swift:2425-2575`). **L**
 - [x] **D15 Launcher progress** (Unity `LauncherEntry` D-Bus; Swift Dock progress). Platform-equivalent. **S–M**
+
+  Status: Unity `LauncherEntry` over D-Bus, with `--talk-name=com.canonical.Unity` in the Flatpak manifest. macOS Dock progress isn't built.
 - [ ] **D16 Settings changed on another machine aren't picked up live,** and there's no toast. **M**
 - [ ] **D17 Dropping a URL or text onto the queue doesn't start a download.** **M**
 - [x] **D18 macOS menu** lacks New Encoding Group, Validate DCP, Export/Import Settings and Show Metadata, and shows no shortcuts. **S**
@@ -239,3 +239,26 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [ ] **F17 No system-audio or microphone level meters in capture** (`CaptureModeView.swift:285-302`). **M**
 - [ ] **F18 No multi-display recording.** Platform-equivalent. **L**
 - [ ] **F19 No per-app audio exclusion.** Platform-equivalent: gpu-screen-recorder `app-inverse:`. **M**
+
+## Follow-ups found while reviewing the parity work
+
+These are smaller problems that reviewers noticed and that weren't fixed on the parity branch.
+
+- **Trim player:**
+  - Pressing O in the moment while a clip loads sets Out near 0 and clears In, because mpv reports the playhead at 0 until the clip is loaded.
+  - Turning loudness normalization on or off in the Inspector doesn't update an already open trim view.
+  - A retried mpv load doesn't restore the loop.
+  - A volume change in the Inspector moves the volume line, but the waveform isn't redrawn at the new scale until it is next extracted.
+- **P2 import:**
+  - A P2 drop waiting behind another preparation is kept only in memory. If the app quits first, those watch-folder files are lost.
+  - The launch cache prune could race a P2 drop made at launch that reuses an old rewrap. Swift protects in-flight keys.
+- **Group editor:** saving from a group editor that was left open still overwrites trims changed on the group's clips in the queue since the editor loaded them. Only added and removed clips are reconciled.
+- **Downloads:** if yt-dlp is missing when a playlist starts, the first entry starts the install, and the other entries fail at once.
+- **Presets and export:**
+  - Custom presets whose `-c:a copy` is switched to AAC (for example, for loudness) use the shared audio bitrate, which only the VP9 pane sets.
+  - If writing the DCP manifests fails, the MXF files are left behind.
+- **Shortcuts:** the Alt+click row actions may be taken by window managers that move windows with Alt+drag (Xfce, Openbox, KDE Plasma 5).
+- **Launcher:** when quit-on-complete fires, the app quits without clearing the launcher progress. Docks normally clear it when the app exits.
+- **Untested platforms:**
+  - The Windows local-time code, used for scheduling and date patterns, has only been type-checked.
+  - The macOS-only items (D18, D19) haven't been compiled on macOS.
