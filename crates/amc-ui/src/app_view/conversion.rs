@@ -2502,6 +2502,12 @@ impl ConverterAppView {
         .detach();
     }
 
+    /// Hides the launcher progress bar as the app quits (a dock may not clear it itself).
+    pub(crate) fn clear_launcher_progress_before_quit(&mut self) {
+        self.launcher_progress
+            .clear_before_quit(std::time::Duration::from_millis(150));
+    }
+
     /// Shows the batch progress on the launcher icon, or hides it when nothing is encoding.
     /// `LauncherProgress` skips updates that don't change the whole percent.
     pub(super) fn sync_launcher_progress(&mut self) {

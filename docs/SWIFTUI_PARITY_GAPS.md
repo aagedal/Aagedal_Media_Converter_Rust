@@ -279,7 +279,6 @@ These are smaller problems that reviewers noticed and that weren't fixed on the 
 - **Stream Copy merges of MPEG-TS/MTS with B-frames:** a trim at the start can lose up to a GOP of video, so video starts after audio. The concat demuxer seeks TS by DTS, but `inpoint` is the keyframe's PTS. This predates the parity work. MKV and MOV cut exactly. Fix: write the keyframe DTS as `inpoint` for TS inputs, or remux trimmed TS clips first.
 - **Group editor:** saving from a group editor that was left open still overwrites trims changed on the group's clips in the queue since the editor loaded them. Only added and removed clips are reconciled.
 - **Shortcuts:** the Alt+click row actions may be taken by window managers that move windows with Alt+drag (Xfce, Openbox, KDE Plasma 5).
-- **Launcher:** when quit-on-complete fires, the app quits without clearing the launcher progress. Docks normally clear it when the app exits.
 - **Untested platforms:**
   - The Windows local-time code, used for scheduling and date patterns, has only been type-checked.
   - The macOS-only items (D18, D19) haven't been compiled on macOS.
