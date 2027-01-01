@@ -273,3 +273,10 @@ These are smaller problems that reviewers noticed and that weren't fixed on the 
 - **Untested platforms:**
   - The Windows local-time code, used for scheduling and date patterns, has only been type-checked.
   - The macOS-only items (D18, D19) haven't been compiled on macOS.
+- **Trim player:** pressing Space, J/K/L, a frame step or slow shuttle while a clip is still loading copies mpv's placeholder playhead of 0 into the view (`self.state = guard.state()` in `mpv_preview.rs` and `fullscreen_player.rs`). I/O pressed after that marks 0. These calls need the same rule as the poll loop: keep the current position until mpv reports one.
+- **Possible issues, not confirmed:**
+  - P2 files still being prepared come back into the main queue when the session is restored. That happens even if they were dropped on a group or came from a watch folder, which also loses its auto-convert.
+  - The empty-state Restore button checks whether files exist on every frame, which can stall on a hung network mount.
+  - Remuxed MPEG-TS merge segments need extra disk space that the space check doesn't count.
+  - `clear_before_quit` doesn't wait when a hide is queued but not yet delivered.
+  - Concat group merges with a custom preset still use the shared audio bitrate.
