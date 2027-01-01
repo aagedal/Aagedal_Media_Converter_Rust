@@ -50,6 +50,25 @@ pub enum CameraCardEvent {
     Close,
     /// The Stream Copy container picker changed; it is shared with the preset setting.
     StreamCopyContainerChanged(StreamCopyContainer),
+    /// Force Merge: queue one merge group that conforms its clips to the clip at
+    /// `reference_index` (Swift `performCameraCardForceMerge`).
+    ImportConformanceGroup {
+        name: String,
+        paths: Vec<PathBuf>,
+        reference_index: usize,
+        preset: ExportPreset,
+        stream_copy_container: Option<StreamCopyContainer>,
+        upload_enabled: bool,
+        upload_profile_id: Option<Uuid>,
+        auto_encode: bool,
+    },
+}
+
+/// What happens to clips once their P2 shots are rewrapped.
+enum CardDispatch {
+    Timeline,
+    Queue,
+    ConformanceGroup { name: String, reference_index: usize },
 }
 
 const CARD_PRESETS: &[ExportPreset] = &[
@@ -425,13 +444,68 @@ impl CameraCardImportView {
 
         self.prepare_and_dispatch(
             group_clips,
-            true,
+            CardDispatch::Timeline,
             group_name,
             target_preset,
             preferred_mode,
             conformance_ref_idx,
             cx,
         );
+    }
+
+    /// Force Merge queues a conformance-merge group with the import's preset, upload and
+    /// auto-encode choices, as Swift does, instead of only opening the timeline.
+    fn queue_conformance_merge(
+        &mut self,
+        group_clips: Vec<CardClipEntry>,
+        group_name: String,
+        reference_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if group_clips.len() < 2 || self.is_preparing_p2 {
+            return;
+        }
+        let reference_index = reference_index.min(group_clips.len() - 1);
+        if group_clips.iter().any(|c| c.p2_shot.is_some()) {
+            let preset = self.selected_preset;
+            self.prepare_and_dispatch(
+                group_clips,
+                CardDispatch::ConformanceGroup {
+                    name: group_name.clone(),
+                    reference_index,
+                },
+                group_name,
+                preset,
+                MergeMode::Reencode,
+                None,
+                cx,
+            );
+            return;
+        }
+        let paths = group_clips.into_iter().map(|c| c.source_path).collect();
+        self.emit_conformance_group(group_name, paths, reference_index, cx);
+    }
+
+    fn emit_conformance_group(
+        &mut self,
+        name: String,
+        paths: Vec<PathBuf>,
+        reference_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let preset = self.selected_preset;
+        let upload_enabled = self.upload_enabled;
+        cx.emit(CameraCardEvent::ImportConformanceGroup {
+            name,
+            paths,
+            reference_index,
+            preset,
+            stream_copy_container: (preset == ExportPreset::StreamCopy)
+                .then_some(self.stream_copy_container),
+            upload_enabled,
+            upload_profile_id: upload_enabled.then_some(self.selected_upload_profile_id).flatten(),
+            auto_encode: self.auto_encode_enabled,
+        });
     }
 
     fn import_groups_to_queue(&mut self, cx: &mut Context<Self>) {
@@ -612,7 +686,7 @@ impl CameraCardImportView {
         let master_name = self.resolved_master_name(cx);
         self.prepare_and_dispatch(
             selected,
-            false,
+            CardDispatch::Queue,
             master_name,
             self.selected_preset,
             MergeMode::StreamCopy,
@@ -625,7 +699,7 @@ impl CameraCardImportView {
     fn prepare_and_dispatch(
         &mut self,
         entries: Vec<CardClipEntry>,
-        for_timeline: bool,
+        dispatch: CardDispatch,
         master_name: String,
         preset: ExportPreset,
         preferred_mode: MergeMode,
@@ -705,24 +779,28 @@ impl CameraCardImportView {
                 view.p2_status = None;
                 if let Some(err) = err_msg {
                     view.notice = Some(err);
-                } else if for_timeline {
-                    cx.emit(CameraCardEvent::OpenInTimeline {
-                        clips: prepared_clips,
-                        master_name,
-                        preset,
-                        preferred_mode,
-                        conformance_ref_idx,
-                    });
                 } else {
-                    cx.emit(CameraCardEvent::ImportToQueue {
-                        paths: prepared_paths,
-                        preset,
-                        stream_copy_container: (preset == ExportPreset::StreamCopy)
-                            .then_some(view.stream_copy_container),
-                        upload_enabled: view.upload_enabled,
-                        upload_profile_id: view.selected_upload_profile_id,
-                        auto_encode: view.auto_encode_enabled,
-                    });
+                    match dispatch {
+                        CardDispatch::Timeline => cx.emit(CameraCardEvent::OpenInTimeline {
+                            clips: prepared_clips,
+                            master_name,
+                            preset,
+                            preferred_mode,
+                            conformance_ref_idx,
+                        }),
+                        CardDispatch::Queue => cx.emit(CameraCardEvent::ImportToQueue {
+                            paths: prepared_paths,
+                            preset,
+                            stream_copy_container: (preset == ExportPreset::StreamCopy)
+                                .then_some(view.stream_copy_container),
+                            upload_enabled: view.upload_enabled,
+                            upload_profile_id: view.selected_upload_profile_id,
+                            auto_encode: view.auto_encode_enabled,
+                        }),
+                        CardDispatch::ConformanceGroup { name, reference_index } => {
+                            view.emit_conformance_group(name, prepared_paths, reference_index, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1788,12 +1866,38 @@ impl Render for CameraCardImportView {
                                                                         )),
                                                                 )
                                                                 .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .child({
+                                                                            let clips_for_queue = fm_clips.clone();
+                                                                            let label_for_queue = fm_label.clone();
+                                                                            Button::new(SharedString::from(format!(
+                                                                                "card-fm-queue-{gidx}"
+                                                                            )))
+                                                                            .primary()
+                                                                            .xsmall()
+                                                                            .label("Add Merge to Queue")
+                                                                            .tooltip("Queue one merge group that conforms the other clips to the reference clip")
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                let chosen_ref = this.force_merge_ref_idx;
+                                                                                this.force_merge_group_idx = None;
+                                                                                this.queue_conformance_merge(
+                                                                                    clips_for_queue.clone(),
+                                                                                    label_for_queue.clone(),
+                                                                                    chosen_ref,
+                                                                                    cx,
+                                                                                );
+                                                                            }))
+                                                                        })
+                                                                        .child(
                                                                     Button::new(SharedString::from(format!(
                                                                         "card-fm-go-{gidx}"
                                                                     )))
-                                                                    .primary()
+                                                                    .ghost()
                                                                     .xsmall()
-                                                                    .label("Open Conformance Merge")
+                                                                    .label("Open in Timeline")
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                                         // Preserve natural clip order and forward user-selected conformance reference clip
                                                                         let chosen_ref = this.force_merge_ref_idx;
@@ -1810,6 +1914,7 @@ impl Render for CameraCardImportView {
                                                                             cx,
                                                                         );
                                                                     })),
+                                                                        ),
                                                                 ),
                                                         )
                                                         .child(

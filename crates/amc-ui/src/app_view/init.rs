@@ -838,6 +838,63 @@ impl ConverterAppView {
                     }
                     cx.notify();
                 }
+                CameraCardEvent::ImportConformanceGroup {
+                    name,
+                    paths,
+                    reference_index,
+                    preset,
+                    stream_copy_container,
+                    upload_enabled,
+                    upload_profile_id,
+                    auto_encode,
+                } => {
+                    if let Some(pid) = upload_profile_id {
+                        this.settings.rclone.active_profile_id = Some(*pid);
+                        this.save_settings_safely();
+                        let rc = this.settings.rclone.clone();
+                        let bins = this.binaries.clone();
+                        this.upload_view.update(cx, |uv, cx| {
+                            uv.sync_config(bins, rc, cx);
+                        });
+                    }
+                    if let Some(container) = stream_copy_container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        this.save_settings_safely();
+                    }
+                    let items: Vec<QueueItem> = paths
+                        .iter()
+                        .cloned()
+                        .map(|p| {
+                            let mut it = QueueItem::new(p);
+                            this.apply_default_item_flags(&mut it);
+                            it
+                        })
+                        .collect();
+                    if items.len() >= 2 {
+                        let wait_ids: Vec<QueueItemId> = items.iter().map(|i| i.id).collect();
+                        let reference_id = items.get(*reference_index).map(|i| i.id);
+                        let mut grp = EncodingGroup::new(name.clone(), items);
+                        grp.preset = Some(*preset);
+                        grp.concat_enabled = true;
+                        grp.upload_enabled = *upload_enabled;
+                        grp.conformance_merge_enabled = true;
+                        grp.conformance_reference_item_id = reference_id;
+                        let gid = grp.id;
+                        this.groups.push(grp);
+                        for id in &wait_ids {
+                            this.spawn_probe_and_thumbnail(*id, cx);
+                        }
+                        this.select_group(gid, window, cx);
+                        this.persist_last_session();
+                        this.status_notice =
+                            Some(format!("Queued conformance merge \"{name}\" from memory card."));
+                        if *auto_encode {
+                            this.schedule_auto_encode_after_probe(wait_ids, None, cx);
+                        }
+                    }
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
                 CameraCardEvent::OpenUploadSettings => {
                     this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
                 }
