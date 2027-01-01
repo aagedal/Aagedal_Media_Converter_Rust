@@ -1298,17 +1298,22 @@ impl MpvPreviewView {
         cx.notify();
     }
 
-    fn sync_mpv_export_gain(&self) {
-        let gain_db = if self.apply_gain_to_export && !self.loudness_active {
+    /// Gain playback hears: the export volume while it applies and loudness normalization does
+    /// not override it, else none (Swift `previewGain`).
+    fn playback_gain_db(&self) -> f64 {
+        if self.apply_gain_to_export && !self.loudness_active {
             self.export_gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB)
         } else {
             0.0
-        };
+        }
+    }
+
+    fn sync_mpv_export_gain(&self) {
         if let Some(player) = &self.player
             && let Ok(p) = player.lock()
         {
             let _ = p.set_volume(self.volume_pct);
-            let _ = p.set_volume_gain(gain_db);
+            let _ = p.set_volume_gain(self.playback_gain_db());
         }
     }
 
@@ -1630,6 +1635,7 @@ impl MpvPreviewView {
                 if let Some(adj) = &self.last_adjustments {
                     guard.apply_media_adjustments(adj);
                 }
+                let _ = guard.set_volume_gain(self.playback_gain_db());
             }
         }
         cx.notify();
@@ -1686,12 +1692,21 @@ impl MpvPreviewView {
 
     pub fn sync_adjustments(&mut self, adjustments: Option<&MediaAdjustments>) {
         self.last_adjustments = adjustments.cloned();
+        // The clip's export volume, as `set_export_gain_state` reads it, so an Inspector change
+        // is heard and moves the volume line.
+        self.export_gain_db = adjustments
+            .map(|a| a.audio_gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB))
+            .unwrap_or(0.0);
+        self.apply_gain_to_export = adjustments.is_some_and(MediaAdjustments::export_volume_on);
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
             let default_adj = MediaAdjustments::default();
             guard.apply_media_adjustments(adjustments.unwrap_or(&default_adj));
         }
+        // `apply_media_adjustments` plays `audio_gain_db` as is; loudness normalization and an
+        // off "Apply volume to export" must still silence it.
+        self.sync_mpv_export_gain();
     }
 
     pub fn set_track_counts(

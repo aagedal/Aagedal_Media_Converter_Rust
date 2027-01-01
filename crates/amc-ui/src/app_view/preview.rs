@@ -273,7 +273,7 @@ impl ConverterAppView {
         let fps = fps.or_else(|| seq_fs.as_ref().map(|s| s.effective_fps()));
         let trim = item.trim.clone();
         let crop_fs = item.crop.clone();
-        let adj_fs = item.adjustments.clone();
+        let adj_fs = self.playback_adjustments(item);
         let title = format!("Timecode Player — {}", item.file_name());
         let ffmpeg = self.binaries.ffmpeg.clone();
 
@@ -348,7 +348,7 @@ impl ConverterAppView {
                 duration: q.metadata.as_ref().and_then(|m| m.duration),
                 trim: q.trim.clone(),
                 crop: q.crop.clone(),
-                adjustments: q.adjustments.clone(),
+                adjustments: self.playback_adjustments(q),
                 source_dimensions: q
                     .metadata
                     .as_ref()
@@ -621,6 +621,20 @@ impl ConverterAppView {
                 }
             })
         });
+    }
+
+    /// A clip's adjustments as the fullscreen player should hear them. Loudness normalization
+    /// re-targets the export level, so its export volume is not played (Swift
+    /// `loudnessOverridesVolume`); the trim view gets the same rule from `set_export_gain_state`.
+    fn playback_adjustments(&self, item: &QueueItem) -> Option<MediaAdjustments> {
+        let mut adjustments = item.adjustments.clone()?;
+        if item
+            .effective_loudness(&self.settings.preset_options.loudness)
+            .is_enabled()
+        {
+            adjustments.audio_gain_db = 0.0;
+        }
+        Some(adjustments)
     }
 
     /// Stores the per-item loop flag toggled in the trim view or the fullscreen player.

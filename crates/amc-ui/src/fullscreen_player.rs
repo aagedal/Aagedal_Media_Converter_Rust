@@ -1154,6 +1154,10 @@ impl FullscreenPlayerView {
                     self.trim.end,
                     self.known_duration(),
                 );
+                // Loading resets mpv's filters and gain, so re-apply the clip's adjustments.
+                if let Some(adj) = &self.adjustments {
+                    guard.apply_media_adjustments(adj);
+                }
             }
         }
         self
@@ -1174,6 +1178,10 @@ impl FullscreenPlayerView {
                     self.trim.end,
                     self.known_duration(),
                 );
+                // Loading resets mpv's filters and gain, so re-apply the clip's adjustments.
+                if let Some(adj) = &self.adjustments {
+                    guard.apply_media_adjustments(adj);
+                }
             }
         }
         self
