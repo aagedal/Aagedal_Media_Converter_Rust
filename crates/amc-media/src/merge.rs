@@ -173,23 +173,31 @@ where
                 .tempfile()?;
             // Concat in/out points are file timestamps while trims count from the file's
             // start, so offset them for clips (MTS, broadcast TS) that don't start at zero.
-            let start_times: Vec<f64> = plan
+            let containers: Vec<ContainerInfo> = plan
                 .clips
                 .iter()
                 .map(|clip| {
                     if clip.trim.start.is_some() || clip.trim.end.is_some() {
-                        container_start_time(ffmpeg_path, &clip.path)
+                        probe_container(ffmpeg_path, &clip.path)
                     } else {
-                        0.0
+                        ContainerInfo::default()
                     }
                 })
                 .collect();
-            let content = plan.build_concat_list_content_with_start_times(&start_times);
+            // Kept until the merge has read them.
+            let segments =
+                remux_trimmed_transport_streams(ffmpeg_path, plan, &containers, &cancel)?;
+            let (list_plan, start_times) = match &segments {
+                Some(s) => (&s.plan, s.start_times.clone()),
+                None => (plan, containers.iter().map(|c| c.start).collect()),
+            };
+            let content = list_plan.build_concat_list_content_with_start_times(&start_times);
             list_file.write_all(content.as_bytes())?;
             list_file.flush()?;
 
             let cmd = plan.build_stream_copy_command(list_file.path())?;
             run_conversion(ffmpeg_path, &cmd, cancel.clone(), on_progress)?;
+            drop(segments);
         }
         MergeMode::Reencode => {
             let cmd = plan.build_reencode_command(options)?;
@@ -203,16 +211,212 @@ where
     Ok(notice)
 }
 
-/// A file's container start time, read from the `start:` FFmpeg prints for its input;
-/// 0 when unknown.
-fn container_start_time(ffmpeg_path: &Path, path: &Path) -> f64 {
+/// What a Stream Copy merge needs to know about a trimmed clip's container.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ContainerInfo {
+    /// Container start time (0 when unknown): trims count from here.
+    start: f64,
+    /// MPEG transport stream (TS, MTS, M2TS).
+    is_mpegts: bool,
+}
+
+/// Reads a file's container start time and format from the input info FFmpeg prints.
+fn probe_container(ffmpeg_path: &Path, path: &Path) -> ContainerInfo {
     Command::new(ffmpeg_path)
         .args(["-hide_banner", "-nostdin", "-i"])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output()
-        .map_or(0.0, |out| parse_ffmpeg_input_start(&String::from_utf8_lossy(&out.stderr)))
+        .map_or_else(
+            |_| ContainerInfo::default(),
+            |out| {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                ContainerInfo {
+                    start: parse_ffmpeg_input_start(&stderr),
+                    is_mpegts: parse_ffmpeg_input_format(&stderr)
+                        .is_some_and(|formats| formats.split(',').any(|f| f.trim() == "mpegts")),
+                }
+            },
+        )
+}
+
+/// A file's container start time, read from the `start:` FFmpeg prints for its input;
+/// 0 when unknown.
+#[cfg(test)]
+fn container_start_time(ffmpeg_path: &Path, path: &Path) -> f64 {
+    probe_container(ffmpeg_path, path).start
+}
+
+/// The demuxer names in FFmpeg's `Input #0, mpegts, from '…':` line.
+fn parse_ffmpeg_input_format(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("Input #0, ")?;
+        rest.split_once(", from ").map(|(formats, _)| formats)
+    })
+}
+
+/// Trimmed transport stream clips remuxed for a Stream Copy merge, and the plan that reads
+/// them instead of the originals.
+struct RemuxedSegments {
+    plan: MergePlan,
+    start_times: Vec<f64>,
+    _dir: tempfile::TempDir,
+}
+
+/// Remuxes MPEG-TS clips trimmed at the start into segments that begin exactly at the cut.
+///
+/// The concat demuxer seeks a transport stream by DTS, but a keyframe cut is the
+/// keyframe's PTS, which comes later when there are B-frames: the seek then skips to the
+/// next keyframe and the clip loses up to a GOP of video. Using the keyframe's DTS as the
+/// `inpoint` keeps the video but brings in audio from before the cut, which overlaps the
+/// previous clip, because a transport stream stores audio behind the video of the same
+/// time. An output-side `-ss` at the keyframe's DTS keeps the keyframe and drops the audio
+/// before it. Clips that can't be remuxed keep the `inpoint` cut. Returns `None` when no
+/// clip needed it.
+fn remux_trimmed_transport_streams(
+    ffmpeg_path: &Path,
+    plan: &MergePlan,
+    containers: &[ContainerInfo],
+    cancel: &CancelFlag,
+) -> Result<Option<RemuxedSegments>, MergeError> {
+    let needs_remux = |(clip, info): &(&MergeClip, &ContainerInfo)| {
+        info.is_mpegts && clip.trim.start.is_some_and(|s| s > 0.0005)
+    };
+    if !plan.clips.iter().zip(containers).any(|pair| needs_remux(&pair)) {
+        return Ok(None);
+    }
+    let ffprobe_path =
+        ffmpeg_path.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+    if !ffprobe_path.is_file() {
+        return Ok(None);
+    }
+    // Segments are as large as the trimmed clips: keep them next to the output, not in a
+    // temp folder that may be in memory.
+    let dir = plan
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|parent| tempfile::Builder::new().prefix(".amc_merge_").tempdir_in(parent).ok())
+        .map_or_else(tempfile::tempdir, Ok)?;
+    let mut remuxed = plan.clone();
+    let mut start_times: Vec<f64> = containers.iter().map(|c| c.start).collect();
+    let mut any = false;
+    for (idx, (clip, info)) in plan.clips.iter().zip(containers).enumerate() {
+        if !needs_remux(&(clip, info)) {
+            continue;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ConversionError::Cancelled.into());
+        }
+        let segment = dir.path().join(format!("clip{idx}.ts"));
+        let remuxed_segment = remux_transport_stream_segment(
+            &ffprobe_path,
+            ffmpeg_path,
+            clip,
+            info.start,
+            &segment,
+            cancel,
+        );
+        match remuxed_segment {
+            Ok(true) => {
+                remuxed.clips[idx].path = segment;
+                remuxed.clips[idx].trim = TrimPlan::default();
+                start_times[idx] = 0.0;
+                any = true;
+            }
+            Ok(false) => {}
+            Err(_) if cancel.load(Ordering::Relaxed) => {
+                return Err(ConversionError::Cancelled.into());
+            }
+            Err(err) => {
+                eprintln!("[amc-media] Could not remux a trimmed TS clip, cutting with inpoint: {err}");
+            }
+        }
+    }
+    Ok(any.then_some(RemuxedSegments {
+        plan: remuxed,
+        start_times,
+        _dir: dir,
+    }))
+}
+
+/// Cuts `clip` into `segment` from the DTS of the keyframe its trim starts at. Returns
+/// `Ok(false)` when the keyframe can't be found or the trim is empty.
+fn remux_transport_stream_segment(
+    ffprobe_path: &Path,
+    ffmpeg_path: &Path,
+    clip: &MergeClip,
+    container_start: f64,
+    segment: &Path,
+    cancel: &CancelFlag,
+) -> std::io::Result<bool> {
+    let Some(trim_start) = clip.trim.start else {
+        return Ok(false);
+    };
+    let cut_pts = container_start + trim_start;
+    let listing = Command::new(ffprobe_path)
+        .args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
+        .arg(format!("{:.6}%{:.6}", (cut_pts - 10.0).max(0.0), cut_pts + 0.5))
+        .args(["-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0"])
+        .arg(&clip.path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    let Some(cut_dts) = keyframe_cut_dts(&String::from_utf8_lossy(&listing.stdout), cut_pts) else {
+        return Ok(false);
+    };
+    // Times after `-i` count from the container start; seek roughly first so a long
+    // file isn't read from the beginning.
+    let cut = (cut_dts - container_start).max(0.0);
+    let coarse = (cut - 10.0).max(0.0);
+    let duration = match clip.trim.end {
+        Some(end) if end <= cut => return Ok(false),
+        Some(end) => Some(end - cut),
+        None => None,
+    };
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+        .map(String::from)
+        .to_vec();
+    if coarse > 0.0 {
+        args.extend(["-ss".into(), format!("{coarse:.6}")]);
+    }
+    args.extend(["-i".into(), clip.path.to_string_lossy().into_owned()]);
+    args.extend(["-ss".into(), format!("{:.6}", cut - coarse)]);
+    if let Some(duration) = duration {
+        args.extend(["-t".into(), format!("{duration:.6}")]);
+    }
+    args.extend(["-map", "0", "-c", "copy", "-f", "mpegts"].map(String::from));
+    args.push(segment.to_string_lossy().into_owned());
+    let mut child = Command::new(ffmpeg_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = crate::converter::wait_child_cancellable(&mut child, cancel)?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("ffmpeg exited with {status}")));
+    }
+    Ok(true)
+}
+
+/// The DTS to cut at for a trim starting at `cut_pts`: that of the last keyframe at or
+/// before it, from `ffprobe -show_entries packet=pts_time,dts_time,flags -of csv=p=0`.
+fn keyframe_cut_dts(listing: &str, cut_pts: f64) -> Option<f64> {
+    // Trims are snapped to keyframe times printed with microseconds.
+    const TOLERANCE: f64 = 0.002;
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.trim().split(',');
+            let pts = fields.next()?.parse::<f64>().ok()?;
+            let dts = fields.next()?.parse::<f64>().ok().unwrap_or(pts);
+            let key = fields.next()?.contains('K');
+            (key && pts <= cut_pts + TOLERANCE).then_some((pts, dts))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, dts)| dts)
 }
 
 /// Parses `start: 1.480000` from FFmpeg's `Duration: …, start: …, bitrate: …` input line.
@@ -1089,6 +1293,96 @@ mod tests {
         assert_eq!(parse_ffmpeg_input_start(stderr), 1.48);
         assert_eq!(parse_ffmpeg_input_start("  Duration: N/A, bitrate: N/A\n"), 0.0);
         assert_eq!(parse_ffmpeg_input_start(""), 0.0);
+    }
+
+    #[test]
+    fn finds_the_keyframe_dts_to_cut_a_transport_stream_at() {
+        let listing = "1.480000,1.400000,K__\n1.600000,1.440000,___\n2.480000,2.400000,K__\n2.600000,2.440000,___\n";
+        assert_eq!(keyframe_cut_dts(listing, 2.48), Some(2.4));
+        // A trim between keyframes cuts at the keyframe before it.
+        assert_eq!(keyframe_cut_dts(listing, 2.0), Some(1.4));
+        assert_eq!(keyframe_cut_dts("1.000000,N/A,K__\n", 1.0), Some(1.0));
+        assert_eq!(keyframe_cut_dts(listing, 1.0), None);
+
+        let stderr = "Input #0, mpegts, from 'a.mts':\n  Duration: 00:00:06.00, start: 1.480000\n";
+        assert_eq!(parse_ffmpeg_input_format(stderr), Some("mpegts"));
+        let stderr = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'a.mp4':\n";
+        assert_eq!(parse_ffmpeg_input_format(stderr), Some("mov,mp4,m4a,3gp,3g2,mj2"));
+    }
+
+    #[test]
+    fn stream_copy_merges_of_trimmed_transport_streams_keep_the_first_gop() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // B-frames put each keyframe's DTS before its PTS; TS starts past zero.
+        let clip_path = dir.path().join("clip.ts");
+        let status = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=s=160x90:r=25:d=6", "-f", "lavfi", "-i", "sine=f=440:d=6"])
+            .args(["-c:v", "libx264", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0"])
+            .args(["-bf", "2", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts"])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let keyframes = crate::keyframes::probe_keyframes(&ffprobe, &clip_path).unwrap();
+        let cut = keyframes.timestamps[1];
+        let meta = probe_file(&ffprobe, &clip_path).unwrap();
+        let mut clip = MergeClip::from_metadata(Uuid::new_v4(), clip_path.clone(), TrimPlan::default(), Some(&meta));
+        clip.trim = TrimPlan { start: Some(cut), end: None };
+        let mut second = clip.clone();
+        second.id = Uuid::new_v4();
+        // The second clip also ends at a keyframe, 3 s after its start.
+        second.trim.end = Some(keyframes.timestamps[4]);
+        let out = dir.path().join("out.ts");
+        let plan = MergePlan {
+            clips: vec![clip, second],
+            mode: MergeMode::StreamCopy,
+            resolution: MergeResolution::MatchFirst,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: out.clone(),
+            preset: ExportPreset::StreamCopy,
+        };
+        run_merge(&ffmpeg, &plan, &PresetOptions::default(), Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+
+        let first_packets = |stream: &str| -> (u32, f64) {
+            let count = Command::new(&ffprobe)
+                .args(["-v", "error", "-count_packets", "-select_streams", stream])
+                .args(["-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            let first = Command::new(&ffprobe)
+                .args(["-v", "error", "-select_streams", stream, "-read_intervals", "%+#1"])
+                .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&count.stdout).trim().parse().unwrap(),
+                String::from_utf8_lossy(&first.stdout).trim().parse().unwrap(),
+            )
+        };
+        let (video_frames, video_start) = first_packets("v:0");
+        let (audio_frames, audio_start) = first_packets("a:0");
+        // 5 s from the keyframe to the end, then 3 s. Cutting with `inpoint` lost a GOP each.
+        assert!((200..=203).contains(&video_frames), "{video_frames} video frames");
+        // The audio from each cut on, without audio from before it: 8 s of 1024-sample
+        // frames, plus the B-frame delay the cut at the keyframe's DTS adds to each clip.
+        assert!((346..=354).contains(&audio_frames), "{audio_frames} audio frames");
+        // Video starts with the audio, less the B-frame delay (it started 1 s late).
+        assert!((video_start - audio_start).abs() < 0.1, "video {video_start}, audio {audio_start}");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".amc_merge_"))
+            .collect();
+        assert!(leftovers.is_empty(), "segments are removed: {leftovers:?}");
     }
 
     #[test]
