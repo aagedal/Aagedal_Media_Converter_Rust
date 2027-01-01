@@ -5,7 +5,8 @@ use amc_core::{
     CaptureAudioCodec, CaptureAudioDevice, CaptureBackend, CaptureColorSpace, CaptureDisplay,
     CaptureFrameRate, CapturePreset, CaptureQuality, CaptureRegion, CaptureRequest,
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, default_capture_dir, format_bytes,
-    format_duration, generate_capture_output_path, generate_screenshot_output_path,
+    format_duration, format_wall_clock_hhmm, format_wall_clock_with_day,
+    generate_capture_output_path, generate_screenshot_output_path, minute_start,
     parse_wall_clock_hhmm_to_delay_secs,
 };
 use amc_media::{
@@ -95,6 +96,11 @@ pub struct CaptureView {
     schedule_queue: ScheduledCaptureQueue,
     schedule_delay_secs: u64,
     schedule_duration_secs: Option<u64>,
+    /// Absolute start set by editing an entry, the HH:MM field or the suggested slot after
+    /// the last entry; `None` starts `schedule_delay_secs` from now.
+    schedule_start_pinned: Option<u64>,
+    /// Scheduled recording being edited (Swift `scheduleEditingID`).
+    schedule_editing_id: Option<Uuid>,
     schedule_time_input: Entity<InputState>,
     region_x_input: Entity<InputState>,
     region_y_input: Entity<InputState>,
@@ -163,6 +169,8 @@ impl CaptureView {
                 .default_value(initial_reg.height.to_string())
         });
         let has_schedules = !loaded_queue.entries().is_empty();
+        let initial_schedule_start =
+            has_schedules.then(|| loaded_queue.suggested_start(now_epoch_secs()));
         let mut view = Self {
             binaries,
             caps: CaptureCapabilities::default(),
@@ -185,6 +193,8 @@ impl CaptureView {
             schedule_queue: loaded_queue,
             schedule_delay_secs: 300,
             schedule_duration_secs: Some(300),
+            schedule_start_pinned: initial_schedule_start,
+            schedule_editing_id: None,
             schedule_time_input,
             region_x_input,
             region_y_input,
@@ -343,7 +353,7 @@ impl CaptureView {
         let now = now_epoch_secs();
         let offset = local_utc_offset_secs();
         if let Some(delay) = parse_wall_clock_hhmm_to_delay_secs(&raw, now, offset) {
-            self.schedule_delay_secs = delay;
+            self.schedule_start_pinned = Some(now + delay);
             self.notice = Some(format!(
                 "Start time set to {raw} (in {}).",
                 format_duration(delay as f64)
@@ -712,22 +722,83 @@ impl CaptureView {
         .detach();
     }
 
+    /// Start of the recording the schedule form would save.
+    fn schedule_form_start(&self, now: u64) -> u64 {
+        match self.schedule_start_pinned {
+            // Never in the past: the next whole minute at the earliest (Swift's picker bound).
+            Some(pinned) => pinned.max(minute_start(now) + 60),
+            None => now + self.schedule_delay_secs,
+        }
+    }
+
+    /// Start and length from the schedule form, under the edited entry's id so the overlap
+    /// check ignores the entry itself.
+    fn schedule_form_times(&self, now: u64) -> ScheduledCapture {
+        let mut entry = ScheduledCapture::new(
+            self.schedule_form_start(now),
+            self.schedule_duration_secs,
+            "Preview",
+        );
+        if let Some(id) = self.schedule_editing_id {
+            entry.id = id;
+        }
+        entry
+    }
+
+    /// Fills the schedule form from a queued recording (Swift `openScheduleForm(for:)`).
+    fn edit_scheduled_capture(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(entry) = self.schedule_queue.entries().iter().find(|e| e.id == id) else {
+            return;
+        };
+        let starts = format_wall_clock_with_day(
+            entry.start_epoch_secs,
+            now_epoch_secs(),
+            local_utc_offset_secs(),
+        );
+        self.schedule_start_pinned = Some(entry.start_epoch_secs);
+        self.schedule_duration_secs = entry.duration_secs;
+        self.schedule_editing_id = Some(id);
+        self.notice = Some(format!(
+            "Editing the recording starting {starts}: change Start or Duration, then Save."
+        ));
+        cx.notify();
+    }
+
+    /// Leaves edit mode; a new recording defaults to the slot after the queued ones.
+    fn reset_schedule_form(&mut self) {
+        self.schedule_editing_id = None;
+        self.schedule_start_pinned = (!self.schedule_queue.entries().is_empty())
+            .then(|| self.schedule_queue.suggested_start(now_epoch_secs()));
+    }
+
     fn schedule_capture(&mut self, cx: &mut Context<Self>) {
         let now = now_epoch_secs();
-        let start = now + self.schedule_delay_secs;
-        let disp = self.current_display();
-        let label = format!(
-            "{} ({})",
-            self.settings.preset.short_label(),
-            disp.id
-        );
-        let entry = ScheduledCapture::with_snapshot(
-            start,
-            self.schedule_duration_secs,
-            label,
-            self.settings.clone(),
-            Some(disp.id),
-        );
+        let start = self.schedule_form_start(now);
+        let edited = self
+            .schedule_editing_id
+            .and_then(|id| self.schedule_queue.entries().iter().find(|e| e.id == id))
+            .cloned();
+        let is_edit = edited.is_some();
+        // Editing changes only the times; the entry keeps its settings snapshot.
+        let entry = match edited {
+            Some(mut entry) => {
+                entry.start_epoch_secs = start;
+                entry.duration_secs = self.schedule_duration_secs;
+                entry
+            }
+            None => {
+                let disp = self.current_display();
+                let label = format!("{} ({})", self.settings.preset.short_label(), disp.id);
+                ScheduledCapture::with_snapshot(
+                    start,
+                    self.schedule_duration_secs,
+                    label,
+                    self.settings.clone(),
+                    Some(disp.id),
+                )
+            }
+        };
+        let stops_at = entry.end_epoch_secs();
         if self.schedule_queue.save(entry) {
             self.schedule_queue.save_default();
             if self._schedule_guard.is_none() {
@@ -735,10 +806,20 @@ impl CaptureView {
                     "Waiting for scheduled screen recording",
                 ));
             }
-            self.notice = Some(format!(
-                "Scheduled recording to start in {} (settings snapshot saved).",
-                format_duration(self.schedule_delay_secs as f64)
-            ));
+            self.reset_schedule_form();
+            let offset = local_utc_offset_secs();
+            let stop_text = stops_at
+                .map(|end| format!(", stops at {}", format_wall_clock_hhmm(end, offset)))
+                .unwrap_or_default();
+            let starts = format_wall_clock_with_day(start, now, offset);
+            self.notice = Some(if is_edit {
+                format!("Updated scheduled recording: starts {starts}{stop_text}.")
+            } else {
+                format!(
+                    "Scheduled recording: starts {starts} (in {}){stop_text}.",
+                    format_duration(start.saturating_sub(now) as f64)
+                )
+            });
         } else {
             self.notice = Some(
                 "Schedule conflict: overlaps with an existing scheduled recording.".into(),
@@ -788,6 +869,9 @@ impl CaptureView {
                     {
                         if let Some(due) = view.schedule_queue.take_due(now) {
                             view.schedule_queue.save_default();
+                            if view.schedule_editing_id == Some(due.id) {
+                                view.reset_schedule_form();
+                            }
                             // Stop at the planned end, however late the start (Swift
                             // `fireScheduledRecording`).
                             let auto_stop = due.auto_stop_after_start(now);
@@ -2057,6 +2141,7 @@ impl Render for CaptureView {
                                                                 this.schedule_queue.remove(id);
                                                             }
                                                             this.schedule_queue.save_default();
+                                                            this.reset_schedule_form();
                                                             this.notice = Some(
                                                                 "Cancelled all scheduled recordings."
                                                                     .into(),
@@ -2068,17 +2153,23 @@ impl Render for CaptureView {
                                     ),
                             )
                             .child({
-                                let preview_start = now + self.schedule_delay_secs;
-                                let preview_entry = ScheduledCapture::new(
-                                    preview_start,
-                                    self.schedule_duration_secs,
-                                    "Preview",
-                                );
-                                let has_conflict = self
-                                    .schedule_queue
-                                    .entries()
-                                    .iter()
-                                    .any(|existing| existing.overlaps(&preview_entry));
+                                let preview_entry = self.schedule_form_times(now);
+                                let preview_start = preview_entry.start_epoch_secs;
+                                let has_conflict =
+                                    self.schedule_queue.conflict(&preview_entry).is_some();
+                                let is_editing = self.schedule_editing_id.is_some();
+                                let offset = local_utc_offset_secs();
+                                let form_times_text = match preview_entry.end_epoch_secs() {
+                                    Some(end) => format!(
+                                        "Starts {} · Stops at {}",
+                                        format_wall_clock_with_day(preview_start, now, offset),
+                                        format_wall_clock_hhmm(end, offset)
+                                    ),
+                                    None => format!(
+                                        "Starts {} · No stop time",
+                                        format_wall_clock_with_day(preview_start, now, offset)
+                                    ),
+                                };
                                 div()
                                     .flex()
                                     .flex_col()
@@ -2097,7 +2188,8 @@ impl Render for CaptureView {
                                             )
                                             .children(SCHEDULE_DELAY_OPTIONS.iter().copied().map(
                                                 |(secs, label)| {
-                                                    let active = self.schedule_delay_secs == secs;
+                                                    let active = self.schedule_start_pinned.is_none()
+                                                        && self.schedule_delay_secs == secs;
                                                     let btn = Button::new(SharedString::from(format!(
                                                         "csched-d-{secs}"
                                                     )))
@@ -2110,6 +2202,7 @@ impl Render for CaptureView {
                                                     };
                                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                                         this.schedule_delay_secs = secs;
+                                                        this.schedule_start_pinned = None;
                                                         cx.notify();
                                                     }))
                                                 },
@@ -2120,10 +2213,15 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .label("-5m")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.schedule_delay_secs = this
-                                                            .schedule_delay_secs
-                                                            .saturating_sub(300)
-                                                            .max(60);
+                                                        if let Some(start) = this.schedule_start_pinned {
+                                                            this.schedule_start_pinned =
+                                                                Some(start.saturating_sub(300));
+                                                        } else {
+                                                            this.schedule_delay_secs = this
+                                                                .schedule_delay_secs
+                                                                .saturating_sub(300)
+                                                                .max(60);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -2133,8 +2231,13 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .label("+15m")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.schedule_delay_secs =
-                                                            this.schedule_delay_secs.saturating_add(900);
+                                                        if let Some(start) = this.schedule_start_pinned {
+                                                            this.schedule_start_pinned =
+                                                                Some(start.saturating_add(900));
+                                                        } else {
+                                                            this.schedule_delay_secs =
+                                                                this.schedule_delay_secs.saturating_add(900);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -2144,8 +2247,13 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .label("+1h")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.schedule_delay_secs =
-                                                            this.schedule_delay_secs.saturating_add(3600);
+                                                        if let Some(start) = this.schedule_start_pinned {
+                                                            this.schedule_start_pinned =
+                                                                Some(start.saturating_add(3600));
+                                                        } else {
+                                                            this.schedule_delay_secs =
+                                                                this.schedule_delay_secs.saturating_add(3600);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -2154,9 +2262,9 @@ impl Render for CaptureView {
                                                     .text_xs()
                                                     .text_color(rgb(0x93c5fd))
                                                     .child(format!(
-                                                        "({})",
+                                                        "(in {})",
                                                         format_duration(
-                                                            self.schedule_delay_secs as f64
+                                                            preview_start.saturating_sub(now) as f64
                                                         )
                                                     )),
                                             )
@@ -2252,13 +2360,37 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .disabled(
                                                         self.selected_backend.is_none()
-                                                            || has_conflict,
+                                                            || has_conflict
+                                                            || self.schedule_duration_secs == Some(0),
                                                     )
-                                                    .label("+ Schedule")
+                                                    .label(if is_editing { "Save" } else { "+ Schedule" })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.schedule_capture(cx);
                                                     })),
-                                            ),
+                                            )
+                                            .when(is_editing, |el| {
+                                                el.child(
+                                                    Button::new("csched-edit-cancel")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Cancel Edit")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.reset_schedule_form();
+                                                            this.notice = None;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child(if is_editing {
+                                                format!("Editing scheduled recording · {form_times_text}")
+                                            } else {
+                                                form_times_text
+                                            }),
                                     )
                                     .when(has_conflict, |el| {
                                         el.child(
@@ -2272,10 +2404,13 @@ impl Render for CaptureView {
                             .children(self.schedule_queue.entries().iter().map(|entry| {
                                 let id = entry.id;
                                 let remaining = entry.start_epoch_secs.saturating_sub(now);
-                                let dur_label = entry
-                                    .duration_secs
-                                    .map(|d| format_duration(d as f64))
-                                    .unwrap_or_else(|| "Until stopped".to_string());
+                                let offset = local_utc_offset_secs();
+                                let starts = format_wall_clock_with_day(entry.start_epoch_secs, now, offset);
+                                let stop_label = entry
+                                    .end_epoch_secs()
+                                    .map(|end| format!("Stops at {}", format_wall_clock_hhmm(end, offset)))
+                                    .unwrap_or_else(|| "No stop time".to_string());
+                                let is_edited = self.schedule_editing_id == Some(id);
                                 div()
                                     .w_full()
                                     .px_3()
@@ -2283,7 +2418,11 @@ impl Render for CaptureView {
                                     .rounded(px(7.0))
                                     .bg(design::surface::SUBSURFACE)
                                     .border(design::HAIRLINE)
-                                    .border_color(design::ring::SUBTLE)
+                                    .border_color(if is_edited {
+                                        rgb(0x60a5fa)
+                                    } else {
+                                        design::ring::SUBTLE
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -2292,22 +2431,41 @@ impl Render for CaptureView {
                                         div()
                                             .text_xs()
                                             .child(format!(
-                                                "⏱ {}  ·  Starts in {}  ·  Length: {}",
+                                                "⏱ {}  ·  Starts {} (in {})  ·  {}",
                                                 entry.label,
+                                                starts,
                                                 format_duration(remaining as f64),
-                                                dur_label
+                                                stop_label
                                             )),
                                     )
                                     .child(
-                                        Button::new(SharedString::from(format!("csched-rm-{id}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Cancel")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.schedule_queue.remove(id);
-                                                this.schedule_queue.save_default();
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!("csched-edit-{id}")))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Edit")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.edit_scheduled_capture(id, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!("csched-rm-{id}")))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.schedule_queue.remove(id);
+                                                        this.schedule_queue.save_default();
+                                                        if this.schedule_editing_id == Some(id) {
+                                                            this.reset_schedule_form();
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     )
                             })),
                     )

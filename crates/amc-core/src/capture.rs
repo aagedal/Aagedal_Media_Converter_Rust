@@ -1063,6 +1063,11 @@ pub fn format_wall_clock_with_day(epoch_secs: u64, now_epoch_secs: u64, utc_offs
     }
 }
 
+/// Start of the minute containing `epoch_secs` (Swift `ScheduledCapture.minuteStart`).
+pub fn minute_start(epoch_secs: u64) -> u64 {
+    epoch_secs - epoch_secs % 60
+}
+
 /// A scheduled future screen recording (matches Swift's `ScheduledCapture`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledCapture {
@@ -1219,6 +1224,20 @@ impl ScheduledCaptureQueue {
         self.entries.clear();
     }
 
+    /// Start time for a new recording: the first whole minute at least five minutes from
+    /// now and after the last queued recording ends (Swift `suggestedStart`).
+    pub fn suggested_start(&self, now_epoch_secs: u64) -> u64 {
+        let mut earliest = now_epoch_secs.saturating_add(5 * 60);
+        // Entries never overlap, so the last one to start is also the last to end.
+        if let Some(last_end) = self.entries.last().and_then(|e| e.end_epoch_secs())
+            && last_end > earliest
+        {
+            earliest = last_end;
+        }
+        let minute = minute_start(earliest);
+        if minute < earliest { minute + 60 } else { minute }
+    }
+
     /// Drops expired entries and pops the next due recording if `now_epoch_secs >= start`.
     pub fn take_due(&mut self, now_epoch_secs: u64) -> Option<ScheduledCapture> {
         // Drop any scheduled entries whose end time has already passed
@@ -1348,6 +1367,22 @@ mod tests {
             format_wall_clock_with_day(midnight + 23 * 3600 + 1800, now, 3600),
             "tomorrow 00:30"
         );
+    }
+
+    #[test]
+    fn suggested_start_follows_the_last_entry_on_a_whole_minute() {
+        let now = 1_700_000_030; // 50 s past a minute
+        let mut q = ScheduledCaptureQueue::default();
+        // Empty queue: first whole minute at least five minutes out.
+        assert_eq!(q.suggested_start(now), 1_700_000_340);
+        assert_eq!(minute_start(1_700_000_340), 1_700_000_340);
+        // After the last recording's end when that is later.
+        assert!(q.save(ScheduledCapture::new(now + 600, Some(1_800), "a")));
+        assert_eq!(q.suggested_start(now), minute_start(now + 2_400) + 60);
+        // An open-ended last entry leaves only the five-minute floor.
+        let mut open = ScheduledCaptureQueue::default();
+        assert!(open.save(ScheduledCapture::new(now + 60, None, "b")));
+        assert_eq!(open.suggested_start(now), 1_700_000_340);
     }
 
     #[test]
