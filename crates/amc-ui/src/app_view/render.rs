@@ -3190,11 +3190,7 @@ impl Render for ConverterAppView {
                                         .xsmall()
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(flag) = &this.p2_import_cancel {
-                                                flag.store(true, Ordering::Relaxed);
-                                            }
-                                            this.p2_import_progress = None;
-                                            cx.notify();
+                                            this.cancel_p2_preparation(cx);
                                         })),
                                 ),
                         ),

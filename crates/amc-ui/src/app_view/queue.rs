@@ -1734,36 +1734,63 @@ impl ConverterAppView {
     /// Rewraps the P2 shots of a drop one by one, with progress and Cancel in the P2 overlay
     /// (Swift `P2CardImporter.resolveCards`), then hands the drop's paths, with rewrapped
     /// shots in place of their card files, to `finish`. Problems show in the failure capsule.
+    /// One drop is prepared at a time; a drop made meanwhile (ordinary files and all) waits
+    /// for its turn, so nothing is lost, not even watch-folder files the scanner has marked.
     fn resolve_p2_drop(
         &mut self,
         plan: amc_media::camera_card::P2DropPlan,
         finish: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.p2_import_progress.is_some() {
-            self.status_notice = Some("Wait until the P2 clips being prepared are done, then add more.".into());
-            cx.notify();
-            return;
-        }
-        let mut notes = Vec::new();
-        if plan.has_unread_files() {
-            notes.push("Some P2 clip metadata couldn't be read. Those files were added as they are.".to_string());
-        }
-        match plan.incomplete.as_slice() {
-            [] => {}
-            [one] => notes.push(format!(
-                "P2 clip {one} is missing part of its recording. Import all of its cards together to join it."
-            )),
-            many => notes.push(format!(
-                "P2 clips {} are missing parts of their recordings. Import all of their cards together to join them.",
-                many.join(", ")
-            )),
-        }
         if plan.shots.is_empty() {
+            let notes = p2_plan_notes(&plan);
             self.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
             finish(self, plan.resolve(&[]), cx);
             return;
         }
+        if self.p2_import_cancel.is_some() {
+            self.p2_pending_drops.push_back(PendingP2Drop {
+                plan,
+                finish: Box::new(finish),
+            });
+            self.status_notice =
+                Some("These P2 clips will be prepared when the ones in progress are done.".into());
+            cx.notify();
+            return;
+        }
+        self.start_p2_preparation(plan, Box::new(finish), cx);
+    }
+
+    /// The P2 overlay's Cancel: stops the preparation in progress (shots it finished and the
+    /// drop's other files are still added) and starts the next waiting drop.
+    pub(super) fn cancel_p2_preparation(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.p2_import_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.p2_import_progress = None;
+        self.start_next_p2_drop(cx);
+        cx.notify();
+    }
+
+    fn start_next_p2_drop(&mut self, cx: &mut Context<Self>) {
+        if self.p2_import_cancel.is_none()
+            && let Some(next) = self.p2_pending_drops.pop_front()
+        {
+            self.start_p2_preparation(next.plan, next.finish, cx);
+        }
+    }
+
+    fn start_p2_preparation(
+        &mut self,
+        plan: amc_media::camera_card::P2DropPlan,
+        finish: P2DropFinish,
+        cx: &mut Context<Self>,
+    ) {
+        // A cancelled task can still be winding down when the next one starts; the
+        // generation keeps it from clearing the new task's overlay when it ends.
+        self.p2_import_generation += 1;
+        let generation = self.p2_import_generation;
+        let mut notes = p2_plan_notes(&plan);
         let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
         self.p2_import_cancel = Some(cancel.clone());
         self.p2_import_progress = Some((0.0, "Preparing P2 clips…".into()));
@@ -1808,7 +1835,7 @@ impl ConverterAppView {
                         let count = shots.len();
                         let frac = done as f32 / total;
                         let _ = this.update(cx, |view, cx| {
-                            if view.p2_import_progress.is_some() {
+                            if view.p2_import_generation == generation && view.p2_import_progress.is_some() {
                                 view.p2_import_progress =
                                     Some((frac, format!("Preparing P2 clip {} of {count} ({name})…", idx + 1)));
                                 cx.notify();
@@ -1833,10 +1860,18 @@ impl ConverterAppView {
                 notes.push(format!("Couldn't prepare P2 clip(s): {}.", failures.join(", ")));
             }
             let _ = this.update(cx, |view, cx| {
-                view.p2_import_progress = None;
-                view.p2_import_cancel = None;
-                view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+                let current = view.p2_import_generation == generation;
+                if current {
+                    view.p2_import_progress = None;
+                    view.p2_import_cancel = None;
+                }
+                if current || !notes.is_empty() {
+                    view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+                }
                 finish(view, plan.resolve(&results), cx);
+                if current {
+                    view.start_next_p2_drop(cx);
+                }
             });
         })
         .detach();
@@ -2773,6 +2808,34 @@ impl ConverterAppView {
         cx.notify();
     }
 
+}
+
+/// Adds a P2 drop's resolved paths to the queue or a group.
+type P2DropFinish = Box<dyn FnOnce(&mut ConverterAppView, Vec<PathBuf>, &mut Context<ConverterAppView>)>;
+
+/// A P2 drop waiting for the preparation in progress to end (see `resolve_p2_drop`).
+pub(super) struct PendingP2Drop {
+    plan: amc_media::camera_card::P2DropPlan,
+    finish: P2DropFinish,
+}
+
+/// Notes for the P2 failure capsule about a drop's unreadable and incomplete shots.
+fn p2_plan_notes(plan: &amc_media::camera_card::P2DropPlan) -> Vec<String> {
+    let mut notes = Vec::new();
+    if plan.has_unread_files() {
+        notes.push("Some P2 clip metadata couldn't be read. Those files were added as they are.".to_string());
+    }
+    match plan.incomplete.as_slice() {
+        [] => {}
+        [one] => notes.push(format!(
+            "P2 clip {one} is missing part of its recording. Import all of its cards together to join it."
+        )),
+        many => notes.push(format!(
+            "P2 clips {} are missing parts of their recordings. Import all of their cards together to join them.",
+            many.join(", ")
+        )),
+    }
+    notes
 }
 
 /// Takes the dragged clips out of the ungrouped queue and their groups, in

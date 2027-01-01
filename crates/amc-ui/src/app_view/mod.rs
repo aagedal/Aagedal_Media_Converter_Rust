@@ -429,6 +429,10 @@ pub struct ConverterAppView {
     p2_import_progress: Option<(f32, String)>,
     p2_import_failure_message: Option<String>,
     p2_import_cancel: Option<CancelFlag>,
+    /// Bumped when a P2 preparation starts, so a task only clears its own overlay state.
+    p2_import_generation: u64,
+    /// P2 drops waiting for the preparation in progress to end.
+    p2_pending_drops: std::collections::VecDeque<queue::PendingP2Drop>,
     group_created_toast: Option<(EncodingGroupId, String)>,
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,

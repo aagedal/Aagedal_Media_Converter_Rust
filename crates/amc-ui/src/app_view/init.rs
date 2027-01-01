@@ -2135,6 +2135,8 @@ impl ConverterAppView {
             p2_import_progress: None,
             p2_import_failure_message: None,
             p2_import_cancel: None,
+            p2_import_generation: 0,
+            p2_pending_drops: Default::default(),
             group_created_toast: None,
             meta_timecode_input,
             metadata_search_input,
