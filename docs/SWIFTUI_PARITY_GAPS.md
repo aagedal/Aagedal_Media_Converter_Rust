@@ -143,7 +143,7 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [ ] **D10 Recursive encoding can't take an exact number** (Swift: 2–100 dialog, row button; `VideoFileCellView.swift:1745`). **S**
 - [ ] **D11 Groups and single clips can't share one interleaved queue order.** Arrow navigation order is also reversed relative to the display (`VideoQueueTableView.swift:209, 727-762`). **L**
 - [ ] **D12 Queue drag & drop:** should carry the whole selection, let a grouped clip be dragged out, and clear the clip's preset when it's dropped into a group (`VideoQueueTableView.swift:639-762`). **M**
-- [ ] **D13 No queue-level Merge Clips toggle (⌥M)** with a compatibility reason tooltip; Rust opens the Merge page instead. This is a design divergence; decide before building. **M–L**
+- [ ] **D13 No queue-level Merge Clips toggle (⌥M)** with a compatibility reason tooltip; Rust opens the Merge page instead. Decided 2027-01-01: build Swift's toolbar toggle and match its look and behaviour; ⌥M toggles it. The Merge page stays reachable from the Tools menu. **M–L**
 - [ ] **D14 Agent/MCP jobs don't appear in the queue** (`ContentView.swift:2425-2575`). **L**
 - [ ] **D15 Launcher progress** (Unity `LauncherEntry` D-Bus; Swift Dock progress). Platform-equivalent. **S–M**
 - [ ] **D16 Settings changed on another machine aren't picked up live,** and there's no toast. **M**
