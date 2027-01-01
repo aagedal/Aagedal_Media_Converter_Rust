@@ -633,6 +633,11 @@ pub fn build_imf_config(
         annotation: resolved.annotation,
         audio_language: resolved.audio_language,
         keep_intermediate_files: options.imf_keep_intermediate_files,
+        resolution: options.imf_resolution,
+        frame_rate: options.imf_frame_rate,
+        color: options.imf_color,
+        j2k_bitrate_mbps: options.imf_j2k_bitrate_mbps,
+        scaling_mode: options.imf_scaling_mode,
     }
 }
 

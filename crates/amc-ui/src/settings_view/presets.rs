@@ -3673,23 +3673,183 @@ impl SettingsView {
                 );
             }
             ExportPreset::Imf => {
+                let is_prores = opts.imf_profile.is_prores();
                 detail_rows.push(
-                    Self::preset_form_row(fg, 
-                        "IMF Profile",
-                        ImfProfile::ALL
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(
+                            "Experimental IMF export. Validate the package in your target mastering or delivery tool before use. \
+                             This version writes a single video track and one PCM audio track; packaged subtitles and \
+                             multi-track audio are not yet supported.",
+                        )
+                        .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Video Essence",
+                        [(false, "JPEG 2000 (App 2E)"), (true, "ProRes (RDD 45)")]
+                            .into_iter()
+                            .map(|(prores, label)| {
+                                let b = Button::new(SharedString::from(format!(
+                                    "pmd-imf-essence-{prores}"
+                                )))
+                                .xsmall()
+                                .label(label);
+                                let b = if is_prores == prores { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    let current = this.settings.preset_options.imf_profile;
+                                    if current.is_prores() != prores {
+                                        this.settings.preset_options.imf_profile = if prores {
+                                            ImfProfile::Rdd45ProResHq
+                                        } else {
+                                            ImfProfile::App2eJ2k
+                                        };
+                                        this.commit(cx);
+                                    }
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                if is_prores {
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "ProRes Profile",
+                            ImfProfile::ALL
+                                .iter()
+                                .copied()
+                                .filter_map(|p| p.prores_label().map(|label| (p, label)))
+                                .map(|(p, label)| {
+                                    let b = Button::new(SharedString::from(format!("pmd-imf-{p:?}")))
+                                        .xsmall()
+                                        .label(label);
+                                    let b = if opts.imf_profile == p { b.primary() } else { b.outline() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.imf_profile = p;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Resolution",
+                        amc_core::ImfResolution::ALL
                             .iter()
                             .copied()
-                            .map(|p| {
-                                let b = Button::new(SharedString::from(format!("pmd-imf-{p:?}")))
+                            .map(|r| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-res-{r:?}")))
                                     .xsmall()
-                                    .label(p.label());
-                                let b = if opts.imf_profile == p {
-                                    b.primary()
-                                } else {
-                                    b.outline()
-                                };
+                                    .label(r.label());
+                                let b = if opts.imf_resolution == r { b.primary() } else { b.outline() };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.imf_profile = p;
+                                    this.settings.preset_options.imf_resolution = r;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Frame Rate",
+                        amc_core::ImfFrameRate::ALL
+                            .iter()
+                            .copied()
+                            .map(|r| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-fps-{r:?}")))
+                                    .xsmall()
+                                    .label(r.label());
+                                let b = if opts.imf_frame_rate == r { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.imf_frame_rate = r;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Color",
+                        amc_core::ImfColorEncoding::ALL
+                            .iter()
+                            .copied()
+                            .map(|c| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-color-{c:?}")))
+                                    .xsmall()
+                                    .label(c.label());
+                                let b = if opts.imf_color == c { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.imf_color = c;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                if !is_prores {
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "Video Bitrate",
+                            [100u32, 150, 200, 250]
+                                .into_iter()
+                                .map(|mbps| {
+                                    let b = Button::new(SharedString::from(format!(
+                                        "pmd-imf-br-{mbps}"
+                                    )))
+                                    .xsmall()
+                                    .label(format!("{mbps} Mb/s"));
+                                    let b = if opts.imf_j2k_bitrate_mbps == mbps {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.imf_j2k_bitrate_mbps = mbps;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Scaling",
+                        amc_core::DcpScalingMode::ALL
+                            .iter()
+                            .copied()
+                            .map(|m| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-scale-{m:?}")))
+                                    .xsmall()
+                                    .label(m.label())
+                                    .disabled(opts.imf_resolution == amc_core::ImfResolution::Source);
+                                let b = if opts.imf_scaling_mode == m { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.imf_scaling_mode = m;
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -3718,6 +3878,19 @@ impl SettingsView {
                         }],
                     )
                     .into_any_element(),
+                );
+                detail_rows.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(if is_prores {
+                            "Apple ProRes video in MXF (RDD 45), PCM audio and CPL/PKL/ASSETMAP manifests. \
+                             Scaling applies when Resolution changes the frame size."
+                        } else {
+                            "JPEG 2000 video in MXF (App 2E), one PCM audio track, and CPL/PKL/ASSETMAP manifests. \
+                             Scaling applies when Resolution changes the frame size."
+                        })
+                        .into_any_element(),
                 );
             }
             ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound => {

@@ -1,5 +1,8 @@
 use crate::av2::Av2Settings;
-use crate::cinema::{DcpResolution, DcpScalingMode, ImageSequenceFormat, ImfProfile};
+use crate::cinema::{
+    DcpResolution, DcpScalingMode, ImageSequenceFormat, ImfColorEncoding, ImfFrameRate, ImfProfile,
+    ImfResolution,
+};
 use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -2150,6 +2153,25 @@ pub struct PresetOptions {
     /// Keep the DCP picture's JPEG 2000 frames as an image sequence.
     #[serde(default)]
     pub dcp_keep_jp2_frames: bool,
+    /// IMF raster; "Same as Source" keeps the source size.
+    #[serde(default)]
+    pub imf_resolution: ImfResolution,
+    /// IMF frame rate; "Same as Source" keeps the source rate.
+    #[serde(default)]
+    pub imf_frame_rate: ImfFrameRate,
+    /// IMF colour tags; "Same as Source" writes none.
+    #[serde(default)]
+    pub imf_color: ImfColorEncoding,
+    /// IMF App 2E JPEG 2000 bitrate in Mb/s.
+    #[serde(default = "default_imf_j2k_bitrate_mbps")]
+    pub imf_j2k_bitrate_mbps: u32,
+    /// Fit or Fill when `imf_resolution` changes the raster.
+    #[serde(default)]
+    pub imf_scaling_mode: DcpScalingMode,
+}
+
+fn default_imf_j2k_bitrate_mbps() -> u32 {
+    200
 }
 
 /// Parses a 6-digit hex RGB color string (`#RRGGBB` or `RRGGBB`) into `(r, g, b)`.
@@ -2494,6 +2516,11 @@ impl Default for PresetOptions {
             audio_only_mp4_codec: AudioOnlyMp4Codec::Aac,
             dcp_scaling_mode: DcpScalingMode::Fit,
             dcp_keep_jp2_frames: false,
+            imf_resolution: ImfResolution::Source,
+            imf_frame_rate: ImfFrameRate::Source,
+            imf_color: ImfColorEncoding::Source,
+            imf_j2k_bitrate_mbps: default_imf_j2k_bitrate_mbps(),
+            imf_scaling_mode: DcpScalingMode::Fit,
         }
     }
 }

@@ -712,7 +712,7 @@ where
                 "-pix_fmt".into(),
                 "yuv422p10le".into(),
                 "-b:v".into(),
-                "200M".into(),
+                format!("{}M", config.j2k_bitrate_mbps.max(1)),
             ]);
         }
         ImfProfile::Rdd45ProResHq => {
@@ -735,7 +735,18 @@ where
                 "yuv444p10le".into(),
             ]);
         }
+        ImfProfile::Rdd45ProRes4444Xq => {
+            v_args.extend([
+                "-c:v".into(),
+                "prores_ks".into(),
+                "-profile:v".into(),
+                "5".into(),
+                "-pix_fmt".into(),
+                "yuv444p10le".into(),
+            ]);
+        }
     }
+    v_args.extend(config.video_output_args());
     v_args.extend([
         "-f".into(),
         "mxf".into(),
@@ -1121,6 +1132,10 @@ mod tests {
         let imf_cfg = ImfConfig {
             profile: ImfProfile::Rdd45ProResHq,
             content_title: "TestFilm_IMF".to_string(),
+            resolution: amc_core::ImfResolution::Hd1080,
+            frame_rate: amc_core::ImfFrameRate::Fps25,
+            color: amc_core::ImfColorEncoding::Rec709,
+            scaling_mode: amc_core::DcpScalingMode::Fill,
             ..Default::default()
         };
         run_imf_package(
@@ -1145,5 +1160,10 @@ mod tests {
         assert!(imf_report.valid, "IMF validation issues: {:?}", imf_report.issues);
         assert_eq!(imf_report.descriptor_count, 2);
         assert_eq!(imf_report.hashes_verified, 3);
+        let imf_probe = crate::probe::probe_file_native(&imf_dir.join("video_imf.mxf")).unwrap();
+        let imf_video = imf_probe.primary_video().unwrap();
+        assert_eq!((imf_video.width, imf_video.height), (Some(1920), Some(1080)));
+        let imf_fps = imf_video.frame_rate.as_ref().map(|f| f.as_f64()).unwrap();
+        assert!((imf_fps - 25.0).abs() < 0.01, "IMF frame rate {imf_fps}");
     }
 }
