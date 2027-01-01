@@ -1,7 +1,7 @@
 use crate::converter::CancelFlag;
 use amc_core::{
-    AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, LoudnessConfig, LoudnessMeasurement,
-    QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
+    AudioPeakReport, AudioPhaseReport, AudioTruePeakResult, BitrateAnalysisReport, LoudnessConfig,
+    LoudnessMeasurement, QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
     downsample_quality_frames, escape_ffmpeg_filter_path, parse_audio_peak_output,
     parse_audio_phase_output, parse_ebur128_timeline_stderr,
     parse_loudnorm_json, parse_psnr_details_stderr, parse_psnr_stats_file,
@@ -1276,21 +1276,64 @@ pub fn analyze_audio_peaks_with_selector(
     selector: &LoudnessAudioSelector,
     cancel: CancelFlag,
 ) -> Result<AudioPeakReport, AnalyticsError> {
-    let mut args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-i".into(),
-        input.to_string_lossy().into_owned(),
-        "-vn".into(),
-        "-sn".into(),
-        "-dn".into(),
-    ];
-    args.extend(selector.audio_filter_args(
-        "asetnsamples=n=12000,astats=metadata=1:reset=1,ametadata=print:file=-",
-    ));
-    args.extend(["-f".into(), "null".into(), "-".into()]);
-    let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel)?;
-    parse_audio_peak_output(&stdout, clip_threshold_dbfs).ok_or(AnalyticsError::NoAudioPeakData)
+    analyze_audio_peaks_with_options(ffmpeg_path, input, clip_threshold_dbfs, selector, None, cancel)
+}
+
+/// Source samples per peak window.
+const PEAK_WINDOW_SAMPLES: u32 = 12_000;
+
+/// Peak & RMS analysis that can add estimated true peaks (Swift "Estimated true peak" marker
+/// mode): a second pass oversamples 4× with libswresample (filter 64, cutoff 0.97, zero context
+/// at the start edge) and reports per-channel dBTP and the windows at or above
+/// `true_peak_threshold_dbtp`. Not a certified BS.1770 meter.
+pub fn analyze_audio_peaks_with_options(
+    ffmpeg_path: &Path,
+    input: &Path,
+    clip_threshold_dbfs: f64,
+    selector: &LoudnessAudioSelector,
+    true_peak_threshold_dbtp: Option<f64>,
+    cancel: CancelFlag,
+) -> Result<AudioPeakReport, AnalyticsError> {
+    let run = |chain: &str, threshold: f64, cancel: CancelFlag| {
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-nostdin".into(),
+            "-i".into(),
+            input.to_string_lossy().into_owned(),
+            "-vn".into(),
+            "-sn".into(),
+            "-dn".into(),
+        ];
+        args.extend(selector.audio_filter_args(chain));
+        args.extend(["-f".into(), "null".into(), "-".into()]);
+        let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel)?;
+        parse_audio_peak_output(&stdout, threshold).ok_or(AnalyticsError::NoAudioPeakData)
+    };
+    let mut report = run(
+        &format!("asetnsamples=n={PEAK_WINDOW_SAMPLES},astats=metadata=1:reset=1,ametadata=print:file=-"),
+        clip_threshold_dbfs,
+        cancel.clone(),
+    )?;
+    if let Some(threshold) = true_peak_threshold_dbtp {
+        let rate = report.sample_rate.unwrap_or(48_000);
+        if rate > 192_000 {
+            return Err(AnalyticsError::FfmpegFailed {
+                code: None,
+                stderr: "True-peak markers support source rates up to 192 kHz.".into(),
+            });
+        }
+        let osr = rate * 4;
+        let chain = format!(
+            "adelay=64S:all=1,apad=pad_len=64,\
+             aresample=osr={osr}:osf=dbl:resampler=swr:filter_size=64:phase_shift=10:linear_interp=0:cutoff=0.97,\
+             atrim=start_sample=256,asetpts=PTS-STARTPTS,\
+             asetnsamples=n={},astats=metadata=1:reset=1,ametadata=print:file=-",
+            PEAK_WINDOW_SAMPLES * 4
+        );
+        let oversampled = run(&chain, threshold, cancel)?;
+        report.true_peak = Some(AudioTruePeakResult::from_oversampled(&oversampled, threshold, osr));
+    }
+    Ok(report)
 }
 
 /// Runs stereo phase correlation analysis via FFmpeg `aphasemeter` + `ametadata`,
@@ -1758,6 +1801,41 @@ mod tests {
         assert!(g.ends_with("[vds][vrc]libvmaf=X"), "{g}");
 
         assert!(build_quality_filter_graph(&[], None, true).is_none());
+    }
+
+    #[test]
+    fn estimated_true_peaks_exceed_sample_peaks_on_intersample_overs() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("fs4.wav");
+        // A sine at fs/4 with a 45° phase offset: samples land at ±0.707 of the waveform peak,
+        // so the true peak is about 3 dB over the sample peak.
+        let ok = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                "aevalsrc=0.9*sin(2*PI*12000*t+PI/4):s=48000:d=1", "-c:a", "pcm_f32le",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let report = analyze_audio_peaks_with_options(
+            &ffmpeg, &src, -1.0, &LoudnessAudioSelector::Default, Some(-1.0), cancel,
+        )
+        .unwrap();
+        assert_eq!(report.sample_rate, Some(48_000));
+        assert_eq!(report.channels.len(), 1);
+        let tp = report.true_peak.expect("true-peak pass ran");
+        assert_eq!(tp.measurement_sample_rate, 192_000);
+        assert!(report.max_peak_dbfs < -3.0, "sample peak {}", report.max_peak_dbfs);
+        assert!(tp.max_dbtp > report.max_peak_dbfs + 2.0, "true peak {} vs {}", tp.max_dbtp, report.max_peak_dbfs);
+        assert!(report.clipped_intervals.is_empty(), "no sample peak reaches -1 dBFS");
+        assert!(!tp.intervals.is_empty(), "the true peak (about -0.9 dBTP) reaches -1 dBTP");
     }
 
     #[test]

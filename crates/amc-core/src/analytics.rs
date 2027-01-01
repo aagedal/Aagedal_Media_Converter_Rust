@@ -378,6 +378,56 @@ pub struct AudioPeakReport {
     /// L/R channel balance delta (`right_rms_dbfs - left_rms_dbfs`, in dB).
     #[serde(default)]
     pub channel_balance_db: Option<f64>,
+    /// Whole-track peak and RMS per channel (Swift "Channel levels").
+    #[serde(default)]
+    pub channels: Vec<AudioChannelLevel>,
+    /// Loudest minus quietest channel RMS, in dB; `None` for one channel or all-silent audio
+    /// (Swift `imbalanceDB`, "maximum_minus_minimum_channel_rms").
+    #[serde(default)]
+    pub imbalance_db: Option<f64>,
+    /// Sample rate of the analyzed audio, read from the window timestamps.
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    /// Estimated true peaks from a 4× oversampled pass, when requested.
+    #[serde(default)]
+    pub true_peak: Option<AudioTruePeakResult>,
+}
+
+/// Whole-track levels of one channel (Swift `AudioPeakAnalysisResult.channels`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioChannelLevel {
+    /// 1-based channel number in the analyzed program.
+    pub channel: usize,
+    /// Highest window sample peak.
+    pub peak_dbfs: f64,
+    /// Energy mean of the windowed RMS levels.
+    pub rms_dbfs: f64,
+}
+
+/// Estimated true peaks from a 4× oversampled pass (Swift `AudioTruePeakResult`). Not a
+/// certified BS.1770 true-peak meter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioTruePeakResult {
+    pub threshold_dbtp: f64,
+    pub max_dbtp: f64,
+    pub measurement_sample_rate: u32,
+    /// Per channel, in channel order.
+    pub channel_peaks_dbtp: Vec<f64>,
+    /// Windows at or above the threshold, merged into intervals.
+    pub intervals: Vec<AudioPeakInterval>,
+}
+
+impl AudioTruePeakResult {
+    /// Builds the result from the oversampled pass, parsed with the dBTP threshold.
+    pub fn from_oversampled(report: &AudioPeakReport, threshold_dbtp: f64, measurement_sample_rate: u32) -> Self {
+        Self {
+            threshold_dbtp,
+            max_dbtp: report.max_peak_dbfs,
+            measurement_sample_rate,
+            channel_peaks_dbtp: report.channels.iter().map(|c| c.peak_dbfs).collect(),
+            intervals: report.clipped_intervals.clone(),
+        }
+    }
 }
 
 /// Parses FFmpeg `astats=metadata=1:reset=1,ametadata=print:file=-` output lines into peak/RMS samples,
@@ -391,6 +441,9 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
     let mut ch1_rms_cnt = 0usize;
     let mut ch2_rms_sum = 0.0f64;
     let mut ch2_rms_cnt = 0usize;
+    // Per channel: (max window peak, sum of window RMS energy, window count).
+    let mut per_channel: std::collections::BTreeMap<usize, (f64, f64, usize)> = Default::default();
+    let mut sample_rate: Option<u32> = None;
 
     let flush = |time: &mut Option<f64>,
                  peak: &mut Option<f64>,
@@ -409,10 +462,34 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
 
     for raw in output.lines() {
         let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("lavfi.astats.")
+            && let Some((chan, stat)) = rest.split_once('.')
+            && let Ok(chan) = chan.parse::<usize>()
+        {
+            let entry = per_channel.entry(chan).or_insert((f64::NEG_INFINITY, 0.0, 0));
+            if let Some(val) = stat.strip_prefix("Peak_level=").and_then(parse_db_value) {
+                entry.0 = entry.0.max(val);
+            } else if let Some(val) = stat.strip_prefix("RMS_level=").and_then(parse_db_value) {
+                entry.1 += 10f64.powf(val / 10.0);
+                entry.2 += 1;
+            }
+        }
         if let Some(rest) = line.split("pts_time:").nth(1) {
             flush(&mut cur_time, &mut cur_peak, &mut cur_rms, &mut samples);
             let tok = rest.split_whitespace().next().unwrap_or("");
             cur_time = tok.parse::<f64>().ok();
+            // Audio frame timestamps count samples, so pts / pts_time is the sample rate.
+            if sample_rate.is_none()
+                && let Some(t) = cur_time.filter(|t| *t > 0.0)
+                && let Some(pts) = line
+                    .split("pts:")
+                    .nth(1)
+                    .and_then(|r| r.split_whitespace().next())
+                    .and_then(|p| p.parse::<f64>().ok())
+            {
+                let rate = (pts / t).round();
+                sample_rate = (1.0..=1_000_000.0).contains(&rate).then_some(rate as u32);
+            }
         } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.Peak_level=") {
             cur_peak = parse_db_value(val);
         } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.RMS_level=") {
@@ -480,6 +557,23 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
         (Some(l), Some(r)) => Some(r - l),
         _ => None,
     };
+    let channels: Vec<AudioChannelLevel> = per_channel
+        .into_iter()
+        .map(|(channel, (peak, energy, count))| AudioChannelLevel {
+            channel,
+            peak_dbfs: if peak.is_finite() { peak } else { -120.0 },
+            rms_dbfs: if count > 0 && energy > 0.0 {
+                (10.0 * (energy / count as f64).log10()).max(-120.0)
+            } else {
+                -120.0
+            },
+        })
+        .collect();
+    let imbalance_db = (channels.len() >= 2 && channels.iter().any(|c| c.rms_dbfs > -119.9)).then(|| {
+        let max = channels.iter().map(|c| c.rms_dbfs).fold(f64::NEG_INFINITY, f64::max);
+        let min = channels.iter().map(|c| c.rms_dbfs).fold(f64::INFINITY, f64::min);
+        max - min
+    });
 
     Some(AudioPeakReport {
         max_peak_dbfs,
@@ -491,6 +585,10 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
         left_rms_dbfs,
         right_rms_dbfs,
         channel_balance_db,
+        channels,
+        imbalance_db,
+        sample_rate,
+        true_peak: None,
     })
 }
 
@@ -2156,6 +2254,49 @@ lavfi.aphasemeter.phase=0.85
         loaded.set_window(2.0);
         assert_eq!(loaded.buckets.len(), 3);
         assert!(BitrateAnalysisReport::from_packets(Vec::new(), None, 1.0).is_none());
+    }
+
+    #[test]
+    fn audio_peak_parser_reports_channel_levels_imbalance_and_rate() {
+        let out = "frame:0    pts:0       pts_time:0
+lavfi.astats.1.Peak_level=-6.0
+lavfi.astats.1.RMS_level=-20.0
+lavfi.astats.2.Peak_level=-12.0
+lavfi.astats.2.RMS_level=-26.0
+lavfi.astats.Overall.Peak_level=-6.0
+lavfi.astats.Overall.RMS_level=-22.0
+frame:1    pts:12000   pts_time:0.25
+lavfi.astats.1.Peak_level=-3.0
+lavfi.astats.1.RMS_level=-20.0
+lavfi.astats.2.Peak_level=-inf
+lavfi.astats.2.RMS_level=-inf
+lavfi.astats.Overall.Peak_level=-3.0
+lavfi.astats.Overall.RMS_level=-23.0
+";
+        let report = parse_audio_peak_output(out, -4.0).unwrap();
+        assert_eq!(report.sample_rate, Some(48_000));
+        assert_eq!(report.channels.len(), 2);
+        assert_eq!(report.channels[0].peak_dbfs, -3.0);
+        assert!((report.channels[0].rms_dbfs + 20.0).abs() < 1e-9);
+        assert_eq!(report.channels[1].peak_dbfs, -12.0);
+        // Energy mean of -26 dB and silence is about 3 dB lower.
+        assert!((report.channels[1].rms_dbfs + 29.01).abs() < 0.01, "{}", report.channels[1].rms_dbfs);
+        assert!((report.imbalance_db.unwrap() - 9.01).abs() < 0.01);
+        assert_eq!(report.clipped_intervals.len(), 1, "-3 dBFS window is over -4");
+
+        let tp = AudioTruePeakResult::from_oversampled(&report, -4.0, 192_000);
+        assert_eq!(tp.channel_peaks_dbtp, vec![-3.0, -12.0]);
+        assert_eq!(tp.max_dbtp, -3.0);
+
+        let mono = "frame:0 pts:0 pts_time:0
+lavfi.astats.1.Peak_level=-6.0
+lavfi.astats.1.RMS_level=-20.0
+lavfi.astats.Overall.Peak_level=-6.0
+lavfi.astats.Overall.RMS_level=-20.0
+";
+        let report = parse_audio_peak_output(mono, -1.0).unwrap();
+        assert_eq!(report.imbalance_db, None, "one channel has nothing to compare");
+        assert_eq!(report.sample_rate, None, "no timestamp after zero");
     }
 
     #[test]

@@ -53,7 +53,8 @@ pub use analytics::{
     parse_bitrate_packets_json, parse_video_events_stderr,
 };
 pub use analytics::{
-    BITRATE_WINDOW_CHOICES, BitratePacket, automatic_bitrate_window, bitrate_window_choices,
+    AudioChannelLevel, AudioTruePeakResult, BITRATE_WINDOW_CHOICES, BitratePacket,
+    automatic_bitrate_window, bitrate_window_choices,
 };
 pub use analytics::{
     QualityComparison, QualitySourceRange, QualityTiming, VmafModel, canonical_vmaf_model_key,

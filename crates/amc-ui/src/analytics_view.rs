@@ -9,7 +9,7 @@ use amc_core::{
 use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
 use amc_media::{
     AnalyticsError, CancelFlag, LoudnessAudioSelector, MediaBinaries, QualityMetricsSelection,
-    analyze_audio_peaks_with_selector, analyze_audio_phase_with_selector, analyze_bitrate_stream,
+    analyze_audio_peaks_with_options, analyze_audio_phase_with_selector, analyze_bitrate_stream,
     analyze_loudness_with_selector, detect_silence_with_selector, detect_video_events_with_thumbnails,
     extract_frame_png_at, ffmpeg_supports_filter, measure_video_quality_with_selection,
 };
@@ -320,6 +320,12 @@ pub struct AnalyticsView {
     /// Whether the loaded bitrate reports are for the audio stream.
     bitrate_result_is_audio: bool,
     audio_peak_threshold_dbfs: f64,
+    /// Peak markers from the 4× oversampled estimate instead of sample peaks (Swift
+    /// "Estimated true peak").
+    audio_peak_true_peak: bool,
+    audio_peak_tp_threshold: f64,
+    /// Channel RMS difference that counts as imbalanced (Swift default 6 dB).
+    audio_peak_imbalance_threshold: f64,
     audio_peak_result: Option<AudioPeakReport>,
     audio_phase_result: Option<AudioPhaseReport>,
     /// Analyze pickers for Silence, Peaks and Phase.
@@ -428,6 +434,9 @@ impl AnalyticsView {
             bitrate_selected_bucket: None,
             bitrate_result_is_audio: false,
             audio_peak_threshold_dbfs: -0.5,
+            audio_peak_true_peak: false,
+            audio_peak_tp_threshold: -1.0,
+            audio_peak_imbalance_threshold: 6.0,
             audio_peak_result: None,
             audio_phase_result: None,
             silence_audio: AudioTargetPicker::defaults(&[], false),
@@ -1477,6 +1486,7 @@ impl AnalyticsView {
             }
         };
         let peak_th = self.audio_peak_threshold_dbfs;
+        let true_peak_th = self.audio_peak_true_peak.then_some(self.audio_peak_tp_threshold);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         let run_item = self.results_owner();
@@ -1494,7 +1504,7 @@ impl AnalyticsView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    analyze_audio_peaks_with_selector(&ffmpeg, &path, peak_th, &selector, cancel)
+                    analyze_audio_peaks_with_options(&ffmpeg, &path, peak_th, &selector, true_peak_th, cancel)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -2030,6 +2040,223 @@ impl AnalyticsView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Peak marker mode, its threshold, and the channel difference threshold (Swift
+    /// `AudioPeakAnalysisView.settings`).
+    fn render_peak_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme_muted = cx.theme().muted_foreground;
+        let label = |text: &'static str| div().text_xs().text_color(theme_muted).child(text);
+        let true_peak = self.audio_peak_true_peak;
+        let mode_btn = |id: &'static str, text: &'static str, on: bool| {
+            let b = Button::new(id).xsmall().label(text);
+            if on { b.primary() } else { b.ghost() }
+        };
+        let thresholds: Vec<AnyElement> = if true_peak {
+            [3.0f64, 0.0, -1.0, -3.0, -6.0, -12.0, -20.0]
+                .into_iter()
+                .map(|db| {
+                    let active = (self.audio_peak_tp_threshold - db).abs() < 0.05;
+                    let b = Button::new(SharedString::from(format!("an-pktp-{db}")))
+                        .xsmall()
+                        .label(format!("{db:.0} dBTP"));
+                    let b = if active { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.audio_peak_tp_threshold = db;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                })
+                .collect()
+        } else {
+            [0.0f64, -0.5, -1.0, -3.0, -6.0, -12.0, -20.0]
+                .into_iter()
+                .map(|db| {
+                    let active = (self.audio_peak_threshold_dbfs - db).abs() < 0.05;
+                    let b = Button::new(SharedString::from(format!("an-pkth-{db}")))
+                        .xsmall()
+                        .label(format!("{db:.1} dBFS"));
+                    let b = if active { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.audio_peak_threshold_dbfs = db;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                })
+                .collect()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(label("Peak markers:"))
+                    .child(mode_btn("an-pk-sample", "Sample peak", !true_peak).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.audio_peak_true_peak = false;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        mode_btn("an-pk-true", "Estimated true peak", true_peak)
+                            .tooltip("4× oversampled estimate; runs a second pass")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.audio_peak_true_peak = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(label(if true_peak { "True-peak threshold:" } else { "Clip Threshold:" }))
+                    .children(thresholds),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(label("Channel difference threshold:"))
+                    .children([1.0f64, 3.0, 6.0, 10.0, 20.0].into_iter().map(|db| {
+                        let active = (self.audio_peak_imbalance_threshold - db).abs() < 0.05;
+                        let b = Button::new(SharedString::from(format!("an-pkimb-{db}")))
+                            .xsmall()
+                            .label(format!("{db:.0} dB"));
+                        let b = if active { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.audio_peak_imbalance_threshold = db;
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Channel levels table, channel difference verdict, and the peak intervals (Swift
+    /// `AudioPeakAnalysisView.intervalList`).
+    fn render_peak_details(&self, p: &AudioPeakReport, cx: &mut Context<Self>) -> AnyElement {
+        const MAX_ROWS: usize = 25;
+        let theme_muted = cx.theme().muted_foreground;
+        let count = p.channels.len();
+        let tp = p.true_peak.as_ref();
+        let cell = |w: f32, text: String, header: bool| {
+            div()
+                .w(px(w))
+                .flex_shrink_0()
+                .text_xs()
+                .when(header, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(theme_muted))
+                .child(text)
+        };
+        let level = |db: f64, unit: &str| {
+            if db <= -119.9 { format!("−∞ {unit}") } else { format!("{db:.1} {unit}") }
+        };
+        let (intervals, unit) = match tp {
+            Some(t) => (&t.intervals, "dBTP"),
+            None => (&p.clipped_intervals, "dBFS"),
+        };
+        let seek_item = self.selected_item_id;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(count > 0, |el| {
+                el.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Channel levels"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(cell(120.0, "Channel".into(), true))
+                            .child(cell(
+                                130.0,
+                                if tp.is_some() { "Estimated true peak" } else { "Sample peak" }.into(),
+                                true,
+                            ))
+                            .child(cell(130.0, "Whole-track RMS".into(), true)),
+                    )
+                    .children(p.channels.iter().enumerate().map(|(i, ch)| {
+                        let peak = match tp.and_then(|t| t.channel_peaks_dbtp.get(i)) {
+                            Some(db) => level(*db, "dBTP"),
+                            None => level(ch.peak_dbfs, "dBFS"),
+                        };
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(cell(120.0, peak_channel_name(ch.channel, count), false))
+                            .child(cell(130.0, peak, false))
+                            .child(cell(130.0, level(ch.rms_dbfs, "dBFS"), false))
+                    }))
+            })
+            .child(match p.imbalance_db {
+                Some(diff) => {
+                    let over = diff >= self.audio_peak_imbalance_threshold;
+                    div()
+                        .text_xs()
+                        .text_color(if over { Hsla::from(rgb(0xfbbf24)) } else { theme_muted })
+                        .child(format!(
+                            "{} ({:.1} dB)",
+                            if over {
+                                "Channel difference exceeds threshold"
+                            } else {
+                                "Channel difference is within threshold"
+                            },
+                            diff
+                        ))
+                }
+                None => div().text_xs().text_color(theme_muted).child("Channel comparison unavailable"),
+            })
+            .child(div().text_xs().text_color(theme_muted).child(
+                "Channel balance compares unweighted whole-track RMS across all decoded channels. Surround and LFE differences may be intentional.",
+            ))
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(match tp {
+                Some(t) => format!(
+                    "Estimated true-peak intervals (4× oversampled, ≥ {:.0} dBTP): {}",
+                    t.threshold_dbtp,
+                    intervals.len()
+                ),
+                None => format!("Peak intervals (≥ {:.1} dBFS): {}", p.clip_threshold_dbfs, intervals.len()),
+            }))
+            .when(intervals.is_empty(), |el| {
+                el.child(div().text_xs().text_color(theme_muted).child(if tp.is_some() {
+                    "No estimated true peaks meet this threshold."
+                } else {
+                    "No sample peaks meet this threshold."
+                }))
+            })
+            .children(intervals.iter().take(MAX_ROWS).enumerate().map(|(i, iv)| {
+                let start = iv.start_secs;
+                div()
+                    .id(SharedString::from(format!("an-pk-iv-{i}")))
+                    .flex()
+                    .gap_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(item_id) = seek_item {
+                            cx.emit(AnalyticsEvent::SeekPreview { item_id, time_secs: start });
+                        }
+                    }))
+                    .child(cell(160.0, format!("{} – {}", format_duration(iv.start_secs), format_duration(iv.end_secs)), false))
+                    .child(cell(100.0, level(iv.max_peak_dbfs, unit), false))
+            }))
+            .when(intervals.len() > MAX_ROWS, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_muted)
+                        .child(format!("…and {} more", intervals.len() - MAX_ROWS)),
+                )
+            })
+            .into_any_element()
     }
 
     /// "Averaging window" picker: Automatic plus the windows offered for the loaded duration.
@@ -4389,36 +4616,7 @@ impl Render for AnalyticsView {
                                             ),
                                     )
                                     .children(self.render_audio_target_picker(AudioSlot::Peaks, cx))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme_muted)
-                                                    .child("Clip Threshold:"),
-                                            )
-                                            .children(
-                                                [0.0f64, -0.5, -1.0, -3.0, -6.0, -12.0, -20.0]
-                                                    .into_iter()
-                                                    .map(|db| {
-                                                        let active = (self.audio_peak_threshold_dbfs - db).abs() < 0.05;
-                                                        let b = Button::new(SharedString::from(
-                                                            format!("an-pkth-{db}"),
-                                                        ))
-                                                        .xsmall()
-                                                        .label(format!("{db:.1} dBFS"));
-                                                        let b = if active { b.primary() } else { b.ghost() };
-                                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.audio_peak_threshold_dbfs = db;
-                                                            cx.notify();
-                                                        }))
-                                                    }),
-                                            ),
-                                    )
+                                    .child(self.render_peak_controls(cx))
                                     .when_some(self.audio_peak_result.clone(), |el, p| {
                                         let peak_bars = downsample_audio_peak_bars_timed(&p, 64);
                                         let sel_for_peak = self.selected_item_id;
@@ -4466,6 +4664,21 @@ impl Render for AnalyticsView {
                                                     }),
                                                     cx,
                                                 ))
+                                                .when_some(p.true_peak.clone(), |row, tp| {
+                                                    let over = !tp.intervals.is_empty();
+                                                    row.child(self.metric_tile(
+                                                        "Est. True Peak",
+                                                        format!("{:.2} dBTP", tp.max_dbtp),
+                                                        format!(
+                                                            "{} intervals >= {:.0} dBTP ({} kHz)",
+                                                            tp.intervals.len(),
+                                                            tp.threshold_dbtp,
+                                                            tp.measurement_sample_rate / 1000
+                                                        ),
+                                                        Some(if over { rgb(0xf87171) } else { rgb(0x86efac) }),
+                                                        cx,
+                                                    ))
+                                                })
                                                 .when_some(p.channel_balance_db, |row, bal| {
                                                     let sub = match (p.left_rms_dbfs, p.right_rms_dbfs) {
                                                         (Some(l), Some(r)) => {
@@ -4531,6 +4744,7 @@ impl Render for AnalyticsView {
                                                     )),
                                             )
                                         })
+                                        .child(self.render_peak_details(&p, cx))
                                     }),
                             )
                             .child(
@@ -5678,6 +5892,19 @@ fn downsample_phase_bars_timed(samples: &[(f64, f64)], max_bars: usize) -> Vec<(
         .collect()
 }
 
+/// Channel name in a peak report: Left/Right for two channels, 5.1 roles for six, otherwise
+/// "Channel N" (1-based).
+fn peak_channel_name(channel: usize, count: usize) -> String {
+    const STEREO: [&str; 2] = ["Left", "Right"];
+    const SURROUND: [&str; 6] = ["Left", "Right", "Center", "LFE", "Left surround", "Right surround"];
+    let named = match count {
+        2 => STEREO.get(channel.wrapping_sub(1)).copied(),
+        6 => SURROUND.get(channel.wrapping_sub(1)).copied(),
+        _ => None,
+    };
+    named.map_or_else(|| format!("Channel {channel}"), str::to_string)
+}
+
 /// " (A1 + A2)" for running labels, or nothing for the default audio stream.
 fn audio_target_suffix(selector: &LoudnessAudioSelector) -> String {
     if matches!(selector, LoudnessAudioSelector::Default) {
@@ -5736,6 +5963,17 @@ mod tests {
         // With fewer mono tracks than roles, the rest repeat the first (invalid until changed).
         let p = AudioTargetPicker::defaults(&[Some(1), Some(1)], false);
         assert_eq!(p.mono, [0, 1, 0, 0, 0, 0]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn peak_channel_names_follow_layout() {
+        assert_eq!(peak_channel_name(1, 2), "Left");
+        assert_eq!(peak_channel_name(2, 2), "Right");
+        assert_eq!(peak_channel_name(4, 6), "LFE");
+        assert_eq!(peak_channel_name(6, 6), "Right surround");
+        assert_eq!(peak_channel_name(1, 1), "Channel 1");
+        assert_eq!(peak_channel_name(3, 8), "Channel 3");
+        assert_eq!(peak_channel_name(0, 2), "Channel 0");
     }
 
     #[::core::prelude::v1::test]
