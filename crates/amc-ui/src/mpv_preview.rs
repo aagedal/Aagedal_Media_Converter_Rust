@@ -1817,7 +1817,12 @@ impl MpvPreviewView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    trim.start,
+                    trim.end,
+                    self.known_duration(),
+                );
             }
         }
 
@@ -2021,7 +2026,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                trim.start,
+                trim.end,
+                self.known_duration(),
+            );
         }
         cx.notify();
     }
@@ -2042,7 +2052,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
         }
     }
 
@@ -2488,7 +2503,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                trim.start,
+                trim.end,
+                self.known_duration(),
+            );
         }
         cx.emit(MpvPreviewEvent::TrimChanged { item_id, trim });
         cx.notify();
@@ -2519,7 +2539,12 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, snapped.start, snapped.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                snapped.start,
+                snapped.end,
+                self.known_duration(),
+            );
         }
         cx.emit(MpvPreviewEvent::TrimChanged {
             item_id,

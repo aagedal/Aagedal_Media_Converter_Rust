@@ -959,7 +959,12 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
         }
     }
 
@@ -1143,7 +1148,12 @@ impl FullscreenPlayerView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    self.trim.start,
+                    self.trim.end,
+                    self.known_duration(),
+                );
             }
         }
         self
@@ -1158,7 +1168,12 @@ impl FullscreenPlayerView {
                 && let Ok(mut guard) = player.lock()
             {
                 let _ = guard.load_file_at(&self.path, Some(secs));
-                let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    self.trim.start,
+                    self.trim.end,
+                    self.known_duration(),
+                );
             }
         }
         self
@@ -1491,7 +1506,12 @@ impl FullscreenPlayerView {
             let _ = guard.load_file_at(&self.path, self.trim.start);
             let _ = guard.set_audio_track(None);
             let _ = guard.set_subtitle_track(None);
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
             let eff_adj = self.adjustments.clone().unwrap_or_default();
             guard.apply_media_adjustments(&eff_adj);
         }
@@ -1520,7 +1540,12 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
+            let _ = guard.set_playback_loop(
+                self.loop_enabled,
+                self.trim.start,
+                self.trim.end,
+                self.known_duration(),
+            );
         }
         if let Some(cb) = &self.on_trim_changed {
             cb(self.item_id, self.trim.clone());
