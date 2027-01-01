@@ -6,7 +6,7 @@ Audit date: 2027-01-01. Six area audits compared the Swift sources control by co
 
 Sizes: **S** < 50 lines, **M** 50–200, **L** > 200. Status: `[ ]` open, `[x]` done, `[~]` partly done (what's left is noted), `[-]` out of scope or deliberately different.
 
-Progress: sections B–F were worked through on the branch `t3/swiftui-feature-ux-parity` (2027-01-01). Unit tests, build and clippy pass; most items haven't been tried by hand in the GUI yet, and the macOS-only items (D18, D19) haven't been compiled on macOS.
+Progress: sections A–F were worked through on the branch `t3/swiftui-feature-ux-parity` (2027-01-01). Unit tests, build and clippy pass; most items haven't been tried by hand in the GUI yet, and the macOS-only items (D18, D19) haven't been compiled on macOS.
 
 Out of scope for the Rust port, with no Linux equivalent worth building: App Intents, Sparkle auto-install, Liquid Glass, Apple Vision OCR, Parakeet (MLX/CoreML), security-scoped bookmarks, virtual displays.
 
@@ -14,15 +14,15 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
 ## A. Analysis, history, statistics, metadata
 
-- [ ] **A1 VMAF model setting is broken; v1.0.16 models missing.** `4k`/`phone` go straight into `model=version=4k` (`amc-media/src/analytics.rs:449-466`), which is not a valid libvmaf model, so the whole quality run fails. `default` falls back to v0.6.1. Swift has v1.0.16 default/phone/4K plus HFR variants, v0.6.1 and neg (`Logic/Analytics/AnalyticsModels.swift:451-500`). For v1 it converts both inputs to 10-bit and sets `cambi.enc_bitdepth` (`AnalyticsService.swift:611-640`). **M**
-- [ ] **A2 Quality comparison ignores the trim.** Both inputs start at PTS 0 (`amc-media/src/analytics.rs:409`), so trimmed encodes are scored against the wrong source frames. Swift trims the source to the encode's range (`AnalyticsSourceRange`, `AnalyticsModels.swift:125-145`), adds timing warnings for duration, fps and frame-count mismatches (`:257-278`), and shows a comparison summary. **M**
-- [ ] **A3 Running one extra metric replaces the earlier results** (`analytics_view.rs:609`). Swift's "Additional Metrics" Run and Run All add to the existing results (`AnalyticsResultsView.swift:771-820`). **S**
-- [ ] **A4 Silence, Peaks and Phase can't pick a track, mono pair or 5.1 group.** Swift pickers: `SilenceAnalysisView.swift:188`, `AudioPeakAnalysisView.swift:203`, `AudioPhaseAnalysisView.swift:199`. The Rust runners take no selector; `LoudnessAudioSelector` exists but only loudness has it. **M**
-- [ ] **A5 Loudness analyzes only the default stream.** Swift has analysis cards per track, mono pair or 5.1, a Report picker, and a Presentation/Integrated/True peak grid (`AnalyticsResultsView.swift:179-214, 291, 304`). **L**
-- [ ] **A6 Black/scene-cut times and EDLs start at 00:00:00:00** instead of the source start timecode (`VideoEventAnalysisView.swift:148, 447-453`; `VideoEventExport.swift:119-131`). **S–M**
-- [ ] **A7 Scene-cut thumbnails missing** (`VideoEventAnalysisView.swift:246, 359-366`). **M**
-- [ ] **A8 Bitrate compare stretches a trimmed encode across the source length** (`analytics_view.rs:2920-2935`). Swift plots both files on one seconds axis, has a per-file table (Average/Peak/Lowest/Keyframe interval/Size), and changes the averaging window without rescanning (`BitrateAnalysisView.swift:234, 264, 280-300`). **S–M**
-- [ ] **A9 Metadata comparison table:**
+- [x] **A1 VMAF model setting is broken; v1.0.16 models missing.** `4k`/`phone` go straight into `model=version=4k` (`amc-media/src/analytics.rs:449-466`), which is not a valid libvmaf model, so the whole quality run fails. `default` falls back to v0.6.1. Swift has v1.0.16 default/phone/4K plus HFR variants, v0.6.1 and neg (`Logic/Analytics/AnalyticsModels.swift:451-500`). For v1 it converts both inputs to 10-bit and sets `cambi.enc_bitdepth` (`AnalyticsService.swift:611-640`). **M**
+- [x] **A2 Quality comparison ignores the trim.** Both inputs start at PTS 0 (`amc-media/src/analytics.rs:409`), so trimmed encodes are scored against the wrong source frames. Swift trims the source to the encode's range (`AnalyticsSourceRange`, `AnalyticsModels.swift:125-145`), adds timing warnings for duration, fps and frame-count mismatches (`:257-278`), and shows a comparison summary. **M**
+- [x] **A3 Running one extra metric replaces the earlier results** (`analytics_view.rs:609`). Swift's "Additional Metrics" Run and Run All add to the existing results (`AnalyticsResultsView.swift:771-820`). **S**
+- [x] **A4 Silence, Peaks and Phase can't pick a track, mono pair or 5.1 group.** Swift pickers: `SilenceAnalysisView.swift:188`, `AudioPeakAnalysisView.swift:203`, `AudioPhaseAnalysisView.swift:199`. The Rust runners take no selector; `LoudnessAudioSelector` exists but only loudness has it. **M**
+- [x] **A5 Loudness analyzes only the default stream.** Swift has analysis cards per track, mono pair or 5.1, a Report picker, and a Presentation/Integrated/True peak grid (`AnalyticsResultsView.swift:179-214, 291, 304`). **L**
+- [x] **A6 Black/scene-cut times and EDLs start at 00:00:00:00** instead of the source start timecode (`VideoEventAnalysisView.swift:148, 447-453`; `VideoEventExport.swift:119-131`). **S–M**
+- [x] **A7 Scene-cut thumbnails missing** (`VideoEventAnalysisView.swift:246, 359-366`). **M**
+- [x] **A8 Bitrate compare stretches a trimmed encode across the source length** (`analytics_view.rs:2920-2935`). Swift plots both files on one seconds axis, has a per-file table (Average/Peak/Lowest/Keyframe interval/Size), and changes the averaging window without rescanning (`BitrateAnalysisView.swift:234, 264, 280-300`). **S–M**
+- [x] **A9 Metadata comparison table:**
   - values are truncated, not wrapped;
   - there's no "Copy Value from <file>";
   - rows aren't striped;
@@ -30,16 +30,18 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   - streams have no per-stream header rows with summaries like "AAC · 2 ch · NOR".
 
   Swift: `ComparisonMetadataView.swift:380, 406, 447-470`; `MetadataTable.swift:148, 210, 329-340`. **M**
-- [ ] **A10 History entries have no group name** (shown in the row, searchable: `EncodeHistoryOverlay.swift:104, 287`). **S**
-- [ ] **A11 Statistics period isn't remembered.** Swift default is Month (`StatisticsSettingsView.swift:35`). **S**
-- [ ] **A12 Metadata file cards have no thumbnail** (`ComparisonMetadataView.swift:312`). **S**
-- [ ] **A13 Peaks:** no estimated true-peak (4× oversampled) marker mode, no per-channel levels table, no channel-difference threshold (`AudioPeakAnalysisView.swift:248, 268, 281-300`). **M–L**
-- [ ] **A14 Loudness has no "Audio levels over time" chart** (sample peak + RMS in 100 ms windows; `AnalyticsResultsView.swift:647-672`). **M**
-- [ ] **A15 Auto-analytics results aren't kept on the queue item.** Switching clips wipes results and cancels running jobs (`analytics_view.rs:312-390`). **M**
+- [x] **A10 History entries have no group name** (shown in the row, searchable: `EncodeHistoryOverlay.swift:104, 287`). **S**
+- [x] **A11 Statistics period isn't remembered.** Swift default is Month (`StatisticsSettingsView.swift:35`). **S**
+- [x] **A12 Metadata file cards have no thumbnail** (`ComparisonMetadataView.swift:312`). **S**
+- [x] **A13 Peaks:** no estimated true-peak (4× oversampled) marker mode, no per-channel levels table, no channel-difference threshold (`AudioPeakAnalysisView.swift:248, 268, 281-300`). **M–L**
+- [x] **A14 Loudness has no "Audio levels over time" chart** (sample peak + RMS in 100 ms windows; `AnalyticsResultsView.swift:647-672`). **M**
+- [x] **A15 Auto-analytics results aren't kept on the queue item.** Switching clips wipes results and cancels running jobs (`analytics_view.rs:312-390`). **M**
 - [ ] **A16 Quality inspection has no in-place A/B player.** Clicking a point leaves for the Queue page. There's no bitrate overlay under the quality chart and no XPSNR timeline (`AnalyticsResultsView.swift:992-1230`). **L**
-- [ ] **A17 Per-analysis JSON exports don't follow Swift's versioned schemas** (`AnalyticsExporter.swift`; `docs/audio-*-report-format.md` in the Swift repo). **M**
-- [ ] **A18 Phase scope (mid/side goniometer) missing** (`AudioPhaseAnalysisView.swift:300-340`). **M**
-- [ ] **A19 Metadata field coverage:**
+- [~] **A17 Per-analysis JSON exports don't follow Swift's versioned schemas** (`AnalyticsExporter.swift`; `docs/audio-*-report-format.md` in the Swift repo). **M**
+
+  Status: Loudness, Silence and Peaks export Swift's versioned JSON. **Left:** Phase, whose Rust analysis has no per-window energy sums to fill the schema.
+- [x] **A18 Phase scope (mid/side goniometer) missing** (`AudioPhaseAnalysisView.swift:300-340`). **M**
+- [~] **A19 Metadata field coverage:**
   - Source URL, FS date-modified fallback, one timecode row per source;
   - Broadcast Service, Live Photo ID, Warnings;
   - chroma subsampling and location, closed captions;
@@ -48,6 +50,8 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   - language names.
 
   Swift: `MetadataTable.swift`. **M–L**
+
+  Status: Chroma subsampling and location, closed captions, subtitle SDH and language names are done. Closed captions only show when FFmpeg reports them without `-analyze_frames`. **Left:** Source URL, date-modified fallback, one timecode row per source, Broadcast Service, Live Photo ID, Warnings, MXF channel label and soundfield group.
 - [ ] **A20 C2PA details are thin.** Missing: signer certificate issuer and expiry, signing time, ingredients, AI training/mining, CAWG identity, redactions, edit history, signed thumbnails (`Logic/Metadata/C2PADetails.swift:273-300`). **L**
 - [ ] **A21 Metadata is a page, not a window that follows the selection** (`MetadataWindowController.swift`). **L**
 - [ ] **A22 Statistics can't open in their own window.** Reports are HTML instead of PDF (`StatisticsSettingsView.swift`, `AnalysisReportExportView.swift`). **L**
@@ -71,9 +75,7 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   - Ratios should use the display aspect ratio.
 
   Swift: `CropModels.swift:141-149`, `CropControlsView.swift`. **M**
-- [~] **B7 Loop is a single global setting and on by default.** Swift saves it per item, off by default. An untrimmed clip loops the whole file, and fullscreen Auto Next doesn't advance past a looping item. **S–M**
-
-  Status: Per-item flag, off by default, with Auto Next and untrimmed looping fixed. **Left:** restore the flag with the last session.
+- [x] **B7 Loop is a single global setting and on by default.** Swift saves it per item, off by default. An untrimmed clip loops the whole file, and fullscreen Auto Next doesn't advance past a looping item. **S–M**
 - [x] **B8 No audio-only handling.** Swift shows a black viewport and disables screenshot and crop (`PreviewPlayerContent.swift:88-92`, `PreviewTrimControls.swift:255, 282`). **S–M**
 - [x] **B9 Typed timecode jumps parse differently.** Swift's frames mode treats "N" as a frame number and "+N"/"−N" as frame steps; "+..N" also steps by frames; "." separates fields; source TC is subtracted only in SRC mode (`PreviewTrimControls.swift:567-746`). **S**
 - [x] **B10 Image-sequence fps list lacks 12, 15, 48 and 59.94.** **S**
