@@ -37,11 +37,11 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **A14 Loudness has no "Audio levels over time" chart** (sample peak + RMS in 100 ms windows; `AnalyticsResultsView.swift:647-672`). **M**
 - [x] **A15 Auto-analytics results aren't kept on the queue item.** Switching clips wipes results and cancels running jobs (`analytics_view.rs:312-390`). **M**
 - [ ] **A16 Quality inspection has no in-place A/B player.** Clicking a point leaves for the Queue page. There's no bitrate overlay under the quality chart and no XPSNR timeline (`AnalyticsResultsView.swift:992-1230`). **L**
-- [~] **A17 Per-analysis JSON exports don't follow Swift's versioned schemas** (`AnalyticsExporter.swift`; `docs/audio-*-report-format.md` in the Swift repo). **M**
+- [x] **A17 Per-analysis JSON exports don't follow Swift's versioned schemas** (`AnalyticsExporter.swift`; `docs/audio-*-report-format.md` in the Swift repo). **M**
 
-  Status: Loudness, Silence and Peaks export Swift's versioned JSON. **Left:** Phase, whose Rust analysis has no per-window energy sums to fill the schema.
+  Status: All done. Phase now keeps 4,800-frame energy windows from its sample pass and exports `<file>_audio_phase.json` in Swift's schema 1. Differences: window times start at the first decoded sample, not the file timeline's audio offset; the windows aren't kept in saved reports, so a restored result has to be measured again before export; reports over 100,000 windows can be viewed but not exported.
 - [x] **A18 Phase scope (mid/side goniometer) missing** (`AudioPhaseAnalysisView.swift:300-340`). **M**
-- [~] **A19 Metadata field coverage:**
+- [x] **A19 Metadata field coverage:**
   - Source URL, FS date-modified fallback, one timecode row per source;
   - Broadcast Service, Live Photo ID, Warnings;
   - chroma subsampling and location, closed captions;
@@ -51,8 +51,8 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   Swift: `MetadataTable.swift`. **M–L**
 
-  Status: Chroma subsampling and location, closed captions, subtitle SDH and language names are done. Closed captions only show when FFmpeg reports them without `-analyze_frames`. **Left:** Source URL, date-modified fallback, one timecode row per source, Broadcast Service, Live Photo ID, Warnings, MXF channel label and soundfield group.
-- [ ] **A20 C2PA details are thin.** Missing: signer certificate issuer and expiry, signing time, ingredients, AI training/mining, CAWG identity, redactions, edit history, signed thumbnails (`Logic/Metadata/C2PADetails.swift:273-300`). **L**
+  Status: All done. Closed captions only show when FFmpeg reports them without `-analyze_frames`. Timecode sources are QuickTime tmcd, XMP start/alternate, MXF material/file package (as FFmpeg reports them) and Sony NRT; QuickTime user data and RED R3D timecodes aren't read. Warnings are the lines ffprobe prints while probing. MXF channel labels are linked through the Primer Pack and each descriptor's SubDescriptors, and checked against a bmx-labelled file.
+- [x] **A20 C2PA details are thin.** Missing: signer certificate issuer and expiry, signing time, ingredients, AI training/mining, CAWG identity, redactions, edit history, signed thumbnails (`Logic/Metadata/C2PADetails.swift:273-300`). **L** — The parser reads the leaf certificate, the RFC 3161 time, and the ingredient, training-mining, CAWG identity, CreativeWork/IPTC and thumbnail assertions. The metadata view, compare table, text copy and HTML report show Swift's 20 rows in Swift's order, with the signed thumbnails and Swift's three verification links. "Generative AI" now means only Swift's three source types. Dates use the app's `YYYY-MM-DD HH:MM` local format, not Swift's medium date style.
 - [ ] **A21 Metadata is a page, not a window that follows the selection** (`MetadataWindowController.swift`). **L**
 - [ ] **A22 Statistics can't open in their own window.** Reports are HTML instead of PDF (`StatisticsSettingsView.swift`, `AnalysisReportExportView.swift`). **L**
 
@@ -88,12 +88,12 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   Swift: `PreviewTrimControls.swift:163-176`, `TrimTimelineView.swift:1451-1560`. **M**
 - [x] **B12 Main-row In/Out jump buttons with timecodes;** "Generating waveform…" and "No thumbnails" placeholders (`PreviewTrimControls.swift:183-241`, `TrimTimelineView.swift:753, 859`). **S**
-- [~] **B13 Waveform drawing:** needs an RMS core, yellow clipping caps with gain applied, channel lane labels and a progressive draw-in. Also, "Lin" is actually sqrt (`TrimTimelineView.swift:1599-1666, 885-898`). **L**
+- [x] **B13 Waveform drawing:** needs an RMS core, yellow clipping caps with gain applied, channel lane labels and a progressive draw-in. Also, "Lin" is actually sqrt (`TrimTimelineView.swift:1599-1666, 885-898`). **L**
 
-  Status: Lane labels, clipping caps and a truly linear Lin scale are done. **Left:** RMS core and progressive draw-in.
-- [~] **B14 Audio meter has no per-channel peak/RMS dBFS readouts** and no "Playback β" decoded-level mode (`AudioMeterView.swift:542-570`). **S / M–L**
+  Status: Done. The trim timeline now draws Swift's vector waveform instead of an FFmpeg `showwavespic` PNG. `amc_core::waveform_envelope` ports `WaveformEnvelope` (the peak and mean-square pyramid), `StreamingWaveformEnvelope` and the `AMCPEAK2` cache. `decode_waveform_envelopes` decodes the stream once, at 48 kHz, and hands over snapshots. Each lane is painted as a pink peak band with a lighter RMS core, and yellow caps mark columns that clip after gain. The part still decoding is dimmed with a spinner. Gain and Lin/Log changes only repaint. The stitching (Merge Clips) timeline draws the same envelope, all channels merged, over each clip's trimmed range (Swift `StitchingClipWaveform`). Before, it stretched the whole file across the block. The fullscreen player's waveform is a Rust extra and still uses a PNG.
+- [x] **B14 Audio meter has no per-channel peak/RMS dBFS readouts** and no "Playback β" decoded-level mode (`AudioMeterView.swift:542-570`). **S / M–L**
 
-  Status: Per-channel peak/RMS readouts are done. **Left:** the "Playback β" decoded-level mode.
+  Status: Per-channel peak/RMS readouts are done. The "Playback β" mode is deliberately left out. It needs the `amc-meter-history` lavfi option from Swift's patched MPVKit, which timestamps each reading so it can be shown when the playhead reaches it. Stock libmpv rejects that option, and Swift itself then reports the meter as unavailable (`MPVPlayer.swift:87-100`). Without the history, mpv's `af-metadata` readings run seconds ahead of the audio you hear.
 - [x] **B15 Audio routing can't drag-reorder output tracks** (multi-select, insertion line) and has no ⌘↑/⌘↓ (`AudioRoutingView.swift:480-495, 658-726`). **M**
 - [x] **B16 Trim timeline layout:** should be a 72 px filmstrip stacked above a 66 px waveform, not a 52 px overlay; audio-only clips get a full-height waveform (`TrimTimelineView.swift:155-158, 560-585`). **M**
 - [ ] **B17 Inline clip preview player in the download sheet** (`ClipPreviewView.swift`: Space, I/O, ⌥I/⌥O, arrows). **L**
@@ -151,19 +151,30 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   **S**
 - [x] **D10 Recursive encoding can't take an exact number** (Swift: 2–100 dialog, row button; `VideoFileCellView.swift:1745`). **S**
-- [~] **D11 Groups and single clips can't share one interleaved queue order.** Arrow navigation order is also reversed relative to the display (`VideoQueueTableView.swift:209, 727-762`). **L**
+- [x] **D11 Groups and single clips can't share one interleaved queue order.** Arrow navigation order is also reversed relative to the display (`VideoQueueTableView.swift:209, 727-762`). **L**
 
-  Status: Arrow navigation now follows the displayed order. **Left:** one interleaved order for groups and single clips.
+  Status: Done. The queue keeps one order for single clips and groups (Swift `queueOrder`). New clips and groups go to the end. A group can be dragged onto a clip, onto another group, or onto the end zone. Clips dragged between rows land next to the target, even past groups. Cmd+↑/↓ moves the selected clips past single clips and whole groups alike. The order is used by:
+  - arrow keys, Shift-click ranges, scroll-to-row and the fullscreen playlist;
+  - undo and redo;
+  - the saved last session. Older snapshots without an order restore with groups first, as before.
+
+  Start works through the queue in that order: each merge group, per-clip group or single clip runs where it sits, instead of all groups before all single clips. Merge Clips puts its `_merge` group where the first merged clip was. Rust-specific: Ungroup (menu, group card or Delete Group's "Ungroup Instead") puts the clips where the group was, can be undone, and is refused while the group is encoding; Swift has no Ungroup action.
 - [x] **D12 Queue drag & drop:** should carry the whole selection, let a grouped clip be dragged out, and clear the clip's preset when it's dropped into a group (`VideoQueueTableView.swift:639-762`). **M**
 - [x] **D13 No queue-level Merge Clips toggle (⌥M)** with a compatibility reason tooltip; Rust opens the Merge page instead. Decided 2027-01-01: build Swift's toolbar toggle and match its look and behaviour; ⌥M toggles it. The Merge page stays reachable from the Tools menu. **M–L**
 
   Status: one difference from Swift. At Start, the clips are moved into a visible `<first clip>_merge` Encoding Group, which is then encoded. Swift merges them without creating a group.
-- [ ] **D14 Agent/MCP jobs don't appear in the queue** (`ContentView.swift:2425-2575`). **L**
+- [x] **D14 Agent/MCP jobs don't appear in the queue** (`ContentView.swift:2425-2575`). **L**
+
+  Status: Done. Conversions started by an agent (`submit_conversion` and `convert_media`) show as queue rows after the queue's own rows. Each row has an Agent tag, the source name, a status chip, a progress bar with speed and ETA, and the output path or error. It offers Cancel while running, and Reveal and Remove when finished. The rows follow the queue's status filter and search. Like Swift, running jobs and jobs that finished since a minute before launch are shown. The MCP server runs in its own process, so the app polls its `mcp_jobs.json` once a second. The server now saves progress about once a second and the Running state, and `convert_media` calls are recorded too. Cancel works by creating `mcp_job_cancels/<job id>`, which the server checks every 250 ms. Rust-specific: agent jobs don't drive the toolbar's Start/Stop or the overall progress bar, because they run outside the app's conversion engine. The MCP unit tests now write their jobs under `target/` instead of the real config folder.
 - [x] **D15 Launcher progress** (Unity `LauncherEntry` D-Bus; Swift Dock progress). Platform-equivalent. **S–M**
 
   Status: Unity `LauncherEntry` over D-Bus, with `--talk-name=com.canonical.Unity` in the Flatpak manifest. macOS Dock progress isn't built.
-- [ ] **D16 Settings changed on another machine aren't picked up live,** and there's no toast. **M**
-- [ ] **D17 Dropping a URL or text onto the queue doesn't start a download.** **M**
+- [x] **D16 Settings changed on another machine aren't picked up live,** and there's no toast. **M**
+
+  Status: Done. Sync snapshots now record the machine that wrote them. While the app runs, the sync file is checked every 3 s. A snapshot from another machine is applied through the Settings view, keeping local paths and the sync configuration and backing up the current settings first. A "Settings updated from <machine>" notice then shows at the top for 4 s. Swift watches the folder instead of polling. Polling also works on network and FUSE sync folders.
+- [-] **D17 Dropping a URL or text onto the queue doesn't start a download.** **M**
+
+  Not a gap. Swift registers `.url`/`.plainText` drops, but `importProviders` keeps only `url.isFileURL` (`VideoFileListView.swift`), so web links are ignored there too. GPUI also discards non-file drops on Linux.
 - [x] **D18 macOS menu** lacks New Encoding Group, Validate DCP, Export/Import Settings and Show Metadata, and shows no shortcuts. **S**
 - [x] **D19 macOS: closing the main window loses the queue.** Swift hides the window instead. **S–M**
 
@@ -172,7 +183,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **E1 H.264, H.265 and AV1 share one set of options.** Changing the H.265 CRF also changes H.264 and AV1 (`settings_view/presets.rs:1027`, `amc-core/src/preset.rs:1934-1940`). Swift stores each codec separately (`PresetSettingsView.swift:805-1240`). **M–L**
 - [x] **E2 A stray waveform "Custom Hex Colors" row** appears in TV AVC-Intra, Animated Still and DCP details (`settings_view/presets.rs:2182, 2792, 3571`). **S**
 - [x] **E3 Agent Access help text says an empty folder list is "Unrestricted",** but the policy denies everything (`settings_view/tools_agent.rs:555`, `amc-mcp/src/policy.rs:146`). **S**
-- [ ] **E4 Per-preset "Export matte sidecar when alpha would be lost" doesn't exist** (`PresetSettingsView.swift:208, 2310-2340`). **L**
+- [x] **E4 Per-preset "Export matte sidecar when alpha would be lost" doesn't exist** (`PresetSettingsView.swift:208, 2310-2340`). **L**
+
+  Status: Done for source alpha. The toggle appears for the same presets as in Swift. When the source has alpha and the export drops it, a second FFmpeg pass writes `<output>_matte.<ext>`. It reuses the main command's inputs, trim, encoder settings and video filters, adds `alphaextract` before any hardware upload, and leaves out audio and subtitles. If the matte pass fails, the export still succeeds, with a warning. Swift's waveform fill + matte case doesn't apply: a transparent Waveform Video always exports ProRes 4444 with alpha here.
 - [x] **E5 DCP options missing:** scaling mode (Fit letterbox / Fill crop) and Keep JP2 images (`PresetSettingsView.swift:523, 534`). **M**
 - [x] **E6 IMF options missing:**
   - resolution, frame rate, J2K colour, bitrate, scaling;
@@ -183,22 +196,28 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **E7 Audio Only preset:** no bitrate picker, and no MP4 codec choice between AAC and PCM 16/24/32 (`PresetSettingsView.swift:739-800`). **S–M**
 - [ ] **E8 Settings pane contents are English-only.** `tr()` is used only for tab names (`settings_view/*.rs`). **L**
 - [ ] **E9 No transcription engine picker and no Nemotron / NeMo Speech path** (`TranscriptionSettingsView.swift:15-150`). Parakeet is out of scope. **L**
-- [ ] **E10 No word-timing aligner catalog:** per-language wav2vec2 downloads, 8/16-bit precision, Install from File (`WhisperSettingsView.swift:659-730`). **M–L**
+- [~] **E10 No word-timing aligner catalog:** per-language wav2vec2 downloads, 8/16-bit precision, Install from File (`WhisperSettingsView.swift:659-730`). **M–L**
+
+  Status: Done apart from the 8-bit choice. Settings › Transcription lists Swift's nine aligners under "wav2vec2 Alignment", with the same ids and languages: Norwegian Bokmål and Nynorsk, Swedish, English, German, Spanish, French, Italian and Portuguese. Each row has a license link, size, Download with progress and Cancel, Ready, and Delete, plus "Install from Folder…". Downloads come from HuggingFace at pinned revisions, and each model's weights are checked against a SHA-256. For the jonatasgrosman models the pin is the safetensors PR commit, because `main` only has `pytorch_model.bin`. Transcription picks the aligner for the transcript's language: English when translating, else the chosen language, else the one whisper.cpp or Python Whisper reports detecting. Languages without an aligner fall back to a model folder the user chose, as before. Rust-specific:
+  - The models are the HuggingFace F32 originals. The large ones are about 1.26 GB each (Swift's 8-bit Core ML archives are about 272 MB), and there is no 8/16-bit picker.
+  - Install takes a folder of HuggingFace files instead of Swift's zip archive, and only accepts weights whose checksum is in the catalog.
 - [ ] **E11 No speaker-diarization model download,** and the automatic pipeline never assigns speakers (`SpeakerDiarizer.swift`, `amc-media/src/transcription.rs:797-812`). **L**
-- [ ] **E12 Managed tools lack:**
+- [x] **E12 Managed tools lack:**
   - auto-update;
   - a Version picker keeping the last 3 installed, where pinning pauses updates;
   - a yt-dlp-rs status row.
 
   Swift: `ManagedToolVersionControls.swift`. **M–L**
-- [~] **E13 Waveform settings lack:**
+
+  Status: Done. yt-dlp, Deno and yt-dlp-rs download into `versions/<tool>/<version>/`, with `<managed dir>/<tool>` linked to the active version. Older plain-file downloads move into that layout. Releases come from the GitHub API, and each download is checked against the published SHA-256 and its `--version` output. Settings › Downloads has "Update automatically" per tool, a Version row (Newest, the downloaded versions, and the bundled yt-dlp-rs), and Swift's note that automatic updates pause while a version is pinned. It also has a yt-dlp-rs row with status, Download/Update and Override. The scheduler runs 45 s after launch and then hourly. It checks each tool at most once a day and waits for running web downloads to finish before switching. The last 3 downloads are kept. Pins and last-check times stay on each machine; the auto-update toggles sync. Rust-specific: with "Prefer yt-dlp-rs" on and no copy found, the scheduler installs yt-dlp-rs, since Swift always bundles one.
+- [x] **E13 Waveform settings lack:**
   - Frequency distribution (Log/Mel/Linear);
   - a free aspect ratio × short edge;
   - a custom hex input for the foreground gradient.
 
   Swift: `WaveformSettingsView.swift:201-275`. **M**
 
-  Status: Aspect ratio × short edge and the foreground hex input are done. **Left:** frequency distribution (Log/Mel/Linear).
+  Status: All done. Distribution (Logarithmic / Mel Scale / Linear, default Mel like Swift) sits in Audio Waveform and Presets › Waveform Video, and applies to native waveform videos and the trim player's spectrum. The band choices now match Swift's 16/24/32/48/64.
 - [x] **E14 Shortcut presets lack:**
   - active-preset tracking with a "Modified" badge;
   - Save, Save As, Rename, Revert to Saved;
@@ -206,11 +225,13 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   - a Category filter.
 
   Swift: `ShortcutsSettingsView.swift:108-178, 370`. **M**
-- [ ] **E15 Upload passwords are stored in plaintext in settings.toml.** Platform-equivalent fix: Secret Service via `keyring`. **M**
-- [x] **E16 FileZilla import has no per-site selection sheet** (`FileZillaImportSheet.swift`). **S–M**
-- [~] **E17 Screen Capture settings** have no Output Folder section (Reveal/Change/Reset) and no "Hide app window" (`ScreenCaptureSettingsView.swift:88-128`). **S**
+- [x] **E15 Upload passwords are stored in plaintext in settings.toml.** Platform-equivalent fix: Secret Service via `keyring`. **M**
 
-  Status: Output Folder section is done. **Left:** "Hide app window".
+  Status: On Linux, upload passwords and S3 secret keys live in the desktop keyring (Secret Service, or the secret portal inside Flatpak) through `oo7`, which GPUI already uses. settings.toml keeps a `secrets_in_keyring` marker per profile instead. Plaintext secrets move into the keyring at launch. Each write is read back before the plaintext is dropped. Edits on the Upload page or in Settings are saved after 750 ms of quiet. Removing a profile deletes its secrets. The headless CLI (auto-upload) and MCP (`upload_rclone`) read the keyring too. If the keyring is locked or missing, secrets stay in plaintext as before, and the move is retried at the next launch. macOS and Windows still store them in plaintext.
+- [x] **E16 FileZilla import has no per-site selection sheet** (`FileZillaImportSheet.swift`). **S–M**
+- [-] **E17 Screen Capture settings** have no Output Folder section (Reveal/Change/Reset) and no "Hide app window" (`ScreenCaptureSettingsView.swift:88-128`). **S**
+
+  Status: Output Folder section is done. "Hide app window" isn't built: Swift excludes the app from ScreenCaptureKit's content filter, and none of the Linux recorders (gpu-screen-recorder, wl-screenrec, wf-recorder, x11grab) can leave one application's windows out.
 - [x] **E18 Old-encode cleanup** should live under General › Output Location with 1/3/7/14/31 days, an error label and Retry (`GeneralSettingsView.swift:159-196`). **S**
 - [x] **E19 "Show in file manager" buttons are missing** for the output folder, preview cache, screenshot folder (plus Reset) and download folder. **S**
 - [x] **E20 Settings window:** no sidebar collapse and no ⌃1…0 / ⌃A / ⌃K tab shortcuts (`SettingsView.swift:758-845`). **S**
@@ -236,30 +257,26 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **F14 Scheduled recordings can't be edited;** there's no "Stops at HH:MM" and no suggested start after the last entry (`CaptureControlPanelView.swift:1051-1136`, `ScheduledCaptureQueue.swift:115-121`). **M**
 - [x] **F15 No recording status or controls outside the Capture page** (title-bar pill with elapsed time, Stop, Extend; Swift menu-bar item). **M**
 - [x] **F16 No region aspect-ratio lock** (16:9, 9:16, 1:1, 3:2, 2:3, 4:3, 3:4) (`CaptureControlPanelView.swift:829-873`). **M**
-- [ ] **F17 No system-audio or microphone level meters in capture** (`CaptureModeView.swift:285-302`). **M**
+- [x] **F17 No system-audio or microphone level meters in capture** (`CaptureModeView.swift:285-302`). **M**
+
+  Status: Done. The Capture page shows L/R sample-peak meters for System Audio and Microphone, using Swift's -50…0 dB scale and green, yellow and red gradient. The levels come from a `parec` recorder, or from FFmpeg's PulseAudio input when `parec` is missing, at 50 ms readings. A source is metered only while it's enabled, so the microphone isn't opened unless it will be recorded, and a source that's off is dimmed. The meters stop when the page isn't shown. The meters are horizontal, to fit the Rust form layout; Swift's sit as two tall bars beside the preview.
 - [ ] **F18 No multi-display recording.** Platform-equivalent. **L**
-- [ ] **F19 No per-app audio exclusion.** Platform-equivalent: gpu-screen-recorder `app-inverse:`. **M**
+- [x] **F19 No per-app audio exclusion.** Platform-equivalent: gpu-screen-recorder `app-inverse:`. **M**
+
+  Status: Done, for sound only. With GPU Screen Recorder, the Capture page shows an "Exclude Sound" row that lists the apps playing sound (`--list-application-audio`) and the apps already excluded, with Refresh and Clear All. The choice is saved as `CaptureSettings.excluded_audio_apps`. The system audio track then records `app-inverse:a|app-inverse:b`, meaning every app except those, instead of the output device. The microphone stays its own track. Other backends show a warning that they record all system audio. Swift's picker also hides those apps' windows; that isn't possible here (see E17). The System Audio level meter still follows the output device, so it includes the excluded apps.
 
 ## Follow-ups found while reviewing the parity work
 
 These are smaller problems that reviewers noticed and that weren't fixed on the parity branch.
 
-- **Trim player:**
-  - Pressing O in the moment while a clip loads sets Out near 0 and clears In, because mpv reports the playhead at 0 until the clip is loaded.
-  - Turning loudness normalization on or off in the Inspector doesn't update an already open trim view.
-  - A retried mpv load doesn't restore the loop.
-  - A volume change in the Inspector moves the volume line, but the waveform isn't redrawn at the new scale until it is next extracted.
-- **P2 import:**
-  - A P2 drop waiting behind another preparation is kept only in memory. If the app quits first, those watch-folder files are lost.
-  - The launch cache prune could race a P2 drop made at launch that reuses an old rewrap. Swift protects in-flight keys.
-- **Stream Copy merges of MPEG-TS/MTS with B-frames:** a trim at the start can lose up to a GOP of video, so video starts after audio. The concat demuxer seeks TS by DTS, but `inpoint` is the keyframe's PTS. This predates the parity work. MKV and MOV cut exactly. Fix: write the keyframe DTS as `inpoint` for TS inputs, or remux trimmed TS clips first.
-- **Group editor:** saving from a group editor that was left open still overwrites trims changed on the group's clips in the queue since the editor loaded them. Only added and removed clips are reconciled.
-- **Downloads:** if yt-dlp is missing when a playlist starts, the first entry starts the install, and the other entries fail at once.
-- **Presets and export:**
-  - Custom presets whose `-c:a copy` is switched to AAC (for example, for loudness) use the shared audio bitrate, which only the VP9 pane sets.
-  - If writing the DCP manifests fails, the MXF files are left behind.
 - **Shortcuts:** the Alt+click row actions may be taken by window managers that move windows with Alt+drag (Xfce, Openbox, KDE Plasma 5).
-- **Launcher:** when quit-on-complete fires, the app quits without clearing the launcher progress. Docks normally clear it when the app exits.
 - **Untested platforms:**
   - The Windows local-time code, used for scheduling and date patterns, has only been type-checked.
   - The macOS-only items (D18, D19) haven't been compiled on macOS.
+- **Trim player:** pressing Space, J/K/L, a frame step or slow shuttle while a clip is still loading copies mpv's placeholder playhead of 0 into the view (`self.state = guard.state()` in `mpv_preview.rs` and `fullscreen_player.rs`). I/O pressed after that marks 0. These calls need the same rule as the poll loop: keep the current position until mpv reports one.
+- **Possible issues, not confirmed:**
+  - P2 files still being prepared come back into the main queue when the session is restored. That happens even if they were dropped on a group or came from a watch folder, which also loses its auto-convert.
+  - The empty-state Restore button checks whether files exist on every frame, which can stall on a hung network mount.
+  - Remuxed MPEG-TS merge segments need extra disk space that the space check doesn't count.
+  - `clear_before_quit` doesn't wait when a hide is queued but not yet delivered.
+  - Concat group merges with a custom preset still use the shared audio bitrate.

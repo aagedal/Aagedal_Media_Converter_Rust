@@ -1,4 +1,5 @@
 use super::*;
+use amc_core::queue_order::QueueEntry;
 
 impl ConverterAppView {
     pub(super) fn apply_default_item_flags(&mut self, item: &mut QueueItem) {
@@ -98,28 +99,38 @@ impl ConverterAppView {
     /// Shift-click ranges and Select All follow this order.
     pub(super) fn visible_queue_item_ids(&self) -> Vec<QueueItemId> {
         let mut out: Vec<QueueItemId> = Vec::new();
-        for g in &self.groups {
-            if g.is_expanded
-                && self.queue_filter.matches(g.effective_status())
-                && self.group_matches_queue_search(g)
-            {
-                for child in &g.items {
-                    if self.queue_filter.matches(child.status)
-                        && self.item_matches_queue_search(child)
+        for entry in self.queue_entries() {
+            match entry {
+                QueueEntry::Group(gid) => {
+                    let Some(g) = self.groups.iter().find(|g| g.id == gid) else {
+                        continue;
+                    };
+                    if g.is_expanded
+                        && self.queue_filter.matches(g.effective_status())
+                        && self.group_matches_queue_search(g)
                     {
-                        out.push(child.id);
+                        out.extend(
+                            g.items
+                                .iter()
+                                .filter(|c| {
+                                    self.queue_filter.matches(c.status)
+                                        && self.item_matches_queue_search(c)
+                                })
+                                .map(|c| c.id),
+                        );
+                    }
+                }
+                QueueEntry::Item(id) => {
+                    if self.items.iter().any(|i| {
+                        i.id == id
+                            && self.queue_filter.matches(i.status)
+                            && self.item_matches_queue_search(i)
+                    }) {
+                        out.push(id);
                     }
                 }
             }
         }
-        out.extend(
-            self.items
-                .iter()
-                .filter(|i| {
-                    self.queue_filter.matches(i.status) && self.item_matches_queue_search(i)
-                })
-                .map(|i| i.id),
-        );
         out
     }
 
@@ -218,7 +229,7 @@ impl ConverterAppView {
 
     /// Moves currently selected top-level queue item(s) one position up or down (`Cmd/Ctrl+Up/Down`).
     pub(super) fn move_selected_items_in_queue(&mut self, move_up: bool, cx: &mut Context<Self>) {
-        if self.is_converting || self.items.len() < 2 {
+        if self.is_converting || self.items.is_empty() {
             return;
         }
         let mut selected = self.selected_item_ids.clone();
@@ -230,57 +241,64 @@ impl ConverterAppView {
         if selected.is_empty() {
             return;
         }
-        // Check if any move is possible before pushing an undo snapshot
-        let can_move = if move_up {
-            (1..self.items.len())
-                .any(|i| selected.contains(&self.items[i].id) && !selected.contains(&self.items[i - 1].id))
-        } else {
-            (0..self.items.len() - 1)
-                .any(|i| selected.contains(&self.items[i].id) && !selected.contains(&self.items[i + 1].id))
-        };
-        if !can_move {
+        // Rows move past single clips and whole groups alike (Swift `queueOrder`).
+        let is_selected =
+            |entry: &QueueEntry| matches!(entry, QueueEntry::Item(id) if selected.contains(id));
+        let mut order = self.queue_entries();
+        if !Self::reorder_selected_items_by_step(&mut order, is_selected, move_up) {
             return;
         }
         self.push_queue_undo_snapshot();
-        if Self::reorder_selected_items_by_step(
-            &mut self.items,
-            |item| selected.contains(&item.id),
-            move_up,
-        ) {
-            self.queue_sort = QueueSortMode::Manual;
-            self.persist_last_session();
-            let focus_target = self
-                .selected_item_id
-                .filter(|id| selected.contains(id))
-                .or_else(|| {
-                    self.items
-                        .iter()
-                        .find(|i| selected.contains(&i.id))
-                        .map(|i| i.id)
-                });
-            if let Some(id) = focus_target {
-                self.scroll_queue_to_item(id);
-            }
-            cx.notify();
+        self.apply_queue_order(order);
+        self.queue_sort = QueueSortMode::Manual;
+        self.persist_last_session();
+        let focus_target = self
+            .selected_item_id
+            .filter(|id| selected.contains(id))
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .find(|i| selected.contains(&i.id))
+                    .map(|i| i.id)
+            });
+        if let Some(id) = focus_target {
+            self.scroll_queue_to_item(id);
         }
+        cx.notify();
     }
 
     /// Scrolls `queue-scroll-pane` so `target_id` (or its parent group card) is visible.
     pub(super) fn scroll_queue_to_item(&self, target_id: QueueItemId) {
         let mut child_idx = usize::from(self.selected_item_ids.len() >= 2);
-        for g in &self.groups {
-            if self.queue_filter.matches(g.effective_status()) && self.group_matches_queue_search(g)
-            {
-                if g.items.iter().any(|it| it.id == target_id) {
-                    self.queue_scroll_handle.scroll_to_item(child_idx);
-                    return;
-                }
-                child_idx += 1;
-            }
-        }
-        for item in &self.items {
-            if self.queue_filter.matches(item.status) && self.item_matches_queue_search(item) {
-                if item.id == target_id {
+        for entry in self.queue_entries() {
+            let (shown, holds_target) = match entry {
+                QueueEntry::Group(gid) => self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .map(|g| {
+                        (
+                            self.queue_filter.matches(g.effective_status())
+                                && self.group_matches_queue_search(g),
+                            g.items.iter().any(|it| it.id == target_id),
+                        )
+                    })
+                    .unwrap_or((false, false)),
+                QueueEntry::Item(id) => self
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| {
+                        (
+                            self.queue_filter.matches(i.status)
+                                && self.item_matches_queue_search(i),
+                            id == target_id,
+                        )
+                    })
+                    .unwrap_or((false, false)),
+            };
+            if shown {
+                if holds_target {
                     self.queue_scroll_handle.scroll_to_item(child_idx);
                     return;
                 }
@@ -507,17 +525,31 @@ impl ConverterAppView {
         }
     }
 
+    /// Every clip id in queue order, grouped clips where their group sits.
+    pub(super) fn clip_ids_in_queue_order(&self) -> Vec<QueueItemId> {
+        self.queue_entries()
+            .into_iter()
+            .flat_map(|entry| match entry {
+                QueueEntry::Item(id) => vec![id],
+                QueueEntry::Group(gid) => self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .map(|g| g.items.iter().map(|i| i.id).collect())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
     /// Swift queue drag: dragging a clip that is part of a multi-selection
-    /// carries the whole selection, in queue order (groups first, as shown).
+    /// carries the whole selection, in queue order.
     pub(super) fn dragged_queue_item_ids(&self, dragged: QueueItemId) -> Vec<QueueItemId> {
         let selection = self.selected_queue_item_ids();
         if selection.len() < 2 || !selection.contains(&dragged) {
             return vec![dragged];
         }
-        self.groups
-            .iter()
-            .flat_map(|g| g.items.iter().map(|i| i.id))
-            .chain(self.items.iter().map(|i| i.id))
+        self.clip_ids_in_queue_order()
+            .into_iter()
             .filter(|id| selection.contains(id))
             .collect()
     }
@@ -540,7 +572,7 @@ impl ConverterAppView {
             return;
         }
         let ids = self.dragged_queue_item_ids(dragged);
-        let snapshot = (self.items.clone(), self.groups.clone());
+        let snapshot = self.queue_undo_state();
         let mut moved =
             take_dragged_queue_items(&mut self.items, &mut self.groups, &ids, Some(gid));
         if moved.is_empty() {
@@ -581,24 +613,15 @@ impl ConverterAppView {
         if target.is_some_and(|t| ids.contains(&t)) {
             return;
         }
-        let target_pos = match target {
-            Some(t) => match self.items.iter().position(|i| i.id == t) {
-                Some(pos) => Some(pos),
-                None => return,
-            },
-            None => None,
-        };
-        // Like the single-card reorder: a block coming from above the target
-        // lands after it, anything else lands before it.
-        let first_from = ids
-            .iter()
-            .filter_map(|id| self.items.iter().position(|i| i.id == *id))
-            .min();
-        let after = matches!((first_from, target_pos), (Some(f), Some(t)) if f < t);
+        if target.is_some_and(|t| !self.items.iter().any(|i| i.id == t)) {
+            return;
+        }
         let moves_out_of_groups = ids
             .iter()
             .any(|id| !self.items.iter().any(|i| i.id == *id));
-        let snapshot = (self.items.clone(), self.groups.clone());
+        let snapshot = self.queue_undo_state();
+        // Work out the landing side while the dragged rows are still in place.
+        let order = self.queue_entries();
         let moved = take_dragged_queue_items(&mut self.items, &mut self.groups, &ids, None);
         if moved.is_empty() {
             return;
@@ -606,12 +629,9 @@ impl ConverterAppView {
         if moves_out_of_groups && !self.is_converting {
             self.push_queue_undo_state(snapshot);
         }
-        let insert_at = match target.and_then(|t| self.items.iter().position(|i| i.id == t)) {
-            Some(pos) if after => pos + 1,
-            Some(pos) => pos,
-            None => self.items.len(),
-        };
-        self.items.splice(insert_at..insert_at, moved);
+        let moving: Vec<QueueEntry> = moved.iter().map(|i| QueueEntry::Item(i.id)).collect();
+        self.items.extend(moved);
+        self.move_queue_rows(order, &moving, target.map(QueueEntry::Item));
         self.persist_last_session();
         cx.notify();
     }
@@ -929,11 +949,16 @@ impl ConverterAppView {
     }
 
     pub(super) fn push_queue_undo_snapshot(&mut self) {
-        self.push_queue_undo_state((self.items.clone(), self.groups.clone()));
+        let state = self.queue_undo_state();
+        self.push_queue_undo_state(state);
+    }
+
+    fn queue_undo_state(&self) -> QueueUndoState {
+        (self.items.clone(), self.groups.clone(), self.queue_entries())
     }
 
     /// Records a queue state taken earlier (e.g. before a drag moved clips).
-    fn push_queue_undo_state(&mut self, state: (Vec<QueueItem>, Vec<EncodingGroup>)) {
+    fn push_queue_undo_state(&mut self, state: QueueUndoState) {
         self.queue_undo_stack.push(state);
         if self.queue_undo_stack.len() > 20 {
             self.queue_undo_stack.remove(0);
@@ -986,13 +1011,14 @@ impl ConverterAppView {
         if self.is_converting {
             return;
         }
-        let Some((prev_items, prev_groups)) = self.queue_undo_stack.pop() else {
+        let Some((prev_items, prev_groups, prev_order)) = self.queue_undo_stack.pop() else {
             return;
         };
-        self.queue_redo_stack
-            .push((self.items.clone(), self.groups.clone()));
+        let current = self.queue_undo_state();
+        self.queue_redo_stack.push(current);
         self.items = prev_items;
         self.groups = prev_groups;
+        self.queue_order = prev_order;
         self.selected_item_ids
             .retain(|id| self.items.iter().any(|i| i.id == *id));
         if self
@@ -1023,13 +1049,14 @@ impl ConverterAppView {
         if self.is_converting {
             return;
         }
-        let Some((next_items, next_groups)) = self.queue_redo_stack.pop() else {
+        let Some((next_items, next_groups, next_order)) = self.queue_redo_stack.pop() else {
             return;
         };
-        self.queue_undo_stack
-            .push((self.items.clone(), self.groups.clone()));
+        let current = self.queue_undo_state();
+        self.queue_undo_stack.push(current);
         self.items = next_items;
         self.groups = next_groups;
+        self.queue_order = next_order;
         self.selected_item_ids
             .retain(|id| self.items.iter().any(|i| i.id == *id));
         if self
@@ -1122,6 +1149,7 @@ impl ConverterAppView {
                     pv.sync_adjustments(adj.as_ref());
                 });
             }
+            self.sync_trim_view_loudness(cx);
             self.persist_last_session();
             self.status_notice = Some(format!("Pasted clip settings to {applied} clip(s)."));
             cx.notify();
@@ -1661,6 +1689,7 @@ impl ConverterAppView {
         if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
             self.resolve_p2_drop(
                 plan,
+                expanded_paths,
                 move |this, resolved, cx| {
                     let mut by_path: HashMap<PathBuf, (Option<amc_core::ImageSequenceImport>, Option<String>)> =
                         expanded.into_iter().map(|(p, seq, stem)| (p, (seq, stem))).collect();
@@ -1780,9 +1809,13 @@ impl ConverterAppView {
     /// shots in place of their card files, to `finish`. Problems show in the failure capsule.
     /// One drop is prepared at a time; a drop made meanwhile (ordinary files and all) waits
     /// for its turn, so nothing is lost, not even watch-folder files the scanner has marked.
+    ///
+    /// `sources` are the drop's files; until they're added they're saved with the session,
+    /// so watch-folder files aren't lost if the app quits first.
     fn resolve_p2_drop(
         &mut self,
         plan: amc_media::camera_card::P2DropPlan,
+        sources: Vec<PathBuf>,
         finish: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -1795,14 +1828,26 @@ impl ConverterAppView {
         if self.p2_import_cancel.is_some() {
             self.p2_pending_drops.push_back(PendingP2Drop {
                 plan,
+                sources,
                 finish: Box::new(finish),
             });
+            self.persist_last_session();
             self.status_notice =
                 Some("These P2 clips will be prepared when the ones in progress are done.".into());
             cx.notify();
             return;
         }
-        self.start_p2_preparation(plan, Box::new(finish), cx);
+        self.start_p2_preparation(plan, sources, Box::new(finish), cx);
+    }
+
+    /// The dropped files of P2 drops being prepared or waiting to be, which aren't in the
+    /// queue yet.
+    pub(super) fn unprepared_p2_drop_paths(&self) -> Vec<PathBuf> {
+        self.p2_in_flight_sources
+            .iter()
+            .chain(self.p2_pending_drops.iter().flat_map(|drop| drop.sources.iter()))
+            .cloned()
+            .collect()
     }
 
     /// The P2 overlay's Cancel: stops the preparation in progress (shots it finished and the
@@ -1812,7 +1857,10 @@ impl ConverterAppView {
             flag.store(true, Ordering::Relaxed);
         }
         self.p2_import_progress = None;
+        // What the cancelled preparation finished is still added; the rest was let go.
+        self.p2_in_flight_sources.clear();
         self.start_next_p2_drop(cx);
+        self.persist_last_session();
         cx.notify();
     }
 
@@ -1820,13 +1868,14 @@ impl ConverterAppView {
         if self.p2_import_cancel.is_none()
             && let Some(next) = self.p2_pending_drops.pop_front()
         {
-            self.start_p2_preparation(next.plan, next.finish, cx);
+            self.start_p2_preparation(next.plan, next.sources, next.finish, cx);
         }
     }
 
     fn start_p2_preparation(
         &mut self,
         plan: amc_media::camera_card::P2DropPlan,
+        sources: Vec<PathBuf>,
         finish: P2DropFinish,
         cx: &mut Context<Self>,
     ) {
@@ -1838,6 +1887,8 @@ impl ConverterAppView {
         let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
         self.p2_import_cancel = Some(cancel.clone());
         self.p2_import_progress = Some((0.0, "Preparing P2 clips…".into()));
+        self.p2_in_flight_sources = sources;
+        self.persist_last_session();
         cx.notify();
         let binaries = self.binaries.clone();
         let cache_dir = crate::camera_card_view::CameraCardImportView::p2_cache_dir();
@@ -1908,6 +1959,8 @@ impl ConverterAppView {
                 if current {
                     view.p2_import_progress = None;
                     view.p2_import_cancel = None;
+                    // `finish` adds them and saves the session without them.
+                    view.p2_in_flight_sources.clear();
                 }
                 if current || !notes.is_empty() {
                     view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
@@ -1916,6 +1969,7 @@ impl ConverterAppView {
                 if current {
                     view.start_next_p2_drop(cx);
                 }
+                view.persist_last_session();
             });
         })
         .detach();
@@ -2107,6 +2161,7 @@ impl ConverterAppView {
         if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
             self.resolve_p2_drop(
                 plan,
+                expanded_paths,
                 move |this, resolved, cx| {
                     let mut by_path: HashMap<PathBuf, amc_media::camera_card::DroppedMediaEntry> =
                         expanded.into_iter().map(|e| (e.path.clone(), e)).collect();
@@ -2860,6 +2915,7 @@ type P2DropFinish = Box<dyn FnOnce(&mut ConverterAppView, Vec<PathBuf>, &mut Con
 /// A P2 drop waiting for the preparation in progress to end (see `resolve_p2_drop`).
 pub(super) struct PendingP2Drop {
     plan: amc_media::camera_card::P2DropPlan,
+    sources: Vec<PathBuf>,
     finish: P2DropFinish,
 }
 

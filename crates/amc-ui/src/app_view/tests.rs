@@ -203,3 +203,31 @@ fn forwarded_preset_overrides_new_clips_while_encoding() {
     // Encoding with no clips added: `select_preset` refuses and explains.
     assert_eq!(forwarded_preset_target(Some(ProRes), H264, true, false), ForwardedPreset::Queue(ProRes));
 }
+
+#[::core::prelude::v1::test]
+fn restoring_a_session_rebuilds_its_queue_order() {
+    use amc_core::queue_order::{QueueEntry, SavedQueueSlot};
+    let existing = QueueEntry::Item(uuid::Uuid::new_v4());
+    let (a, b, g) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    // Saved: clip 1, group 0, clip 0 (clip 2 was missing on disk and not restored).
+    let saved = [
+        SavedQueueSlot::Item(1),
+        SavedQueueSlot::Group(0),
+        SavedQueueSlot::Item(2),
+        SavedQueueSlot::Item(0),
+    ];
+    assert_eq!(
+        restored_queue_order(vec![existing], &saved, &[(0, a), (1, b)], &[(0, g)]),
+        vec![
+            existing,
+            QueueEntry::Item(b),
+            QueueEntry::Group(g),
+            QueueEntry::Item(a),
+        ]
+    );
+    // Older snapshots have no order: groups first, as the queue used to show them.
+    assert_eq!(
+        restored_queue_order(Vec::new(), &[], &[(0, a)], &[(0, g)]),
+        vec![QueueEntry::Group(g), QueueEntry::Item(a)]
+    );
+}

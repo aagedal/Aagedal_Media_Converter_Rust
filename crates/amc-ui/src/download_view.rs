@@ -788,11 +788,38 @@ impl DownloadView {
         queued
     }
 
+    fn has_web_downloader(&self) -> bool {
+        self.binaries.yt_dlp.is_some() || self.binaries.yt_dlp_rs.is_some()
+    }
+
+    /// After a yt-dlp/Deno install: starts the playlist entries that waited for it, or fails
+    /// them with the install's error.
+    fn finish_tools_install_for_playlist(&mut self, error: Option<&str>, cx: &mut Context<Self>) {
+        match error {
+            None => self.pump_playlist_queue(cx),
+            Some(err) => {
+                let msg = format!("Auto-download of yt-dlp/Deno failed: {err}");
+                for entry in std::mem::take(&mut self.pending_playlist_queue) {
+                    cx.emit(DownloadEvent::Failed {
+                        job_id: entry.placeholder_id,
+                        error: msg.clone(),
+                        existing_path: None,
+                    });
+                }
+            }
+        }
+    }
+
     fn pump_playlist_queue(&mut self, cx: &mut Context<Self>) {
         const MAX_CONCURRENT_PLAYLIST_DOWNLOADS: usize = 2;
         while self.active_count() < MAX_CONCURRENT_PLAYLIST_DOWNLOADS
             && !self.pending_playlist_queue.is_empty()
         {
+            // While yt-dlp is being downloaded the rest wait; the install resumes or fails
+            // them (`finish_tools_install_for_playlist`).
+            if self.is_installing_tools && !self.has_web_downloader() {
+                break;
+            }
             // An entry that cannot start fails its row and the loop moves on to the next one
             // (no job was added, so the active count is unchanged).
             let entry = self.pending_playlist_queue.remove(0);
@@ -911,9 +938,11 @@ impl DownloadView {
                                         view.notice =
                                             Some("yt-dlp & Deno are installed and ready.".into());
                                         cx.emit(DownloadEvent::BinariesUpdated);
+                                        view.finish_tools_install_for_playlist(None, cx);
                                     }
                                     Err(err) => {
                                         view.notice = Some(format!("Tool install failed: {err}"));
+                                        view.finish_tools_install_for_playlist(Some(&err), cx);
                                     }
                                 }
                                 cx.notify();
@@ -927,6 +956,10 @@ impl DownloadView {
                                 view.is_installing_tools = false;
                                 view.tool_install_cancel = None;
                                 view.notice = Some("Tool install stopped unexpectedly.".into());
+                                view.finish_tools_install_for_playlist(
+                                    Some("the install stopped unexpectedly"),
+                                    cx,
+                                );
                                 cx.notify();
                             });
                             finished = true;
@@ -973,10 +1006,12 @@ impl DownloadView {
                                 view.binaries.deno = deno_path;
                             }
                             cx.emit(DownloadEvent::BinariesUpdated);
+                            view.finish_tools_install_for_playlist(None, cx);
                             view.inspect_url_from_input(cx);
                         }
                         Err(err) => {
                             view.notice = Some(format!("Auto-download of yt-dlp/Deno failed: {err}"));
+                            view.finish_tools_install_for_playlist(Some(&err.to_string()), cx);
                             cx.notify();
                         }
                     }
@@ -1328,8 +1363,10 @@ impl DownloadView {
                                 hint_thumbnail_url,
                                 cx,
                             );
+                            view.finish_tools_install_for_playlist(None, cx);
                         }
                         Err(err) => {
+                            view.finish_tools_install_for_playlist(Some(&err.to_string()), cx);
                             let msg = format!("Auto-download of yt-dlp/Deno failed: {err}");
                             view.notice = Some(msg.clone());
                             if let Some(sid) = scheduled_id {

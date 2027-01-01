@@ -19,6 +19,7 @@ pub(super) fn reset_waveform_options(opts: &mut amc_core::PresetOptions) {
     opts.waveform_opacity = d.waveform_opacity;
     opts.waveform_fps = d.waveform_fps;
     opts.waveform_bands = d.waveform_bands;
+    opts.waveform_frequency_distribution = d.waveform_frequency_distribution;
     opts.waveform_normalize = d.waveform_normalize;
 }
 
@@ -88,6 +89,7 @@ impl SettingsView {
             height: ph,
             fps: opts.waveform_fps.clamp(15, 60),
             band_count: opts.waveform_bands.clamp(8, 128),
+            frequency_distribution: opts.waveform_frequency_distribution,
             normalize: opts.waveform_normalize,
             foreground: Rgb::new(fg_r, fg_g, fg_b),
             foreground_gradient_end: opts
@@ -515,7 +517,7 @@ impl SettingsView {
                 ))
                 .child(self.pill_row(
                     "Frequency Bands",
-                    [16usize, 32, 64, 96, 128]
+                    [16usize, 24, 32, 48, 64]
                         .into_iter()
                         .map(|bands| {
                             let b = Button::new(SharedString::from(format!("aw-wfb-{bands}")))
@@ -529,6 +531,32 @@ impl SettingsView {
                             b.on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.preset_options.waveform_bands = bands;
                                 this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Distribution",
+                    amc_core::FrequencyDistribution::ALL
+                        .into_iter()
+                        .map(|dist| {
+                            let b = Button::new(SharedString::from(format!("aw-wfdist-{dist:?}")))
+                                .xsmall()
+                                .label(dist.label())
+                                .tooltip(
+                                    "How frequency ranges are mapped to bands. Mel Scale matches \
+                                     human hearing perception.",
+                                );
+                            let b = if opts.waveform_frequency_distribution == dist {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_frequency_distribution = dist;
                                 this.commit(cx);
                             }))
                             .into_any_element()

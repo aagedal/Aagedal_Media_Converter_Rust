@@ -28,6 +28,8 @@ impl SettingsView {
     }
 
     pub(super) fn refresh_versions(&mut self, cx: &mut Context<Self>) {
+        self.refresh_managed_tools(cx);
+        self.refresh_word_aligners(cx);
         let bins = self.binaries.clone();
         let settings_snap = self.settings.clone();
         cx.spawn(async move |this, cx| {

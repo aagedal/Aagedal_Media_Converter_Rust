@@ -96,6 +96,33 @@ fn injects_loudnorm_and_promotes_audio_copy() {
 }
 
 #[test]
+fn custom_preset_audio_copy_promotes_at_a_fixed_bitrate() {
+    // Custom presets have no audio bitrate setting, so the shared (VP9 pane) value is ignored.
+    let mut opts = PresetOptions {
+        audio_bitrate: crate::preset::AudioBitrate::K128,
+        ..Default::default()
+    };
+    opts.custom_slots[0].ffmpeg_args = "-c:v libx264 -c:a copy".into();
+    let loud = LoudnessConfig::for_target(crate::loudness::LoudnessTarget::EbuR128);
+    let cmd = FfmpegCommandBuilder::build_with_loudness(
+        Path::new("/tmp/in.mov"),
+        Path::new("/tmp/out.mp4"),
+        ExportPreset::Custom1,
+        &opts,
+        &TrimPlan::default(),
+        None,
+        None,
+        Some(&loud),
+        None,
+        None,
+        Some(10.0),
+    )
+    .unwrap();
+    assert!(cmd.args.windows(2).any(|w| w == ["-c:a", "aac"]), "{:?}", cmd.args);
+    assert!(cmd.args.windows(2).any(|w| w == ["-b:a", "256k"]), "{:?}", cmd.args);
+}
+
+#[test]
 fn vaapi_command_initializes_device_and_hwupload_after_subtitles() {
     let opts = web_codec_opts(|c| c.hardware_accel = HardwareAccel::Vaapi);
     let mut sub = SubtitleAttachment::new(PathBuf::from("/tmp/sub.srt"));

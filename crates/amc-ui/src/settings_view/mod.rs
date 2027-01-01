@@ -1,9 +1,11 @@
 mod general;
+mod managed_tools;
 mod presets;
 mod shortcuts;
 mod tools_agent;
 mod transcription;
 mod waveform;
+mod word_aligners;
 mod workflows;
 
 use crate::design;
@@ -507,6 +509,9 @@ impl SettingsTab {
                 "Frame Rate",
                 "Opacity",
                 "Frequency Bands",
+                "Distribution",
+                "frequency distribution",
+                "mel scale",
                 "Trim Player Waveform",
                 "Reset Waveform Defaults",
             ],
@@ -865,8 +870,10 @@ pub struct SettingsView {
     whisper_dl_cancel: Option<CancelFlag>,
     whisper_dl_error: Option<String>,
     confirm_delete_all_whisper: bool,
+    word_aligners: word_aligners::WordAlignerState,
     // Managed tool auto-download state (`yt-dlp` / `deno`)
     tool_dl_active: Option<ManagedTool>,
+    managed_tool_snapshots: std::collections::HashMap<ManagedTool, amc_media::ManagedToolSnapshot>,
     tool_dl_status: Option<String>,
     tool_dl_cancel: Option<CancelFlag>,
     tool_dl_error: Option<String>,
@@ -1677,7 +1684,9 @@ impl SettingsView {
             whisper_dl_cancel: None,
             whisper_dl_error: None,
             confirm_delete_all_whisper: false,
+            word_aligners: Default::default(),
             tool_dl_active: None,
+            managed_tool_snapshots: Default::default(),
             tool_dl_status: None,
             tool_dl_cancel: None,
             tool_dl_error: None,
@@ -2182,13 +2191,13 @@ impl SettingsView {
     fn commit(&mut self, cx: &mut Context<Self>) {
         if self.settings.settings_sync_enabled
             && let Some(sync_folder) = self.settings.settings_sync_folder.clone()
-            && let Ok(json) = self.settings.export_snapshot_json()
+            && let Ok(json) = self.settings.export_sync_snapshot_json()
         {
             cx.background_executor()
                 .spawn(async move {
                     let _ = std::fs::create_dir_all(&sync_folder);
                     let _ = amc_core::atomic_write_string(
-                        &sync_folder.join("aagedal-media-converter-settings.json"),
+                        &sync_folder.join(amc_core::SETTINGS_SYNC_FILE_NAME),
                         &json,
                     );
                 })
@@ -2196,6 +2205,24 @@ impl SettingsView {
         }
         cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
         cx.notify();
+    }
+
+    /// Takes where upload secrets live, and secrets loaded from the keyring.
+    pub fn merge_upload_keyring_state(&mut self, rclone: &amc_core::RcloneConfig, cx: &mut Context<Self>) {
+        let before = self.settings.rclone.secret_fingerprint();
+        self.settings.rclone.merge_keyring_state_from(rclone);
+        // Only refill the inputs when the keyring supplied a secret, not mid-typing.
+        if self.settings.rclone.secret_fingerprint() != before {
+            self.pending_sync_inputs = true;
+            cx.notify();
+        }
+    }
+
+    /// Takes settings another machine synced. They aren't written back to the sync folder.
+    pub fn apply_synced_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
+        self.settings = settings;
+        self.pending_sync_inputs = true;
+        self.commit_and_redetect(cx);
     }
 
     fn commit_and_redetect(&mut self, cx: &mut Context<Self>) {

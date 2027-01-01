@@ -85,16 +85,26 @@ fn main() {
 
         // Reload settings per request so GUI changes to `mcp_enabled` or
         // `mcp_approved_folders` take effect immediately without restarting.
-        let settings = AppSettings::load();
+        let mut settings = AppSettings::load();
         let binaries = MediaBinaries::discover_from_settings(&settings);
+        let tool_name = req
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str);
+        // Upload secrets live in the desktop keyring; only an upload needs them.
+        if req.get("method").and_then(Value::as_str) == Some("tools/call")
+            && tool_name == Some("upload_rclone")
+        {
+            for (profile, err) in amc_media::hydrate_upload_secrets(&mut settings.rclone) {
+                eprintln!("Upload profile {profile}: couldn't read its secret from the keyring: {err}");
+            }
+        }
 
         // Dispatch potentially long-running `tools/call` requests on worker threads so
         // `ping`, `get_job`, `list_jobs`, and `cancel_job` stay responsive during long waits.
         let is_blocking_tool = req.get("method").and_then(Value::as_str) == Some("tools/call")
             && !matches!(
-                req.get("params")
-                    .and_then(|p| p.get("name"))
-                    .and_then(Value::as_str),
+                tool_name,
                 Some("get_job" | "list_jobs" | "cancel_job" | "get_app_status" | "get_settings")
             );
         if is_blocking_tool {

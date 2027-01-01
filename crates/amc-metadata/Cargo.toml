@@ -8,6 +8,7 @@ description = "Pure-Rust media metadata engine (Rust port of SwiftMediaMetadata)
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

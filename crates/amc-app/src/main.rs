@@ -714,7 +714,13 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
     if launch.scene_optimize {
         return run_headless_scene_batch(launch);
     }
-    let settings = AppSettings::load();
+    let mut settings = AppSettings::load();
+    // Upload secrets live in the desktop keyring; only auto-upload needs them.
+    if settings.rclone.auto_upload_converted {
+        for (profile, err) in amc_media::hydrate_upload_secrets(&mut settings.rclone) {
+            eprintln!("Warning: upload profile {profile}: couldn't read its secret from the keyring: {err}");
+        }
+    }
     let binaries = MediaBinaries::discover_from_settings(&settings);
     let Some(ffmpeg) = binaries.ffmpeg.as_deref() else {
         eprintln!("Error: ffmpeg binary not found. Install FFmpeg or configure its path in Settings.");

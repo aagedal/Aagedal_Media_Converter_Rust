@@ -1617,22 +1617,33 @@ pub struct GroupTimelineSave {
     pub reset_item_ids: Vec<QueueItemId>,
 }
 
+/// A group clip's trims as the Timeline Editor loaded (or last saved) it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedClipTrims {
+    /// The timeline's trim, after any Stream Copy keyframe alignment.
+    pub editor: TrimPlan,
+    /// The queue item's trim, which alignment leaves alone.
+    pub queue: TrimPlan,
+}
+
 /// Fits a Timeline Editor save to queue changes made since the editor loaded the group.
 ///
-/// `loaded_ids` are the group's clip ids the editor started from and `taken_ids` the ids
-/// used outside the group. Editor clips the queue has since moved out of the group (or
-/// removed), pieces split from them, and clips whose id is now used elsewhere are left
-/// out, so a save never brings a moved clip back or duplicates an id. Group items the
-/// editor never saw (added in the queue meanwhile) are kept after the editor's clips.
-/// Markers are re-anchored to the clips that remain.
+/// `loaded` holds the group's clips the editor started from, with their trims, and
+/// `taken_ids` the ids used outside the group. Editor clips the queue has since moved out
+/// of the group (or removed), pieces split from them, and clips whose id is now used
+/// elsewhere are left out, so a save never brings a moved clip back or duplicates an id.
+/// A clip trimmed in the queue meanwhile keeps that trim unless the editor changed the
+/// same clip's trim. Group items the editor never saw (added in the queue meanwhile) are
+/// kept after the editor's clips. Markers are re-anchored to the clips that remain.
 pub fn reconcile_timeline_save_with_group(
     group: &crate::group::EncodingGroup,
     clips: &[MergeClip],
     markers: &[TimelineMarker],
-    loaded_ids: &std::collections::HashSet<QueueItemId>,
+    loaded: &std::collections::HashMap<QueueItemId, LoadedClipTrims>,
     taken_ids: &std::collections::HashSet<QueueItemId>,
 ) -> (Vec<MergeClip>, Vec<TimelineMarker>) {
     use std::collections::HashSet;
+    let loaded_ids: HashSet<QueueItemId> = loaded.keys().copied().collect();
     let group_ids: HashSet<QueueItemId> = group.items.iter().map(|i| i.id).collect();
     let group_paths: HashSet<&Path> = group.items.iter().map(|i| i.source_path.as_path()).collect();
     let removed_paths: HashSet<&Path> = clips
@@ -1653,6 +1664,21 @@ pub fn reconcile_timeline_save_with_group(
         })
         .cloned()
         .collect();
+    let mut trims_from_queue = false;
+    for clip in &mut kept {
+        let (Some(loaded_trims), Some(item)) = (
+            loaded.get(&clip.id),
+            group.items.iter().find(|i| i.id == clip.id),
+        ) else {
+            continue;
+        };
+        // Each side is compared with its own loaded trim: Stream Copy aligns the editor's
+        // trims to keyframes but not the queue's, and that alignment isn't a queue edit.
+        if clip.trim == loaded_trims.editor && item.trim != loaded_trims.queue {
+            clip.trim = item.trim.clone();
+            trims_from_queue = true;
+        }
+    }
     let editor_ids: HashSet<QueueItemId> = clips.iter().map(|c| c.id).collect();
     kept.extend(
         group
@@ -1664,7 +1690,9 @@ pub fn reconcile_timeline_save_with_group(
             }),
     );
     let mut markers = markers.to_vec();
-    let unchanged = kept.len() == clips.len() && kept.iter().zip(clips).all(|(a, b)| a.id == b.id);
+    let unchanged = !trims_from_queue
+        && kept.len() == clips.len()
+        && kept.iter().zip(clips).all(|(a, b)| a.id == b.id);
     if !unchanged {
         markers.retain_mut(|m| m.resync_to_clips(&kept));
     }
@@ -2868,7 +2896,7 @@ mod tests {
         let mut group = done_group(false);
         // The editor loaded a, b, c and split b.
         let loaded = group_clips(&group);
-        let loaded_ids: HashSet<QueueItemId> = loaded.iter().map(|c| c.id).collect();
+        let loaded_ids = loaded_trims(&loaded);
         let mut clips = loaded.clone();
         let mut b_tail = clips[1].clone();
         b_tail.id = Uuid::new_v4();
@@ -2900,12 +2928,68 @@ mod tests {
         // Nothing changed in the queue: the save is the editor's timeline as it is.
         let group = done_group(true);
         let clips = group_clips(&group);
-        let ids: HashSet<QueueItemId> = clips.iter().map(|c| c.id).collect();
+        let ids = loaded_trims(&clips);
         let markers = vec![TimelineMarker::new(1.0, "Note")];
         let (saved, saved_markers) =
             reconcile_timeline_save_with_group(&group, &clips, &markers, &ids, &HashSet::new());
         assert_eq!(saved, clips);
         assert_eq!(saved_markers, markers);
+    }
+
+    fn loaded_trims(clips: &[MergeClip]) -> std::collections::HashMap<QueueItemId, LoadedClipTrims> {
+        clips
+            .iter()
+            .map(|c| (c.id, LoadedClipTrims { editor: c.trim.clone(), queue: c.trim.clone() }))
+            .collect()
+    }
+
+    #[test]
+    fn stale_timeline_save_keeps_trims_changed_in_the_queue() {
+        use std::collections::HashSet;
+        let mut group = done_group(false);
+        let loaded = group_clips(&group);
+        // The editor trims a; meanwhile the queue trims b and c.
+        let mut clips = loaded.clone();
+        clips[0].trim = TrimPlan { start: Some(0.5), end: None };
+        clips[2].trim = TrimPlan { start: Some(0.2), end: None };
+        group.items[1].trim = TrimPlan { start: Some(1.0), end: None };
+        group.items[2].trim = TrimPlan { start: None, end: Some(2.0) };
+
+        let (saved, _) = reconcile_timeline_save_with_group(
+            &group,
+            &clips,
+            &[],
+            &loaded_trims(&loaded),
+            &HashSet::new(),
+        );
+        let trims: Vec<TrimPlan> = saved.iter().map(|c| c.trim.clone()).collect();
+        assert_eq!(
+            trims,
+            vec![
+                TrimPlan { start: Some(0.5), end: None },
+                // Only the queue changed b: its trim is kept.
+                TrimPlan { start: Some(1.0), end: None },
+                // Both changed c: the editor's save wins.
+                TrimPlan { start: Some(0.2), end: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_copy_keyframe_alignment_is_not_a_queue_trim_edit() {
+        use std::collections::HashSet;
+        let mut group = done_group(false);
+        group.items[1].trim = TrimPlan { start: Some(1.3), end: None };
+        let queue_clips = group_clips(&group);
+        // Stream Copy moved b's start back to the keyframe at 1 s, in the editor only.
+        let mut clips = queue_clips.clone();
+        clips[1].trim = TrimPlan { start: Some(1.0), end: None };
+        let mut loaded = loaded_trims(&queue_clips);
+        loaded.get_mut(&clips[1].id).unwrap().editor = clips[1].trim.clone();
+        // The user moved a marker and saved, without touching b.
+        let (saved, _) =
+            reconcile_timeline_save_with_group(&group, &clips, &[], &loaded, &HashSet::new());
+        assert_eq!(saved, clips, "the aligned trim is saved, not the queue's unaligned one");
     }
 
     #[test]

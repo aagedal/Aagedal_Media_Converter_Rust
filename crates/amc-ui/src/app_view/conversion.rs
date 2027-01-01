@@ -1,4 +1,5 @@
 use super::*;
+use amc_core::queue_order::QueueEntry;
 
 impl ConverterAppView {
     pub(super) fn build_whisper_config(&self) -> WhisperConfig {
@@ -1361,9 +1362,11 @@ impl ConverterAppView {
                     break;
                 }
 
-                // 1. Execute any waiting concat-mode Encoding Groups first
+                // 1. A merge (concat) group runs when it is the next row with waiting work
+                // (Swift converts in `queueOrder`).
                 let next_concat_group = this
                     .update(cx, |view, cx| {
+                        let first_waiting = view.first_waiting_queue_entry();
                         let global_preset = view.selected_preset;
                         let options = view.settings.preset_options.clone();
                         let overwrite = view.settings.overwrite_existing;
@@ -1373,7 +1376,9 @@ impl ConverterAppView {
                                 && !g.items.is_empty()
                                 && g.status == ConversionStatus::Waiting
                                 && match target {
-                                    ConversionTarget::All => true,
+                                    ConversionTarget::All => {
+                                        first_waiting == Some(QueueEntry::Group(g.id))
+                                    }
                                     ConversionTarget::SingleGroup(gid) => g.id == gid,
                                     ConversionTarget::SingleItem(_) => false,
                                 }
@@ -1700,7 +1705,8 @@ impl ConverterAppView {
                     continue;
                 }
 
-                // 2. Otherwise pick the next waiting per-clip group item or standalone queue item
+                // 2. Otherwise the next waiting clip: from the first row with waiting work, a
+                // per-clip group or a single clip
                 let next_job = this
                     .update(cx, |view, cx| {
                         let opts = view.settings.preset_options.clone();
@@ -1752,26 +1758,19 @@ impl ConverterAppView {
                                         grp.analytics_enabled,
                                     )
                                 }
-                                ConversionTarget::All => {
-                                    if let Some((item_id, gpreset, gupload, gtrans, gqc)) =
-                                        view.groups.iter().find_map(|g| {
-                                            g.next_waiting_item_id().map(|id| {
-                                                (
-                                                    id,
-                                                    g.effective_preset(global_preset),
-                                                    g.upload_enabled,
-                                                    g.transcription_enabled,
-                                                    g.analytics_enabled,
-                                                )
-                                            })
-                                        })
-                                    {
-                                        (item_id, gpreset, gupload, gtrans, gqc)
-                                    } else {
-                                        let id = QueueState::next_waiting_id(&view.items)?;
-                                        (id, global_preset, false, false, false)
+                                ConversionTarget::All => match view.first_waiting_queue_entry()? {
+                                    QueueEntry::Group(gid) => {
+                                        let g = view.groups.iter().find(|g| g.id == gid)?;
+                                        (
+                                            g.next_waiting_item_id()?,
+                                            g.effective_preset(global_preset),
+                                            g.upload_enabled,
+                                            g.transcription_enabled,
+                                            g.analytics_enabled,
+                                        )
                                     }
-                                }
+                                    QueueEntry::Item(id) => (id, global_preset, false, false, false),
+                                },
                             };
 
                         let comment_settings = view.settings.comment_settings.clone();
@@ -2501,6 +2500,12 @@ impl ConverterAppView {
             });
         })
         .detach();
+    }
+
+    /// Hides the launcher progress bar as the app quits (a dock may not clear it itself).
+    pub(crate) fn clear_launcher_progress_before_quit(&mut self) {
+        self.launcher_progress
+            .clear_before_quit(std::time::Duration::from_millis(150));
     }
 
     /// Shows the batch progress on the launcher icon, or hides it when nothing is encoding.

@@ -4,6 +4,7 @@ use crate::error::{MetadataError, Result};
 use crate::mp4::{NativeAudioTrack, NativeVideoTrack, apply_video_fourcc_defaults};
 use crate::nrt::parse_sony_nrt_xml;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -26,6 +27,24 @@ const ESSENCE_ELEMENT_PREFIX: [u8; 12] = [
 /// C2PA Manifest Store UL prefix in MXF.
 const C2PA_UL_PREFIX: [u8; 13] = [
     0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x03, 0x01, 0x20,
+];
+
+/// SMPTE ST 377-1 SubDescriptors (strong reference batch on a file descriptor).
+const SUB_DESCRIPTORS_UL: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x09, 0x06, 0x01, 0x01, 0x04, 0x06, 0x10, 0x00, 0x00,
+];
+/// SMPTE ST 377-4 MCA label items.
+const MCA_TAG_SYMBOL_UL: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x0E, 0x01, 0x03, 0x07, 0x01, 0x02, 0x00, 0x00, 0x00,
+];
+const MCA_TAG_NAME_UL: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x0E, 0x01, 0x03, 0x07, 0x01, 0x03, 0x00, 0x00, 0x00,
+];
+const MCA_LINK_ID_UL: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x0E, 0x01, 0x03, 0x07, 0x01, 0x05, 0x00, 0x00, 0x00,
+];
+const SOUNDFIELD_GROUP_LINK_ID_UL: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x0E, 0x01, 0x03, 0x07, 0x01, 0x06, 0x00, 0x00, 0x00,
 ];
 
 const MAX_HEADER_SCAN_BYTES: u64 = 16 * 1024 * 1024;
@@ -56,6 +75,95 @@ pub struct MxfMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c2pa: Option<C2paData>,
     pub is_xocn: bool,
+}
+
+/// Kind of ST 377-4 MCA label sub-descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McaLabelKind {
+    Channel,
+    SoundfieldGroup,
+    GroupOfSoundfieldGroups,
+}
+
+/// One parsed MCA label sub-descriptor.
+#[derive(Debug, Clone)]
+struct McaLabel {
+    kind: McaLabelKind,
+    symbol: Option<String>,
+    name: Option<String>,
+    link_id: Option<[u8; 16]>,
+    soundfield_group_link_id: Option<[u8; 16]>,
+}
+
+impl McaLabel {
+    /// `Name (Symbol)`, like Swift's MXF channel label rows.
+    fn display(&self) -> Option<String> {
+        match (self.name.as_deref(), self.symbol.as_deref()) {
+            (Some(name), Some(symbol)) if name != symbol => Some(format!("{name} ({symbol})")),
+            (Some(name), _) => Some(name.to_string()),
+            (None, Some(symbol)) => Some(symbol.to_string()),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Per-file state for linking sound descriptors to their MCA labels.
+#[derive(Debug, Default)]
+struct McaScan {
+    /// The current partition's Primer Pack: local tag → UL.
+    primer: HashMap<u16, [u8; 16]>,
+    labels: HashMap<[u8; 16], McaLabel>,
+    /// Audio track index → its descriptor's SubDescriptors.
+    track_subs: BTreeMap<usize, Vec<[u8; 16]>>,
+}
+
+impl McaScan {
+    /// The UL a local tag stands for in this partition.
+    fn ul(&self, tag: u16) -> Option<&[u8; 16]> {
+        self.primer.get(&tag)
+    }
+
+    fn tag_is(&self, tag: u16, ul: &[u8; 16]) -> bool {
+        // Ignore the registry version byte (7).
+        self.ul(tag)
+            .is_some_and(|u| u[..7] == ul[..7] && u[8..] == ul[8..])
+    }
+
+    /// Fills each audio track's MCA channel label and soundfield group.
+    fn apply(&self, tracks: &mut [NativeAudioTrack]) {
+        for (&idx, subs) in &self.track_subs {
+            let Some(track) = tracks.get_mut(idx) else {
+                continue;
+            };
+            let labels: Vec<&McaLabel> = subs.iter().filter_map(|u| self.labels.get(u)).collect();
+            let channels: Vec<&McaLabel> = labels
+                .iter()
+                .copied()
+                .filter(|l| l.kind == McaLabelKind::Channel)
+                .collect();
+            let channel_text: Vec<String> = channels.iter().filter_map(|l| l.display()).collect();
+            if !channel_text.is_empty() {
+                track.mca_label = Some(channel_text.join(", "));
+            }
+            let find_group = |link: &[u8; 16]| {
+                self.labels
+                    .values()
+                    .find(|l| l.kind == McaLabelKind::SoundfieldGroup && l.link_id.as_ref() == Some(link))
+            };
+            let group = channels
+                .iter()
+                .find_map(|c| c.soundfield_group_link_id.as_ref().and_then(find_group))
+                .or_else(|| {
+                    labels
+                        .iter()
+                        .copied()
+                        .find(|l| l.kind == McaLabelKind::SoundfieldGroup)
+                });
+            if let Some(text) = group.and_then(McaLabel::display) {
+                track.mca_soundfield_group = Some(text);
+            }
+        }
+    }
 }
 
 /// Decodes a 16-byte SMPTE RP 224 Picture or Sound Essence Coding Universal Label by registry
@@ -342,6 +450,7 @@ pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
 
     let mut seen_picture_uids: Vec<[u8; 16]> = Vec::new();
     let mut seen_sound_uids: Vec<[u8; 16]> = Vec::new();
+    let mut mca = McaScan::default();
 
     let footer_offset = scan_partition_metadata(
         &mut file,
@@ -350,6 +459,7 @@ pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
         &mut meta,
         &mut seen_picture_uids,
         &mut seen_sound_uids,
+        &mut mca,
         false,
     )?;
 
@@ -375,11 +485,14 @@ pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
                     &mut meta,
                     &mut seen_picture_uids,
                     &mut seen_sound_uids,
+                    &mut mca,
                     true,
                 );
             }
         }
     }
+
+    mca.apply(&mut meta.audio_tracks);
 
     // Promote Sony X-OCN flag when codec UL or NRT camera metadata indicates X-OCN.
     meta.is_xocn = meta.video_tracks.iter().any(|v| v.codec == "xocn")
@@ -483,6 +596,7 @@ fn find_partition_pack_offset(file: &mut File, file_len: u64) -> Result<Option<u
 /// Walks KLV packets in one MXF partition starting at `start_offset`, stopping when the next
 /// partition pack or essence element begins. Returns the partition's `FooterPartition` offset
 /// (relative to the header partition) when present.
+#[allow(clippy::too_many_arguments)]
 fn scan_partition_metadata(
     file: &mut File,
     start_offset: u64,
@@ -490,8 +604,10 @@ fn scan_partition_metadata(
     meta: &mut MxfMetadata,
     seen_picture_uids: &mut Vec<[u8; 16]>,
     seen_sound_uids: &mut Vec<[u8; 16]>,
+    mca: &mut McaScan,
     is_secondary_partition: bool,
 ) -> Result<Option<u64>> {
+    mca.primer.clear();
     let mut pos = start_offset;
     let scan_end = start_offset
         .saturating_add(MAX_HEADER_SCAN_BYTES)
@@ -556,6 +672,16 @@ fn scan_partition_metadata(
             header_meta_end = Some(pos.saturating_add(hbc).min(scan_end));
         }
 
+        // Primer Pack: maps this partition's dynamic local tags to ULs.
+        if key[0..13] == PARTITION_PACK_PREFIX
+            && key[13] == 0x05
+            && key[14] == 0x01
+            && (8..=MAX_LOCAL_SET_BYTES).contains(&val_len)
+        {
+            let payload = read_bytes(file, val_pos, val_len as usize)?;
+            parse_primer_pack(&payload, &mut mca.primer);
+        }
+
         // Header Metadata local set (2-byte local tags)
         if key[0..13] == HEADER_METADATA_PREFIX && val_len <= MAX_LOCAL_SET_BYTES {
             let class_hi = key[13];
@@ -575,12 +701,13 @@ fn scan_partition_metadata(
                         &payload,
                         meta,
                         seen_sound_uids,
+                        mca,
                         is_secondary_partition,
                     ),
                     // Timecode Component (0x14)
                     0x14 => parse_timecode_component(&payload, meta),
                     // MCA Audio Labels: AudioChannelLabel(0x6A/0x6B), SoundfieldGroup(0x6C), GroupOfSoundfield(0x6D)
-                    0x6A..=0x6D => parse_mca_label(&payload, meta),
+                    0x6A..=0x6D => parse_mca_label(&payload, class_lo, meta, mca),
                     _ => {}
                 }
             }
@@ -903,10 +1030,16 @@ fn parse_sound_descriptor(
     data: &[u8],
     meta: &mut MxfMetadata,
     seen_uids: &mut Vec<[u8; 16]>,
+    mca: &mut McaScan,
     is_secondary_partition: bool,
 ) {
     let mut track = NativeAudioTrack::default();
     let mut instance_uid: Option<[u8; 16]> = None;
+    let sub_descriptors: Vec<[u8; 16]> = iter_local_tags(data)
+        .into_iter()
+        .find(|(tag, _)| mca.tag_is(*tag, &SUB_DESCRIPTORS_UL))
+        .map(|(_, val)| parse_uid_batch(val))
+        .unwrap_or_default();
     let mut sample_rate: Option<(u32, u32)> = None;
     let mut container_duration: Option<u64> = None;
 
@@ -1022,6 +1155,10 @@ fn parse_sound_descriptor(
             None
         };
 
+        let track_idx = existing_idx.unwrap_or(meta.audio_tracks.len());
+        if !sub_descriptors.is_empty() {
+            mca.track_subs.insert(track_idx, sub_descriptors);
+        }
         if let Some(idx) = existing_idx
             && let Some(existing) = meta.audio_tracks.get_mut(idx)
         {
@@ -1117,16 +1254,83 @@ fn format_smpte_timecode(frames: u64, base: u64, drop_frame: bool) -> String {
     format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}")
 }
 
-fn parse_mca_label(data: &[u8], meta: &mut MxfMetadata) {
+fn parse_mca_label(data: &[u8], class_lo: u8, meta: &mut MxfMetadata, mca: &mut McaScan) {
+    let kind = match class_lo {
+        0x6C => McaLabelKind::SoundfieldGroup,
+        0x6D => McaLabelKind::GroupOfSoundfieldGroups,
+        _ => McaLabelKind::Channel,
+    };
+    let mut label = McaLabel {
+        kind,
+        symbol: None,
+        name: None,
+        link_id: None,
+        soundfield_group_link_id: None,
+    };
+    let mut instance_uid: Option<[u8; 16]> = None;
+    let uid = |val: &[u8]| -> Option<[u8; 16]> { val.try_into().ok() };
     for (tag, val) in iter_local_tags(data) {
-        // Common local tags for MCATagSymbol / MCATagName (UTF-16BE in SMPTE ST 377-4)
-        if matches!(tag, 0x3D0B | 0x0303 | 0x0304) && val.len() >= 2 {
+        if tag == 0x3C0A {
+            instance_uid = uid(val);
+        } else if mca.tag_is(tag, &MCA_TAG_SYMBOL_UL) {
+            label.symbol = Some(decode_utf16be_or_ascii(val)).filter(|t| !t.is_empty());
+        } else if mca.tag_is(tag, &MCA_TAG_NAME_UL) {
+            label.name = Some(decode_utf16be_or_ascii(val)).filter(|t| !t.is_empty());
+        } else if mca.tag_is(tag, &MCA_LINK_ID_UL) {
+            label.link_id = uid(val);
+        } else if mca.tag_is(tag, &SOUNDFIELD_GROUP_LINK_ID_UL) {
+            label.soundfield_group_link_id = uid(val);
+        } else if mca.ul(tag).is_none() && matches!(tag, 0x3D0B | 0x0303 | 0x0304) && val.len() >= 2 {
+            // Files without a usable Primer Pack: fall back to the common static tags.
             let text = decode_utf16be_or_ascii(val);
             if !text.is_empty() && !meta.mca_labels.contains(&text) {
                 meta.mca_labels.push(text);
             }
         }
     }
+    for text in [&label.symbol, &label.name].into_iter().flatten() {
+        if !meta.mca_labels.contains(text) {
+            meta.mca_labels.push(text.clone());
+        }
+    }
+    if let Some(uid) = instance_uid {
+        mca.labels.insert(uid, label);
+    }
+}
+
+/// Primer Pack batch: `count: u32, item_len: u32`, then `(local tag: u16, UL: [u8; 16])` items.
+fn parse_primer_pack(data: &[u8], primer: &mut HashMap<u16, [u8; 16]>) {
+    let Some(header) = data.get(..8) else {
+        return;
+    };
+    let count = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
+    let item_len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
+    if item_len < 18 {
+        return;
+    }
+    for item in data[8..].chunks_exact(item_len).take(count) {
+        let tag = u16::from_be_bytes([item[0], item[1]]);
+        let mut ul = [0u8; 16];
+        ul.copy_from_slice(&item[2..18]);
+        primer.insert(tag, ul);
+    }
+}
+
+/// Strong/weak reference batch of 16-byte UIDs: `count: u32, item_len: u32`, then the items.
+fn parse_uid_batch(data: &[u8]) -> Vec<[u8; 16]> {
+    let Some(header) = data.get(..8) else {
+        return Vec::new();
+    };
+    let count = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
+    let item_len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
+    if item_len < 16 {
+        return Vec::new();
+    }
+    data[8..]
+        .chunks_exact(item_len)
+        .take(count)
+        .map(|item| item[..16].try_into().unwrap())
+        .collect()
 }
 
 fn decode_utf16be_or_ascii(bytes: &[u8]) -> String {
@@ -1472,7 +1676,7 @@ mod tests {
             push_tag(&mut set, 0x3D03, &[0x00, 0x00, 0xBB, 0x80, 0, 0, 0, 1]);
             push_tag(&mut set, 0x3D07, &1u32.to_be_bytes());
             push_tag(&mut set, 0x3D01, &24u32.to_be_bytes());
-            parse_sound_descriptor(&set, &mut meta, &mut seen, false);
+            parse_sound_descriptor(&set, &mut meta, &mut seen, &mut McaScan::default(), false);
         }
         assert_eq!(meta.audio_tracks.len(), 4);
         // Re-scanning the same UID in a footer partition should deduplicate
@@ -1481,7 +1685,7 @@ mod tests {
         uid1[15] = 1;
         push_tag(&mut dup, 0x3C0A, &uid1);
         push_tag(&mut dup, 0x3D07, &1u32.to_be_bytes());
-        parse_sound_descriptor(&dup, &mut meta, &mut seen, true);
+        parse_sound_descriptor(&dup, &mut meta, &mut seen, &mut McaScan::default(), true);
         assert_eq!(meta.audio_tracks.len(), 4);
     }
 
@@ -1564,7 +1768,7 @@ mod tests {
         );
         let mut meta = MxfMetadata::default();
         let mut seen = Vec::new();
-        parse_sound_descriptor(&sound, &mut meta, &mut seen, false);
+        parse_sound_descriptor(&sound, &mut meta, &mut seen, &mut McaScan::default(), false);
         assert_eq!(meta.audio_tracks.len(), 1);
         assert_eq!(meta.audio_tracks[0].codec, "pcm_s24le");
         assert_eq!(meta.audio_tracks[0].bit_depth, Some(24));
@@ -1632,5 +1836,74 @@ mod tests {
         assert_eq!(parsed.video_tracks.len(), 1);
         assert_eq!(parsed.video_tracks[0].width, Some(1920));
         assert_eq!(parsed.video_tracks[0].height, Some(1080));
+    }
+
+    #[test]
+    fn links_mca_channel_labels_and_soundfield_groups_to_audio_tracks() {
+        fn utf16(text: &str) -> Vec<u8> {
+            text.encode_utf16().flat_map(u16::to_be_bytes).collect()
+        }
+        fn batch(uids: &[[u8; 16]]) -> Vec<u8> {
+            let mut v = (uids.len() as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(&16u32.to_be_bytes());
+            uids.iter().for_each(|u| v.extend_from_slice(u));
+            v
+        }
+        // Primer Pack assigning dynamic tags like bmx does.
+        let mut primer_val = 5u32.to_be_bytes().to_vec();
+        primer_val.extend_from_slice(&18u32.to_be_bytes());
+        for (tag, ul) in [
+            (0xFF01u16, SUB_DESCRIPTORS_UL),
+            (0xFF02, MCA_TAG_SYMBOL_UL),
+            (0xFF03, MCA_TAG_NAME_UL),
+            (0xFF04, MCA_LINK_ID_UL),
+            (0xFF05, SOUNDFIELD_GROUP_LINK_ID_UL),
+        ] {
+            primer_val.extend_from_slice(&tag.to_be_bytes());
+            primer_val.extend_from_slice(&ul);
+        }
+        let mut mca = McaScan::default();
+        parse_primer_pack(&primer_val, &mut mca.primer);
+        assert_eq!(mca.primer.len(), 5);
+
+        let (left, right, group) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+        let (left_link, right_link, group_link) = ([11u8; 16], [12u8; 16], [13u8; 16]);
+        let mut meta = MxfMetadata::default();
+        let mut seen = Vec::new();
+        for (uid, channel) in [([21u8; 16], left), ([22u8; 16], right)] {
+            let mut sound = Vec::new();
+            push_tag(&mut sound, 0x3C0A, &uid);
+            push_tag(&mut sound, 0x3D07, &1u32.to_be_bytes());
+            push_tag(&mut sound, 0x3D01, &24u32.to_be_bytes());
+            push_tag(&mut sound, 0xFF01, &batch(&[channel, group]));
+            parse_sound_descriptor(&sound, &mut meta, &mut seen, &mut mca, false);
+        }
+        for (uid, link, symbol, name, class) in [
+            (left, left_link, "chL", "Left", 0x6B),
+            (right, right_link, "chR", "Right", 0x6B),
+            (group, group_link, "sgST", "Standard Stereo", 0x6C),
+        ] {
+            let mut set = Vec::new();
+            push_tag(&mut set, 0x3C0A, &uid);
+            push_tag(&mut set, 0xFF02, &utf16(symbol));
+            push_tag(&mut set, 0xFF03, &utf16(name));
+            push_tag(&mut set, 0xFF04, &link);
+            if class == 0x6B {
+                push_tag(&mut set, 0xFF05, &group_link);
+            }
+            parse_mca_label(&set, class, &mut meta, &mut mca);
+        }
+        mca.apply(&mut meta.audio_tracks);
+
+        assert_eq!(meta.audio_tracks.len(), 2);
+        assert_eq!(meta.audio_tracks[0].mca_label.as_deref(), Some("Left (chL)"));
+        assert_eq!(meta.audio_tracks[1].mca_label.as_deref(), Some("Right (chR)"));
+        for track in &meta.audio_tracks {
+            assert_eq!(
+                track.mca_soundfield_group.as_deref(),
+                Some("Standard Stereo (sgST)")
+            );
+        }
+        assert!(meta.mca_labels.contains(&"chL".to_string()));
     }
 }

@@ -3,31 +3,34 @@ use crate::icons::{AmcIcon, icon};
 #[cfg(target_os = "macos")]
 use crate::macos_metal::{LayerPlacement, MacMetalVideoHost};
 use crate::queue_card::render_draggable_file_chip;
+use crate::waveform_paint::{WaveformPaintCache, WaveformPaintInput, paint_waveform};
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
     KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot,
-    QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
-    CropEditor, CropHandle, TrimEditor, crop_output_size,
+    FrequencyDistribution, QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
+    CropEditor, CropHandle, TrimEditor, WaveformAmplitudeScale, WaveformEnvelope,
+    crop_output_size,
     db_to_meter_fraction, format_duration, format_timecode, meter_channel_labels,
     offset_timecode_by_seconds, parse_timecode_jump,
 };
 use amc_media::{
     MpvPlayer, MpvState, extract_audio_meter_track_for_stream,
     extract_audio_spectrum_track_for_stream, extract_filmstrip_png,
-    extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_channels,
-    probe_keyframes,
+    decode_waveform_envelopes, extract_playback_lufs_timeline_for_stream, probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,24 +159,6 @@ fn timeline_sections(has_video: bool, layer: TimelineLayer, compact: bool) -> (f
     }
 }
 
-/// Waveform PNG height: its usual display height, or taller when many channel lanes
-/// need the room.
-fn waveform_image_height(channels: u32, has_video: bool) -> u32 {
-    let display = if has_video {
-        TIMELINE_WAVEFORM_H
-    } else {
-        TIMELINE_COMBINED_H
-    } as u32;
-    let lanes = if channels <= 2 {
-        48
-    } else if channels <= 4 {
-        64
-    } else {
-        84
-    };
-    display.max(lanes)
-}
-
 /// Centered caption for a timeline section whose asset is missing (Swift
 /// `TrimTimelineView.placeholderSection`).
 fn timeline_placeholder(text: &'static str, color: Hsla) -> Div {
@@ -229,38 +214,6 @@ fn waveform_channel_names(count: usize, layout: Option<&str>) -> Vec<String> {
         2 => vec!["Left".to_string(), "Right".to_string()],
         _ => (1..=count).map(|n| format!("Channel {n}")).collect(),
     }
-}
-
-/// Clipping `(start, end)` seconds per waveform lane.
-type LaneClipRuns = Vec<Vec<(f64, f64)>>;
-
-/// Time ranges per channel where the meter track's peak, raised by `gain_db`, reaches full
-/// scale (Swift marks `peak × gain ≥ 1` with yellow caps). Runs closer than `merge_gap`
-/// seconds join, so dense clipping stays a handful of marks.
-fn clipping_runs(
-    meter: &AudioMeterTrack,
-    channels: usize,
-    gain_db: f64,
-    merge_gap: f64,
-) -> LaneClipRuns {
-    let bucket = f64::from(meter.bucket_ms.max(1)) / 1000.0;
-    (0..channels.min(MAX_METER_CHANNELS))
-        .map(|ch| {
-            let mut runs: Vec<(f64, f64)> = Vec::new();
-            for sample in &meter.samples {
-                if f64::from(sample.peak_db(ch)) + gain_db < -0.001 {
-                    continue;
-                }
-                let start = sample.timestamp_secs;
-                let end = start + bucket;
-                match runs.last_mut() {
-                    Some(last) if start - last.1 <= merge_gap + 1e-9 => last.1 = end,
-                    _ => runs.push((start, end)),
-                }
-            }
-            runs
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -860,7 +813,14 @@ pub struct MpvPreviewView {
     /// True while the filmstrip or the waveform for the loaded clip is still being extracted.
     filmstrip_pending: bool,
     waveform_pending: bool,
-    waveform: Option<Arc<RenderImage>>,
+    /// Peak and RMS envelope per channel lane of the active audio stream.
+    waveform: Option<Arc<Vec<WaveformEnvelope>>>,
+    /// True while `waveform` is a snapshot of a decode still running (Swift
+    /// `nativeChannelWaveformIsPartial`), so the waveform draws in.
+    waveform_partial: bool,
+    waveform_cancel: Option<Arc<AtomicBool>>,
+    /// Built waveform paths, reused while the envelopes, bounds and scale stay the same.
+    waveform_paint_cache: Rc<RefCell<Option<WaveformPaintCache>>>,
     audio_meter: Option<AudioMeterTrack>,
     audio_spectrum: Option<AudioSpectrumTrack>,
     session_lufs: Option<Vec<PlaybackLoudnessSnapshot>>,
@@ -884,8 +844,6 @@ pub struct MpvPreviewView {
     audio_track_channels: Vec<u32>,
     /// FFmpeg channel layout per audio stream, for waveform lane names.
     audio_track_layouts: Vec<Option<String>>,
-    /// Clipping runs per waveform lane, keyed by (meter generation, buckets, gain bits).
-    waveform_clip_cache: Option<((u64, usize, u64), Rc<LaneClipRuns>)>,
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
     subtitle_track_labels: Vec<String>,
@@ -920,6 +878,8 @@ pub struct MpvPreviewView {
     display_aspect_ratio: Option<f64>,
     compact_timeline: bool,
     waveform_log_scale: bool,
+    /// Band spacing for the visualizer spectrum (Settings › Audio Waveform › Distribution).
+    spectrum_distribution: FrequencyDistribution,
     apply_gain_to_export: bool,
     export_gain_db: f64,
     loudness_active: bool,
@@ -1024,6 +984,9 @@ impl MpvPreviewView {
             filmstrip_pending: false,
             waveform_pending: false,
             waveform: None,
+            waveform_partial: false,
+            waveform_cancel: None,
+            waveform_paint_cache: Rc::default(),
             audio_meter: None,
             audio_spectrum: None,
             session_lufs: None,
@@ -1046,7 +1009,6 @@ impl MpvPreviewView {
             audio_track_labels: Vec::new(),
             audio_track_channels: Vec::new(),
             audio_track_layouts: Vec::new(),
-            waveform_clip_cache: None,
             selected_audio_track: None,
             subtitle_track_count: 0,
             subtitle_track_labels: Vec::new(),
@@ -1075,6 +1037,7 @@ impl MpvPreviewView {
             display_aspect_ratio: None,
             compact_timeline: false,
             waveform_log_scale: false,
+            spectrum_distribution: FrequencyDistribution::default(),
             apply_gain_to_export: false,
             export_gain_db: 0.0,
             loudness_active: false,
@@ -1174,8 +1137,12 @@ impl MpvPreviewView {
             return;
         }
         self.waveform_log_scale = log_scale;
-        self.reextract_waveform(cx);
         cx.notify();
+    }
+
+    /// Band spacing for the next spectrum extraction; the current clip keeps its spectrum.
+    pub fn set_spectrum_distribution(&mut self, distribution: FrequencyDistribution) {
+        self.spectrum_distribution = distribution;
     }
 
     pub fn set_export_gain_state(
@@ -1254,7 +1221,7 @@ impl MpvPreviewView {
         cx.notify();
     }
 
-    /// Saves the volume line once a drag or reset ends and redraws the waveform at the new scale.
+    /// Saves the volume line once a drag or reset ends.
     fn commit_volume_line(&mut self, cx: &mut Context<Self>) {
         if self.volume_line().applies_to_export {
             if let Some(item_id) = self.active_item_id {
@@ -1269,7 +1236,6 @@ impl MpvPreviewView {
                 self.waveform_display_gain_db,
             ));
         }
-        self.reextract_waveform(cx);
         cx.notify();
     }
 
@@ -1287,7 +1253,6 @@ impl MpvPreviewView {
         self.apply_gain_to_export = on;
         self.export_gain_db = 0.0;
         self.sync_mpv_export_gain();
-        self.reextract_waveform(cx);
         if let Some(item_id) = self.active_item_id {
             cx.emit(MpvPreviewEvent::ExportGainChanged {
                 item_id,
@@ -1335,7 +1300,7 @@ impl MpvPreviewView {
     }
 
     fn reextract_waveform(&mut self, cx: &mut Context<Self>) {
-        let (Some(ff_wave), Some(clip_wave), Some(item_id)) = (
+        let (Some(ffmpeg), Some(clip), Some(item_id)) = (
             self.last_ffmpeg_path.clone(),
             self.loaded_file.clone(),
             self.active_item_id,
@@ -1343,46 +1308,103 @@ impl MpvPreviewView {
             return;
         };
         let Some((audio_stream_index, channels)) = self.active_audio_stream_and_channels() else {
-            self.waveform_generation = self.waveform_generation.wrapping_add(1);
-            self.waveform = None;
-            self.waveform_pending = false;
+            self.cancel_waveform_decode();
             cx.notify();
             return;
         };
-        let log_scale = self.waveform_log_scale;
-        let gain_scale = self.waveform_gain_scale();
+        self.start_waveform_decode(ffmpeg, clip, item_id, audio_stream_index, channels, cx);
+    }
+
+    /// Stops a running waveform decode and drops the current waveform.
+    fn cancel_waveform_decode(&mut self) {
+        if let Some(cancel) = self.waveform_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.waveform_generation = self.waveform_generation.wrapping_add(1);
-        let expected_wave_gen = self.waveform_generation;
+        self.waveform = None;
+        self.waveform_partial = false;
+        self.waveform_pending = false;
+        self.waveform_paint_cache.borrow_mut().take();
+    }
+
+    /// Decodes a peak and RMS envelope per channel, drawing the part decoded so far while the
+    /// decode runs (Swift `PreviewAssetGenerator` partial channel waveforms).
+    fn start_waveform_decode(
+        &mut self,
+        ffmpeg: PathBuf,
+        clip: PathBuf,
+        item_id: QueueItemId,
+        audio_stream_index: Option<usize>,
+        channels: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_waveform_decode();
+        let generation = self.waveform_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.waveform_cancel = Some(cancel.clone());
         self.waveform_pending = true;
-        let wave_h = waveform_image_height(channels, self.has_video);
-        cx.spawn(async move |this, cx| {
-            let wave = cx
-                .background_executor()
-                .spawn(async move {
-                    extract_waveform_png_for_stream_channels(
-                        &ff_wave,
-                        &clip_wave,
-                        audio_stream_index,
-                        channels,
-                        760,
-                        wave_h,
-                        log_scale,
-                        gain_scale,
-                    )
-                    .ok()
-                    .and_then(|png| png_bytes_to_render_image(&png))
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.active_item_id == Some(item_id)
-                    && view.waveform_generation == expected_wave_gen
-                {
-                    if wave.is_some() {
-                        view.waveform = wave;
+        let duration = self.known_duration().unwrap_or(0.0);
+        let latest: Arc<Mutex<Option<Vec<WaveformEnvelope>>>> = Arc::default();
+        let latest_bg = latest.clone();
+        let decode = cx.background_executor().spawn(async move {
+            decode_waveform_envelopes(
+                &ffmpeg,
+                &clip,
+                audio_stream_index,
+                channels,
+                duration,
+                &cancel,
+                |partial| {
+                    if let Ok(mut slot) = latest_bg.lock() {
+                        *slot = Some(partial);
                     }
-                    view.waveform_pending = false;
-                    cx.notify();
+                },
+            )
+        });
+        let current = move |view: &Self| {
+            view.waveform_generation == generation && view.active_item_id == Some(item_id)
+        };
+        cx.spawn(async move |this, cx| {
+            let poll_this = this.clone();
+            let poll = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                    let partial = latest.lock().ok().and_then(|mut slot| slot.take());
+                    let alive = poll_this
+                        .update(cx, |view, cx| {
+                            if !current(view) {
+                                return false;
+                            }
+                            if let Some(partial) = partial {
+                                view.waveform = Some(Arc::new(partial));
+                                view.waveform_partial = true;
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
                 }
+            });
+            let result = decode.await;
+            drop(poll);
+            let _ = this.update(cx, |view, cx| {
+                if !current(view) {
+                    return;
+                }
+                match result {
+                    Ok(envelopes) => view.waveform = Some(Arc::new(envelopes)),
+                    Err(err) => {
+                        tracing::debug!("waveform decode failed: {err}");
+                        view.waveform = None;
+                    }
+                }
+                view.waveform_partial = false;
+                view.waveform_pending = false;
+                view.waveform_cancel = None;
+                cx.notify();
             });
         })
         .detach();
@@ -1441,6 +1463,7 @@ impl MpvPreviewView {
         .detach();
 
         let ff_spec = ffmpeg.clone();
+        let spectrum_distribution = self.spectrum_distribution;
         let path_spec = clip_path.clone();
         cx.spawn(async move |this, cx| {
             let spec = cx
@@ -1452,6 +1475,7 @@ impl MpvPreviewView {
                         audio_stream_index,
                         SPECTRUM_BANDS,
                         15.0,
+                        spectrum_distribution,
                     )
                     .ok()
                 })
@@ -1527,26 +1551,6 @@ impl MpvPreviewView {
         waveform_channel_names(channels as usize, layout)
     }
 
-    /// Where the gained audio would clip, per waveform lane, while the volume line sets the
-    /// export volume (Swift `marksWaveformClipping`). Cached across playback redraws.
-    fn waveform_clip_runs(&mut self, channels: u32) -> Rc<LaneClipRuns> {
-        let line = self.volume_line();
-        let (Some(meter), true) = (self.audio_meter.as_ref(), line.applies_to_export) else {
-            return Rc::default();
-        };
-        let gain_db = 20.0 * f64::from(self.waveform_gain_scale()).log10();
-        let key = (self.audio_asset_generation, meter.samples.len(), gain_db.to_bits());
-        if let Some((cached_key, runs)) = &self.waveform_clip_cache
-            && *cached_key == key
-        {
-            return runs.clone();
-        }
-        let merge_gap = self.state.duration.max(0.0) / 1000.0;
-        let runs = Rc::new(clipping_runs(meter, channels as usize, gain_db, merge_gap));
-        self.waveform_clip_cache = Some((key, runs.clone()));
-        runs
-    }
-
     pub fn set_display_aspect_ratio(&mut self, dar: Option<f64>, cx: &mut Context<Self>) {
         self.display_aspect_ratio = dar.filter(|v| v.is_finite() && *v > 0.1 && *v < 10.0);
         cx.notify();
@@ -1578,6 +1582,9 @@ impl MpvPreviewView {
     fn retry_mpv_load(&mut self, cx: &mut Context<Self>) {
         self.init_error = None;
         let path = self.loaded_file.clone();
+        // The retry opens at the trim start, like the first load.
+        self.state.position = self.trim.start.unwrap_or(0.0);
+        self.state.file_loaded = false;
         if self.player.is_none() {
             let created = {
                 #[cfg(target_os = "macos")]
@@ -1636,6 +1643,12 @@ impl MpvPreviewView {
                     guard.apply_media_adjustments(adj);
                 }
                 let _ = guard.set_volume_gain(self.playback_gain_db());
+                let _ = guard.set_playback_loop(
+                    self.loop_enabled,
+                    self.trim.start,
+                    self.trim.end,
+                    self.known_duration(),
+                );
             }
         }
         cx.notify();
@@ -1794,9 +1807,8 @@ impl MpvPreviewView {
         }
         self.current_frame = None;
         self.filmstrip = None;
-        self.waveform = None;
+        self.cancel_waveform_decode();
         self.filmstrip_pending = false;
-        self.waveform_pending = false;
         self.audio_meter = None;
         self.audio_spectrum = None;
         self.session_lufs = None;
@@ -1872,51 +1884,25 @@ impl MpvPreviewView {
             })
             .detach();
 
-            let clip_wave = path.to_path_buf();
-            let ff_wave = ffmpeg.clone();
             self.last_ffmpeg_path = Some(ffmpeg.clone());
-            let wave_log_scale = self.waveform_log_scale;
-            let wave_zoom = self.waveform_gain_scale();
             let initial_channels = self
                 .audio_track_channels
                 .first()
                 .copied()
                 .unwrap_or(2)
                 .clamp(1, MAX_METER_CHANNELS as u32);
-            let wave_h = waveform_image_height(initial_channels, has_video);
-            cx.spawn(async move |this, cx| {
-                let wave = cx
-                    .background_executor()
-                    .spawn(async move {
-                        extract_waveform_png_for_stream_channels(
-                            &ff_wave,
-                            &clip_wave,
-                            None,
-                            initial_channels,
-                            760,
-                            wave_h,
-                            wave_log_scale,
-                            wave_zoom,
-                        )
-                        .ok()
-                        .and_then(|png| png_bytes_to_render_image(&png))
-                    })
-                    .await;
-
-                let _ = this.update(cx, |view, cx| {
-                    if view.load_generation == generation && view.active_item_id == Some(item_id) {
-                        if wave.is_some() {
-                            view.waveform = wave;
-                        }
-                        view.waveform_pending = false;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            self.start_waveform_decode(
+                ffmpeg.clone(),
+                path.to_path_buf(),
+                item_id,
+                None,
+                initial_channels,
+                cx,
+            );
 
             let clip_meter = path.to_path_buf();
             let ffmpeg_spec = ffmpeg.clone();
+            let spectrum_distribution = self.spectrum_distribution;
             let clip_spec = path.to_path_buf();
             let ffmpeg_lufs = ffmpeg.clone();
             let clip_lufs = path.to_path_buf();
@@ -1959,6 +1945,7 @@ impl MpvPreviewView {
                             None,
                             SPECTRUM_BANDS,
                             15.0,
+                            spectrum_distribution,
                         )
                         .ok()
                     })
@@ -2413,9 +2400,8 @@ impl MpvPreviewView {
         }
         self.current_frame = None;
         self.filmstrip = None;
-        self.waveform = None;
+        self.cancel_waveform_decode();
         self.filmstrip_pending = false;
-        self.waveform_pending = false;
         self.keyframes = KeyframeIndex::default();
         self.audio_meter = None;
         self.audio_spectrum = None;
@@ -2431,7 +2417,6 @@ impl MpvPreviewView {
         self.audio_track_labels.clear();
         self.audio_track_channels.clear();
         self.audio_track_layouts.clear();
-        self.waveform_clip_cache = None;
         self.subtitle_track_count = 0;
         self.subtitle_track_labels.clear();
         self.selected_audio_track = None;
@@ -3044,7 +3029,13 @@ impl MpvPreviewView {
                         .lock()
                         .map(|g| g.seek.is_some())
                         .unwrap_or(false);
-                    if view.timeline_drag != TimelineDragMode::None || has_pending_seek {
+                    // mpv reports no playhead until the clip has loaded; keep the position it
+                    // opens at, so the playhead doesn't jump to 0 and I/O don't mark 0.
+                    if view.timeline_drag != TimelineDragMode::None
+                        || has_pending_seek
+                        || !state.file_loaded
+                        || !state.position_known
+                    {
                         state.position = view.state.position;
                     }
                     let changed = maybe_frame.is_some()
@@ -3493,13 +3484,31 @@ impl Render for MpvPreviewView {
         } - (timeline_h - TIMELINE_LEGACY_H).max(0.0);
         // One lane per channel in the waveform image, labelled like Swift, with yellow caps
         // where an export volume would clip.
-        let (wave_lane_names, wave_clip_runs) = match self.active_audio_stream_and_channels() {
-            Some((_, channels)) if waveform_h > 0.0 && self.waveform.is_some() => (
-                self.waveform_lane_names(channels),
-                self.waveform_clip_runs(channels),
-            ),
-            _ => (Vec::new(), Rc::default()),
+        let wave_lane_names = match (&self.waveform, self.active_audio_stream_and_channels()) {
+            (Some(envelopes), Some(_)) if waveform_h > 0.0 => {
+                self.waveform_lane_names(envelopes.len() as u32)
+            }
+            _ => Vec::new(),
         };
+        let wave_paint = self.waveform.clone().map(|envelopes| WaveformPaintInput {
+            envelopes,
+            source_start: 0.0,
+            duration: self.known_duration().unwrap_or(0.0),
+            gain: f64::from(self.waveform_gain_scale()),
+            scale: WaveformAmplitudeScale::from_log(self.waveform_log_scale),
+            marks_clipping: self.volume_line().applies_to_export,
+        });
+        // Swift `decodeProgressOverlay`: the part still decoding, while the waveform draws in.
+        let wave_decoded_fraction = self
+            .waveform
+            .as_ref()
+            .filter(|_| self.waveform_partial)
+            .zip(self.known_duration())
+            .map(|(envelopes, duration)| {
+                let decoded = envelopes.first().map_or(0.0, WaveformEnvelope::duration);
+                (decoded / duration).clamp(0.0, 1.0) as f32
+            })
+            .filter(|fraction| *fraction < 0.98);
         let viewport_w = (viewport_h * (16.0 / 9.0)).round();
         let recorded_vp = self.viewport_bounds.get();
         let actual_vp_w = f32::from(recorded_vp.size.width);
@@ -4601,15 +4610,34 @@ impl Render for MpvPreviewView {
                                             .absolute()
                                             .inset_0(),
                                         )
-                                        .when_some(self.waveform.clone(), |wave_el, wave| {
+                                        .when_some(wave_paint, |wave_el, paint| {
+                                            let paint_cache = self.waveform_paint_cache.clone();
                                             wave_el
                                                 .child(
-                                                    div()
-                                                        .absolute()
-                                                        .inset_0()
-                                                        .opacity(0.95)
-                                                        .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
+                                                    canvas(
+                                                        |_, _, _| {},
+                                                        move |bounds, _, window, _| {
+                                                            paint_waveform(&paint, &paint_cache, bounds, window);
+                                                        },
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
                                                 )
+                                                .when_some(wave_decoded_fraction, |el, decoded| {
+                                                    el.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .right_0()
+                                                            .left(relative(decoded))
+                                                            .bg(rgba(0xffffff0d))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(Spinner::new().xsmall()),
+                                                    )
+                                                })
                                                 .children({
                                                     let lanes = wave_lane_names.len().max(1) as f32;
                                                     let mono = theme_mono.clone();
@@ -4626,31 +4654,6 @@ impl Render for MpvPreviewView {
                                                             .text_color(rgb(0x808080))
                                                             .child(name.clone())
                                                     }).collect::<Vec<_>>()
-                                                })
-                                                .children({
-                                                    let lanes = wave_lane_names.len().max(1) as f32;
-                                                    let dur = self.state.duration.max(0.001);
-                                                    let mut caps = Vec::new();
-                                                    for (lane, runs) in wave_clip_runs.iter().enumerate() {
-                                                        let lane_top = lane as f32 / lanes;
-                                                        let lane_bottom = (lane + 1) as f32 / lanes;
-                                                        for &(start, end) in runs {
-                                                            let left = (start / dur).clamp(0.0, 1.0) as f32;
-                                                            let width = ((end - start) / dur).clamp(0.0, 1.0) as f32;
-                                                            let cap = || {
-                                                                div()
-                                                                    .absolute()
-                                                                    .left(relative(left))
-                                                                    .w(relative(width))
-                                                                    .min_w(px(1.0))
-                                                                    .h(px(2.0))
-                                                                    .bg(rgb(0xffd91a))
-                                                            };
-                                                            caps.push(cap().top(relative(lane_top)));
-                                                            caps.push(cap().top(relative(lane_bottom)).mt(px(-2.0)));
-                                                        }
-                                                    }
-                                                    caps
                                                 })
                                                 // Volume line (Swift `VolumeLineLayer`): solid while it sets the export
                                                 // volume, dashed while it only enlarges the waveform, dimmed while
@@ -5401,7 +5404,6 @@ impl Render for MpvPreviewView {
                                 .tooltip("Show the waveform in decibels, so quiet passages stay visible. Playback and export are unchanged.")
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     this.waveform_log_scale = *checked;
-                                    this.reextract_waveform(cx);
                                     cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(*checked));
                                     cx.notify();
                                 })),
@@ -5737,7 +5739,6 @@ impl Render for MpvPreviewView {
                                         this.export_gain_db =
                                             (this.export_gain_db - 1.0).clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
                                         this.sync_mpv_export_gain();
-                                        this.reextract_waveform(cx);
                                         if let Some(id) = this.active_item_id {
                                             cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                 item_id: id,
@@ -5756,7 +5757,6 @@ impl Render for MpvPreviewView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_gain_db = 0.0;
                                         this.sync_mpv_export_gain();
-                                        this.reextract_waveform(cx);
                                         if let Some(id) = this.active_item_id {
                                             cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                 item_id: id,
@@ -5776,7 +5776,6 @@ impl Render for MpvPreviewView {
                                         this.export_gain_db =
                                             (this.export_gain_db + 1.0).clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
                                         this.sync_mpv_export_gain();
-                                        this.reextract_waveform(cx);
                                         if let Some(id) = this.active_item_id {
                                             cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                 item_id: id,
@@ -6261,55 +6260,5 @@ mod tests {
             waveform_channel_names(3, Some("weird")),
             vec!["Channel 1", "Channel 2", "Channel 3"]
         );
-    }
-
-    #[::core::prelude::v1::test]
-    fn clipping_runs_mark_peaks_that_reach_full_scale_after_gain() {
-        let peaks = [-20.0_f32, -5.0, -5.5, -30.0, -5.0, -2.0];
-        let samples = peaks
-            .iter()
-            .enumerate()
-            .map(|(idx, &peak)| {
-                let mut sample = AudioMeterSample {
-                    timestamp_secs: idx as f64 * 0.05,
-                    channels: 2,
-                    ..AudioMeterSample::default()
-                };
-                sample.channel_peak_db[0] = peak;
-                sample
-            })
-            .collect();
-        let meter = AudioMeterTrack {
-            bucket_ms: 50,
-            channels: 2,
-            samples,
-        };
-        let close = |runs: &[(f64, f64)], expected: &[(f64, f64)]| {
-            runs.len() == expected.len()
-                && runs
-                    .iter()
-                    .zip(expected)
-                    .all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9)
-        };
-        // +5 dB clips the -5 dB buckets (and louder); the quiet right channel never clips.
-        let runs = clipping_runs(&meter, 2, 5.0, 0.0);
-        assert!(close(&runs[0], &[(0.05, 0.10), (0.20, 0.30)]), "{runs:?}");
-        assert!(runs[1].is_empty());
-        // +6 dB also clips the -5.5 dB bucket, joining the first run.
-        let runs = clipping_runs(&meter, 2, 6.0, 0.0);
-        assert!(close(&runs[0], &[(0.05, 0.15), (0.20, 0.30)]), "{runs:?}");
-        // A merge gap joins runs separated by a short quiet stretch.
-        let runs = clipping_runs(&meter, 2, 5.0, 0.1);
-        assert!(close(&runs[0], &[(0.05, 0.30)]), "{runs:?}");
-        // No gain: nothing here reaches full scale.
-        assert!(clipping_runs(&meter, 2, 0.0, 0.0)[0].is_empty());
-    }
-
-    #[::core::prelude::v1::test]
-    fn waveform_images_match_their_display_height() {
-        assert_eq!(waveform_image_height(2, true), 66);
-        assert_eq!(waveform_image_height(8, true), 84);
-        assert_eq!(waveform_image_height(2, false), 138);
-        assert_eq!(waveform_image_height(8, false), 138);
     }
 }

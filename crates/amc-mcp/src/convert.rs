@@ -1,7 +1,8 @@
 use crate::jobs::{
-    MAX_CONCURRENT_MCP_JOBS, McpJobRecord, McpJobState, mcp_jobs, prune_finished_mcp_jobs,
-    save_persisted_mcp_jobs, server_shutdown_flag,
+    MAX_CONCURRENT_MCP_JOBS, McpJobRecord, McpJobState, mcp_jobs, mcp_jobs_path,
+    prune_finished_mcp_jobs, save_persisted_mcp_jobs, server_shutdown_flag,
 };
+use amc_core::agent_jobs::{agent_job_cancel_requested, clear_agent_job_cancel};
 use crate::params::{
     apply_preset_option_overrides, mcp_fps_label, parse_audio_routing, parse_crop_aspect,
     parse_loudness_target, parse_media_adjustments, parse_preset, parse_subtitle_attachment,
@@ -571,22 +572,25 @@ pub(crate) fn handle_convert_media(
 ) -> Result<Value, String> {
     let req = ConversionRequest::parse(args, settings, binaries)?;
     let ctx = req.validate_for_execution(settings, binaries)?;
-    let started_at = std::time::Instant::now();
 
-    let outcome = match execute_conversion(&req, &ctx, cancel, |_| {}) {
-        Ok(o) => o,
-        Err(ConversionRunError::Cancelled) => return Err("Conversion cancelled".into()),
-        Err(ConversionRunError::Failed(msg)) => return Err(msg),
-    };
+    // Registered like a submitted job so the app's queue shows it while it runs.
+    let (job_id, _) = register_job(&req, cancel.clone(), false)?;
+    run_registered_job(job_id, &req, &ctx, cancel);
+    let record = mcp_jobs()
+        .lock()
+        .map_err(|_| "Job registry lock poisoned".to_string())?
+        .get(&job_id)
+        .cloned()
+        .ok_or("Conversion job record disappeared")?;
+    match record.state {
+        McpJobState::Done => {}
+        McpJobState::Failed => {
+            return Err(record.error.unwrap_or_else(|| "Conversion failed".into()));
+        }
+        _ => return Err("Conversion cancelled".into()),
+    }
 
-    finalize_completed_output(
-        &req,
-        &ctx,
-        &outcome.output_path,
-        started_at.elapsed().as_secs_f64(),
-    );
-
-    let out_str = outcome.output_path.display().to_string();
+    let out_str = record.output_path.display().to_string();
     let mut resp = json!({
         "status": "done",
         "output_path": out_str,
@@ -601,8 +605,8 @@ pub(crate) fn handle_convert_media(
         }
         _ => {}
     }
-    if !outcome.warnings.is_empty() {
-        resp["warnings"] = json!(outcome.warnings);
+    if !record.warnings.is_empty() {
+        resp["warnings"] = json!(record.warnings);
     }
     Ok(resp)
 }
@@ -615,8 +619,20 @@ pub(crate) fn handle_submit_conversion(
     let req = ConversionRequest::parse(args, settings, binaries)?;
     let ctx = req.validate_for_execution(settings, binaries)?;
 
-    let job_id = Uuid::new_v4();
     let job_cancel = Arc::new(AtomicBool::new(false));
+    let (job_id, initial_json) = register_job(&req, job_cancel.clone(), true)?;
+    std::thread::spawn(move || run_registered_job(job_id, &req, &ctx, job_cancel));
+    Ok(initial_json)
+}
+
+/// Adds a queued job to the registry and `mcp_jobs.json`. Background jobs are limited to
+/// `MAX_CONCURRENT_MCP_JOBS` per server.
+fn register_job(
+    req: &ConversionRequest,
+    cancel: CancelFlag,
+    background: bool,
+) -> Result<(Uuid, Value), String> {
+    let job_id = Uuid::new_v4();
     let record = McpJobRecord {
         id: job_id,
         owner_pid: std::process::id(),
@@ -631,116 +647,229 @@ pub(crate) fn handle_submit_conversion(
         error: None,
         created_at_utc: now_utc_secs(),
         finished_at_utc: None,
-        cancel_flag: job_cancel.clone(),
+        cancel_flag: cancel,
+        background,
     };
     let initial_json = record.to_json();
-    {
-        let mut guard = mcp_jobs()
-            .lock()
-            .map_err(|_| "Job registry lock poisoned".to_string())?;
-        if server_shutdown_flag().load(Ordering::Acquire) {
-            return Err("Server is shutting down; cannot submit new conversion jobs.".into());
-        }
+    let mut guard = mcp_jobs()
+        .lock()
+        .map_err(|_| "Job registry lock poisoned".to_string())?;
+    if server_shutdown_flag().load(Ordering::Acquire) {
+        return Err("Server is shutting down; cannot submit new conversion jobs.".into());
+    }
+    if background {
         let my_pid = std::process::id();
         let active_count = guard
             .values()
-            .filter(|r| r.owner_pid == my_pid && r.state.is_active())
+            .filter(|r| r.owner_pid == my_pid && r.background && r.state.is_active())
             .count();
         if active_count >= MAX_CONCURRENT_MCP_JOBS {
             return Err(format!(
                 "Too many concurrent jobs ({active_count}/{MAX_CONCURRENT_MCP_JOBS}). Wait for or cancel an active job before submitting another."
             ));
         }
-        guard.insert(job_id, record);
-        prune_finished_mcp_jobs(&mut guard);
+    }
+    guard.insert(job_id, record);
+    prune_finished_mcp_jobs(&mut guard);
+    save_persisted_mcp_jobs(&guard);
+    Ok((job_id, initial_json))
+}
+
+/// Publishes a running job's progress about once a second and turns a cancel request from the
+/// app (`mcp_job_cancels/<id>`) into a cancellation, until `done` is set.
+fn watch_registered_job(job_id: Uuid, job_cancel: CancelFlag, done: Arc<AtomicBool>) {
+    let jobs_file = mcp_jobs_path();
+    let mut saved_progress = 0.0;
+    let mut last_save = std::time::Instant::now();
+    while !done.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let cancel_requested = jobs_file
+            .as_deref()
+            .is_some_and(|file| agent_job_cancel_requested(file, job_id));
+        let Ok(mut guard) = mcp_jobs().lock() else {
+            return;
+        };
+        if done.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(rec) = guard.get_mut(&job_id) else {
+            return;
+        };
+        let mut changed = false;
+        if cancel_requested && matches!(rec.state, McpJobState::Queued | McpJobState::Running) {
+            job_cancel.store(true, Ordering::Release);
+            rec.state = McpJobState::Cancelling;
+            changed = true;
+        }
+        if rec.progress != saved_progress && last_save.elapsed().as_secs_f64() >= 1.0 {
+            saved_progress = rec.progress;
+            changed = true;
+        }
+        if changed {
+            last_save = std::time::Instant::now();
+            save_persisted_mcp_jobs(&guard);
+        }
+    }
+}
+
+/// Runs a registered job to its end state.
+fn run_registered_job(
+    job_id: Uuid,
+    req: &ConversionRequest,
+    ctx: &ConversionExecContext,
+    job_cancel: CancelFlag,
+) {
+    let job_started = std::time::Instant::now();
+    let finish_cancelled_early = || {
+        if let Ok(mut guard) = mcp_jobs().lock()
+            && let Some(rec) = guard.get_mut(&job_id)
+        {
+            rec.state = McpJobState::Cancelled;
+            rec.finished_at_utc = Some(now_utc_secs());
+            save_persisted_mcp_jobs(&guard);
+        }
+    };
+    if job_cancel.load(Ordering::Acquire) {
+        finish_cancelled_early();
+        return;
+    }
+    if let Ok(mut guard) = mcp_jobs().lock()
+        && let Some(rec) = guard.get_mut(&job_id)
+        && rec.state == McpJobState::Queued
+    {
+        rec.state = McpJobState::Running;
         save_persisted_mcp_jobs(&guard);
     }
 
-    std::thread::spawn(move || {
-        let job_started = std::time::Instant::now();
-        if job_cancel.load(Ordering::Acquire) {
-            if let Ok(mut guard) = mcp_jobs().lock()
-                && let Some(rec) = guard.get_mut(&job_id)
-            {
-                rec.state = McpJobState::Cancelled;
-                rec.finished_at_utc = Some(now_utc_secs());
-                save_persisted_mcp_jobs(&guard);
-            }
-            return;
-        }
-        if let Ok(mut guard) = mcp_jobs().lock()
-            && let Some(rec) = guard.get_mut(&job_id)
-            && rec.state == McpJobState::Queued
-        {
-            rec.state = McpJobState::Running;
-        }
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (job_cancel, done) = (job_cancel.clone(), done.clone());
+        std::thread::spawn(move || watch_registered_job(job_id, job_cancel, done))
+    };
 
-        let update_progress = |p: FfmpegProgress| {
-            if let Ok(mut guard) = mcp_jobs().lock()
-                && let Some(rec) = guard.get_mut(&job_id)
-            {
-                rec.progress = p.fraction;
-                rec.speed = p.speed_label();
-                rec.eta = p.eta_label();
-            }
-        };
-
-        let run_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute_conversion(&req, &ctx, job_cancel.clone(), update_progress)
-        })) {
-            Ok(res) => res,
-            Err(_) => Err(ConversionRunError::Failed(
-                "Internal worker panic during conversion job".into(),
-            )),
-        };
-
-        // Write metadata sidecar, completed-output ledger, and encode history BEFORE
-        // publishing `McpJobState::Done`, so `wait_for_job` observes artifacts on disk
-        // immediately and client EOF cannot terminate the worker mid-write.
-        if let Ok(ref outcome) = run_res
-            && !job_cancel.load(Ordering::Acquire)
-        {
-            finalize_completed_output(
-                &req,
-                &ctx,
-                &outcome.output_path,
-                job_started.elapsed().as_secs_f64(),
-            );
-        }
-
+    let update_progress = |p: FfmpegProgress| {
         if let Ok(mut guard) = mcp_jobs().lock()
             && let Some(rec) = guard.get_mut(&job_id)
         {
-            rec.finished_at_utc = Some(now_utc_secs());
-            let cancelled = rec.state == McpJobState::Cancelling
-                || rec.state == McpJobState::Cancelled
-                || job_cancel.load(Ordering::Acquire);
-            if cancelled {
-                rec.state = McpJobState::Cancelled;
-                rec.eta = None;
-            } else {
-                match run_res {
-                    Ok(outcome) => {
-                        rec.warnings = outcome.warnings;
-                        rec.output_path = outcome.output_path;
-                        rec.progress = 1.0;
-                        rec.eta = None;
-                        rec.state = McpJobState::Done;
-                    }
-                    Err(ConversionRunError::Cancelled) => {
-                        rec.state = McpJobState::Cancelled;
-                        rec.eta = None;
-                    }
-                    Err(ConversionRunError::Failed(err)) => {
-                        rec.state = McpJobState::Failed;
-                        rec.error = Some(err);
-                        rec.eta = None;
-                    }
+            rec.progress = p.fraction;
+            rec.speed = p.speed_label();
+            rec.eta = p.eta_label();
+        }
+    };
+
+    let run_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_conversion(req, ctx, job_cancel.clone(), update_progress)
+    })) {
+        Ok(res) => res,
+        Err(_) => Err(ConversionRunError::Failed(
+            "Internal worker panic during conversion job".into(),
+        )),
+    };
+
+    // Write metadata sidecar, completed-output ledger, and encode history BEFORE
+    // publishing `McpJobState::Done`, so `wait_for_job` observes artifacts on disk
+    // immediately and client EOF cannot terminate the worker mid-write.
+    if let Ok(ref outcome) = run_res
+        && !job_cancel.load(Ordering::Acquire)
+    {
+        finalize_completed_output(
+            req,
+            ctx,
+            &outcome.output_path,
+            job_started.elapsed().as_secs_f64(),
+        );
+    }
+
+    done.store(true, Ordering::Release);
+    let _ = watcher.join();
+    if let Ok(mut guard) = mcp_jobs().lock()
+        && let Some(rec) = guard.get_mut(&job_id)
+    {
+        rec.finished_at_utc = Some(now_utc_secs());
+        let cancelled = rec.state == McpJobState::Cancelling
+            || rec.state == McpJobState::Cancelled
+            || job_cancel.load(Ordering::Acquire);
+        if cancelled {
+            rec.state = McpJobState::Cancelled;
+            rec.eta = None;
+        } else {
+            match run_res {
+                Ok(outcome) => {
+                    rec.warnings = outcome.warnings;
+                    rec.output_path = outcome.output_path;
+                    rec.progress = 1.0;
+                    rec.eta = None;
+                    rec.state = McpJobState::Done;
+                }
+                Err(ConversionRunError::Cancelled) => {
+                    rec.state = McpJobState::Cancelled;
+                    rec.eta = None;
+                }
+                Err(ConversionRunError::Failed(err)) => {
+                    rec.state = McpJobState::Failed;
+                    rec.error = Some(err);
+                    rec.eta = None;
                 }
             }
-            save_persisted_mcp_jobs(&guard);
         }
-    });
+        save_persisted_mcp_jobs(&guard);
+    }
+    if let Some(file) = mcp_jobs_path() {
+        clear_agent_job_cancel(&file, job_id);
+    }
+}
 
-    Ok(initial_json)
+#[cfg(test)]
+mod app_cancel_tests {
+    use super::*;
+
+    #[test]
+    fn a_cancel_request_from_the_app_cancels_the_job() {
+        let job_id = Uuid::new_v4();
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        mcp_jobs().lock().unwrap().insert(
+            job_id,
+            McpJobRecord {
+                id: job_id,
+                owner_pid: std::process::id(),
+                input_path: "/in.mov".into(),
+                output_path: "/out.mp4".into(),
+                preset: "H264".into(),
+                state: McpJobState::Running,
+                progress: 0.25,
+                speed: None,
+                eta: None,
+                warnings: Vec::new(),
+                error: None,
+                created_at_utc: now_utc_secs(),
+                finished_at_utc: None,
+                cancel_flag: cancel.clone(),
+                background: true,
+            },
+        );
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (cancel, done) = (cancel.clone(), done.clone());
+            std::thread::spawn(move || watch_registered_job(job_id, cancel, done))
+        };
+        let file = mcp_jobs_path().unwrap();
+        amc_core::agent_jobs::request_agent_job_cancel(&file, job_id).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cancel.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        done.store(true, Ordering::Release);
+        watcher.join().unwrap();
+        clear_agent_job_cancel(&file, job_id);
+
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(
+            mcp_jobs().lock().unwrap()[&job_id].state,
+            McpJobState::Cancelling
+        );
+        let on_disk = amc_core::agent_jobs::load_agent_jobs(&file);
+        let saved = on_disk.iter().find(|j| j.id == job_id).unwrap();
+        assert_eq!(saved.state, "cancelling");
+        assert_eq!(saved.progress, 0.25);
+    }
 }

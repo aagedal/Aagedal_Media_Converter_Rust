@@ -1,9 +1,11 @@
 use super::merge_clips::{MERGE_CLIPS_HELP, MergeClipsState, is_merge_eligible};
 use crate::queue_card::DraggedQueueCard;
+use amc_core::queue_order::QueueEntry;
 use super::*;
 
 impl Render for ConverterAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_queue_order();
         if self.status_notice != self.status_notice_tracked {
             self.status_notice_tracked = self.status_notice.clone();
             self.status_notice_gen = self.status_notice_gen.wrapping_add(1);
@@ -97,6 +99,22 @@ impl Render for ConverterAppView {
             .unwrap_or(self.watch_pending_count);
         let entity = cx.entity().clone();
         let on_queue_page = self.active_page == ActivePage::Queue;
+        let shown_group_entries: Vec<QueueEntry> = self
+            .groups
+            .iter()
+            .filter(|g| {
+                self.queue_filter.matches(g.effective_status()) && self.group_matches_queue_search(g)
+            })
+            .map(|g| QueueEntry::Group(g.id))
+            .collect();
+        let shown_item_entries: Vec<QueueEntry> = self
+            .items
+            .iter()
+            .filter(|item| {
+                self.queue_filter.matches(item.status) && self.item_matches_queue_search(item)
+            })
+            .map(|item| QueueEntry::Item(item.id))
+            .collect();
         let group_cards: Vec<AnyElement> = if on_queue_page {
             self.groups
                 .iter()
@@ -361,23 +379,7 @@ impl Render for ConverterAppView {
                         });
                     }),
                     on_ungroup: Box::new(move |gid, _, cx| {
-                        e_ung.update(cx, |this, cx| {
-                            if let Some(pos) = this.groups.iter().position(|g| g.id == gid) {
-                                let grp = this.groups.remove(pos);
-                                let was_seq = grp.sequential_naming_enabled;
-                                if this.selected_group_id == Some(gid) {
-                                    this.selected_group_id = None;
-                                }
-                                for mut item in grp.items {
-                                    if was_seq {
-                                        item.custom_output_stem = None;
-                                    }
-                                    this.items.push(item);
-                                }
-                                this.persist_last_session();
-                                cx.notify();
-                            }
-                        });
+                        e_ung.update(cx, |this, cx| this.ungroup_in_place(gid, cx));
                     }),
                     on_reveal_output: Box::new(move |gid, _, cx| {
                         e_rev.update(cx, |this, _| {
@@ -563,16 +565,7 @@ impl Render for ConverterAppView {
                     }),
                     on_reorder_group: Box::new(move |src_gid, dst_gid, _, cx| {
                         e_greord.update(cx, |this, cx| {
-                            if let (Some(si), Some(di)) = (
-                                this.groups.iter().position(|g| g.id == src_gid),
-                                this.groups.iter().position(|g| g.id == dst_gid),
-                            ) && si != di
-                            {
-                                let grp = this.groups.remove(si);
-                                this.groups.insert(di, grp);
-                                this.persist_last_session();
-                                cx.notify();
-                            }
+                            this.drop_group_in_queue(src_gid, Some(QueueEntry::Group(dst_gid)), cx);
                         });
                     }),
                     on_child_context_menu: Rc::new(move |cid, position, _, cx| {
@@ -627,6 +620,14 @@ impl Render for ConverterAppView {
             Vec::new()
         };
 
+        let agent_cards = if on_queue_page {
+            self.render_agent_job_cards(cx)
+        } else {
+            Vec::new()
+        };
+        // Both lists were built with the same filters as the entry lists above.
+        let mut group_cards_by_entry: std::collections::HashMap<QueueEntry, AnyElement> =
+            shown_group_entries.into_iter().zip(group_cards).collect();
         let multi_select_active = self.selected_item_ids.len() >= 2;
         let eff_proc = self.settings.effective_filename_processing();
         let date_tag_shortcut = self
@@ -666,6 +667,7 @@ impl Render for ConverterAppView {
                 let e_reveal = entity.clone();
                 let e_copy = entity.clone();
                 let e_reorder = entity.clone();
+                let e_drop_group = entity.clone();
                 let e_reset = entity.clone();
                 let e_cancel = entity.clone();
                 let e_cancel_sub = entity.clone();
@@ -928,6 +930,11 @@ impl Render for ConverterAppView {
                             this.drop_queue_items_on_item(dragged_id, Some(target_id), cx);
                         });
                     }),
+                    on_drop_group: Box::new(move |gid, target_id, _, cx| {
+                        e_drop_group.update(cx, |this, cx| {
+                            this.drop_group_in_queue(gid, Some(QueueEntry::Item(target_id)), cx);
+                        });
+                    }),
                     on_toggle_date_tag: Box::new(move |id, _, cx| {
                         e_date.update(cx, |this, cx| {
                             if let Some(it) = this.find_item_mut(id) {
@@ -1082,6 +1089,16 @@ impl Render for ConverterAppView {
         } else {
             Vec::new()
         };
+        let mut item_cards_by_entry: std::collections::HashMap<QueueEntry, AnyElement> =
+            shown_item_entries.into_iter().zip(cards).collect();
+        let queue_cards: Vec<AnyElement> = self
+            .queue_order
+            .iter()
+            .filter_map(|entry| match entry {
+                QueueEntry::Group(_) => group_cards_by_entry.remove(entry),
+                QueueEntry::Item(_) => item_cards_by_entry.remove(entry),
+            })
+            .collect();
 
         let watch_drawer = self
             .show_watch_drawer
@@ -2215,7 +2232,9 @@ impl Render for ConverterAppView {
                                     )
                                 })
                                 .count();
-                        let queue_is_truly_empty = self.items.is_empty() && self.groups.is_empty();
+                        let queue_is_truly_empty = self.items.is_empty()
+                            && self.groups.is_empty()
+                            && self.agent_jobs.visible.is_empty();
                         let has_active_filter = self.queue_filter != QueueFilter::All
                             || !self.queue_search_query.is_empty();
                         el.child(
@@ -2482,11 +2501,16 @@ impl Render for ConverterAppView {
                                                         )),
                                                 )
                                                 .when_some(
-                                                    self.last_session
-                                                        .clone()
-                                                        .filter(|s| s.existing_clip_count() > 0),
+                                                    // Not while this session's own P2 drop is
+                                                    // being prepared: that drop is saved too.
+                                                    self.last_session.clone().filter(|s| {
+                                                        self.unprepared_p2_drop_paths().is_empty()
+                                                            && (s.existing_clip_count() > 0
+                                                                || !s.existing_pending_imports().is_empty())
+                                                    }),
                                                     |el, snap| {
-                                                        let cnt = snap.existing_clip_count();
+                                                        let cnt = snap.existing_clip_count()
+                                                            + snap.existing_pending_imports().len();
                                                         el.child(
                                                             div().mt_4().child(
                                                                 Button::new("empty-restore-session")
@@ -2509,8 +2533,8 @@ impl Render for ConverterAppView {
                                                 ),
                                         )
                                 })
-                                .children(group_cards)
-                                .children(cards)
+                                .children(queue_cards)
+                                .children(agent_cards)
                                 // Swift: dropping below the last row moves clips to the
                                 // end of the queue, taking grouped clips out of their group.
                                 .when(has_queue_entries, |el| {
@@ -2536,12 +2560,24 @@ impl Render for ConverterAppView {
                                                     this.drop_queue_items_on_item(drag.id, None, cx);
                                                 },
                                             ))
+                                            .drag_over::<crate::group_card::DraggedGroupCard>(
+                                                |style, _, _, _| {
+                                                    style
+                                                        .border_color(design::ring::DRAG_OVER)
+                                                        .bg(design::surface::CARD_DRAG_OVER)
+                                                },
+                                            )
+                                            .on_drop(cx.listener(
+                                                |this, drag: &crate::group_card::DraggedGroupCard, _, cx| {
+                                                    this.drop_group_in_queue(drag.id, None, cx);
+                                                },
+                                            ))
                                             .when(dragging, |el| {
                                                 el.child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme_muted)
-                                                        .child("Drop here to move clips to the end of the queue"),
+                                                        .child("Drop here to move to the end of the queue"),
                                                 )
                                             }),
                                     )
@@ -3252,6 +3288,41 @@ impl Render for ConverterAppView {
                                             this.p2_import_failure_message = None;
                                             cx.notify();
                                         })),
+                                ),
+                        ),
+                )
+            })
+            // Swift `settingsSyncNoticeOverlay`: settings arrived from another machine.
+            .when_some(self.settings_sync_notice.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_3()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("settings-sync-notice")
+                                .max_w(px(560.0))
+                                .px_3p5()
+                                .py_2()
+                                .rounded(design::radius::PILL)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(AmcIcon::CloudSync, 14.0, theme_fg))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme_fg)
+                                        .truncate()
+                                        .child(msg),
                                 ),
                         ),
                 )

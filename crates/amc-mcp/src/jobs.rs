@@ -1,4 +1,4 @@
-use amc_core::AppSettings;
+use amc_core::agent_jobs::AgentJob as PersistedMcpJob;
 use amc_media::CancelFlag;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -57,6 +57,9 @@ pub(crate) struct McpJobRecord {
     pub(crate) created_at_utc: u64,
     pub(crate) finished_at_utc: Option<u64>,
     pub(crate) cancel_flag: CancelFlag,
+    /// Started by `submit_conversion`, so it counts toward `MAX_CONCURRENT_MCP_JOBS`;
+    /// `convert_media` jobs run inside their own request.
+    pub(crate) background: bool,
 }
 
 impl McpJobRecord {
@@ -81,32 +84,23 @@ impl McpJobRecord {
 static MCP_JOBS: OnceLock<Mutex<HashMap<Uuid, McpJobRecord>>> = OnceLock::new();
 static SERVER_SHUTDOWN: OnceLock<CancelFlag> = OnceLock::new();
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct PersistedMcpJob {
-    id: Uuid,
-    #[serde(default)]
-    owner_pid: Option<u32>,
-    input_path: PathBuf,
-    output_path: PathBuf,
-    preset: String,
-    state: String,
-    progress: f64,
-    speed: Option<String>,
-    eta: Option<String>,
-    warnings: Vec<String>,
-    error: Option<String>,
-    created_at_utc: u64,
-    finished_at_utc: Option<u64>,
-}
-
 pub(crate) fn server_shutdown_flag() -> CancelFlag {
     SERVER_SHUTDOWN
         .get_or_init(|| Arc::new(AtomicBool::new(false)))
         .clone()
 }
 
-fn mcp_jobs_path() -> Option<PathBuf> {
-    AppSettings::config_path().and_then(|p| p.parent().map(|d| d.join("mcp_jobs.json")))
+/// `mcp_jobs.json` beside the settings file, which the app reads to show agent jobs in its
+/// queue. Unit tests use their own file so they never reach the app.
+pub(crate) fn mcp_jobs_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/amc-mcp-test-jobs.json"))
+    }
+    #[cfg(not(test))]
+    {
+        amc_core::agent_jobs::agent_jobs_path()
+    }
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -193,6 +187,7 @@ fn load_persisted_mcp_jobs() -> HashMap<Uuid, McpJobRecord> {
                 created_at_utc: item.created_at_utc,
                 finished_at_utc: item.finished_at_utc,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
+                background: true,
             },
         );
     }

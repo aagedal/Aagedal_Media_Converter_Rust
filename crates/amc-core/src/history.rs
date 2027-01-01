@@ -1488,6 +1488,20 @@ impl SavedEncodingGroup {
         }
     }
 
+    /// The group with only the clips whose source files still exist, or `None` if none do.
+    pub fn with_existing_items(&self) -> Option<Self> {
+        let items: Vec<SavedQueueItem> = self
+            .items
+            .iter()
+            .filter(|item| item.source_path.exists())
+            .cloned()
+            .collect();
+        (!items.is_empty()).then(|| Self {
+            items,
+            ..self.clone()
+        })
+    }
+
     pub fn into_group(self) -> crate::group::EncodingGroup {
         let items = self
             .items
@@ -1513,6 +1527,14 @@ pub struct LastSessionSnapshot {
     pub items: Vec<SavedQueueItem>,
     #[serde(default)]
     pub groups: Vec<SavedEncodingGroup>,
+    /// Where the clips and groups sat in the queue. Older snapshots have none; the app then
+    /// shows the groups first, as it used to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<crate::queue_order::SavedQueueSlot>,
+    /// Dropped files still waiting for their P2 clips to be prepared when the session was
+    /// saved. Watch-folder files among them aren't picked up again, so a restore adds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_imports: Vec<PathBuf>,
 }
 
 impl LastSessionSnapshot {
@@ -1535,7 +1557,34 @@ impl LastSessionSnapshot {
             selected_preset: Some(selected_preset),
             items: items.iter().map(SavedQueueItem::from_queue_item).collect(),
             groups: groups.iter().map(SavedEncodingGroup::from_group).collect(),
+            order: Vec::new(),
+            pending_imports: Vec::new(),
         }
+    }
+
+    /// Records dropped files still waiting to be prepared (see `pending_imports`).
+    pub fn with_pending_imports(mut self, paths: Vec<PathBuf>) -> Self {
+        self.pending_imports = paths;
+        self
+    }
+
+    /// The waiting dropped files (see `pending_imports`) that still exist.
+    pub fn existing_pending_imports(&self) -> Vec<PathBuf> {
+        self.pending_imports.iter().filter(|p| p.exists()).cloned().collect()
+    }
+
+    /// Records the queue order, as rows of `items` and `groups` given to
+    /// `from_queue_and_groups`.
+    pub fn with_order(
+        mut self,
+        order: &[crate::queue_order::QueueEntry],
+        items: &[QueueItem],
+        groups: &[crate::group::EncodingGroup],
+    ) -> Self {
+        let item_ids: Vec<_> = items.iter().map(|i| i.id).collect();
+        let group_ids: Vec<_> = groups.iter().map(|g| g.id).collect();
+        self.order = crate::queue_order::saved_queue_slots(order, &item_ids, &group_ids);
+        self
     }
 
     pub fn load() -> Option<Self> {
@@ -1575,22 +1624,7 @@ impl LastSessionSnapshot {
     pub fn existing_groups(&self) -> Vec<SavedEncodingGroup> {
         self.groups
             .iter()
-            .filter_map(|g| {
-                let items: Vec<SavedQueueItem> = g
-                    .items
-                    .iter()
-                    .filter(|item| item.source_path.exists())
-                    .cloned()
-                    .collect();
-                if items.is_empty() {
-                    None
-                } else {
-                    Some(SavedEncodingGroup {
-                        items,
-                        ..g.clone()
-                    })
-                }
-            })
+            .filter_map(SavedEncodingGroup::with_existing_items)
             .collect()
     }
 
@@ -1891,6 +1925,60 @@ mod tests {
         assert_eq!(restored[0].preset, Some(ExportPreset::ProRes));
         assert!(restored[0].concat_enabled);
         assert_eq!(restored[0].items.len(), 2);
+        // No order was recorded, so none is written.
+        assert!(loaded.order.is_empty());
+        assert!(!fs::read_to_string(&snap_path).unwrap().contains("\"order\""));
+    }
+
+    #[test]
+    fn last_session_snapshot_keeps_the_queue_order() {
+        use crate::queue_order::{QueueEntry, SavedQueueSlot};
+        let dir = tempfile::tempdir().unwrap();
+        let items = vec![
+            QueueItem::new(dir.path().join("a.mov")),
+            QueueItem::new(dir.path().join("b.mov")),
+        ];
+        let grp = crate::group::EncodingGroup::new(
+            "Roll",
+            vec![QueueItem::new(dir.path().join("c.mov"))],
+        );
+        let order = [
+            QueueEntry::Item(items[1].id),
+            QueueEntry::Group(grp.id),
+            QueueEntry::Item(items[0].id),
+        ];
+        let groups = [grp];
+        let snap = LastSessionSnapshot::from_queue_and_groups(ExportPreset::H264, &items, &groups)
+            .with_order(&order, &items, &groups);
+        let path = dir.path().join("last_session.json");
+        snap.save_to(&path).unwrap();
+        assert_eq!(
+            LastSessionSnapshot::load_from(&path).unwrap().order,
+            vec![
+                SavedQueueSlot::Item(1),
+                SavedQueueSlot::Group(0),
+                SavedQueueSlot::Item(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn last_session_snapshot_keeps_p2_files_still_to_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let card_file = dir.path().join("0001AB.MXF");
+        std::fs::write(&card_file, b"x").unwrap();
+        let gone = dir.path().join("0002AB.MXF");
+        let snap = LastSessionSnapshot::from_queue_and_groups(ExportPreset::H264, &[], &[])
+            .with_pending_imports(vec![card_file.clone(), gone]);
+        let path = dir.path().join("last_session.json");
+        snap.save_to(&path).unwrap();
+        let loaded = LastSessionSnapshot::load_from(&path).unwrap();
+        assert_eq!(loaded.existing_pending_imports(), vec![card_file]);
+
+        // Snapshots saved before there were any have none.
+        let old = r#"{"saved_at_utc": 1, "selected_preset": null, "items": []}"#;
+        let old: LastSessionSnapshot = serde_json::from_str(old).unwrap();
+        assert!(old.pending_imports.is_empty());
     }
 
     #[test]

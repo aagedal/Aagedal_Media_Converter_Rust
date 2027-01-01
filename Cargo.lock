@@ -219,10 +219,13 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "directories",
+ "futures-lite",
  "image",
  "libloading",
+ "oo7 0.6.0",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
  "uuid",
@@ -234,6 +237,7 @@ name = "amc-metadata"
 version = "5.0.0-alpha.1"
 dependencies = [
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
 ]

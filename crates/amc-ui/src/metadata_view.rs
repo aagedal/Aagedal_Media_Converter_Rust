@@ -1,7 +1,8 @@
 use crate::design;
 use amc_core::{
-    C2paStatus, MediaMetadata, MetadataCompareRow, QueueItem, QueueItemId, format_bitrate,
-    format_bytes, format_duration, render_metadata_plain_text, render_metadata_report_html,
+    C2paData, C2paStatus, C2paThumbnail, MediaMetadata, MetadataCompareRow, QueueItem,
+    QueueItemId, format_bitrate, format_bytes, format_duration, render_metadata_plain_text,
+    render_metadata_report_html,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -382,7 +383,7 @@ pub fn render_metadata_viewer(
                                 "File & Container".into(),
                                 "Subtitles & Data Tracks".into(),
                                 "Chapters".into(),
-                                "C2PA Content Credentials".into(),
+                                C2PA_SECTION_TITLE.into(),
                                 "Camera & Production".into(),
                                 "XMP Metadata".into(),
                                 "Container Tags".into(),
@@ -1027,6 +1028,7 @@ fn render_single_metadata(
     let mut sections: Vec<AnyElement> = Vec::new();
 
     // 1. Container & C2PA
+    let timecode_rows = MediaMetadata::timecode_rows(&[meta]);
     let mut container_rows = vec![("File", name.to_string())];
     if let Some(f) = &meta.format_long_name {
         container_rows.push(("Format", f.clone()));
@@ -1045,8 +1047,28 @@ fn render_single_metadata(
     if let Some(br) = meta.bit_rate {
         container_rows.push(("Overall Bitrate", format_bitrate(br)));
     }
-    if let Some(tc) = &meta.timecode {
-        container_rows.push(("Timecode", tc.clone()));
+    if let Some(url) = meta.source_url() {
+        container_rows.push(("Source URL", url));
+    }
+    if let Some(created) = meta.date_created_display() {
+        container_rows.push(("Date Created", created));
+    }
+    if let Some(modified) = meta.date_modified_display() {
+        container_rows.push(("Date Modified", modified));
+    }
+    for (label, values) in &timecode_rows {
+        if let Some(Some(tc)) = values.first() {
+            container_rows.push((label.as_str(), tc.clone()));
+        }
+    }
+    if !meta.broadcast_services.is_empty() {
+        container_rows.push(("Broadcast Service", meta.broadcast_services.join("\n")));
+    }
+    if let Some(id) = meta.live_photo_id() {
+        container_rows.push(("Live Photo ID", id));
+    }
+    if !meta.warnings.is_empty() {
+        container_rows.push(("Warnings", meta.warnings.join("\n")));
     }
     container_rows.push(("C2PA Content Credentials", meta.c2pa.label()));
 
@@ -1193,6 +1215,12 @@ fn render_single_metadata(
                 .map(|l| format!(" ({l})"))
                 .unwrap_or_default();
             rows.push(("Channels", format!("{ch}{layout}")));
+        }
+        if let Some(label) = &a.mca_label {
+            rows.push(("Channel Label", label.clone()));
+        }
+        if let Some(group) = &a.mca_soundfield_group {
+            rows.push(("Soundfield Group", group.clone()));
         }
         if let Some(sr) = a.sample_rate {
             rows.push(("Sample Rate", format!("{sr} Hz")));
@@ -1380,106 +1408,29 @@ fn render_single_metadata(
         }
     }
 
-    // 5b. C2PA Content Credentials (pure-Rust JUMBF/CBOR manifest details)
+    // 5b. Content Credentials: Swift's `C2PADisplayField` rows, then the signed thumbnails,
+    // disclosure note and verification links.
     if let Some(c2pa) = &meta.c2pa_data
-        && let Some(active) = c2pa.active_manifest()
+        && c2pa.active_manifest().is_some()
     {
-        let mut rows = vec![
-            ("Source", c2pa.source.clone()),
-            ("Manifests", c2pa.manifests.len().to_string()),
-            ("Active Label", active.label.clone()),
-        ];
-        if !active.claim.claim_generator.is_empty() {
-            let gen_str = match &active.claim.claim_generator_version {
-                Some(v) => format!("{} ({v})", active.claim.claim_generator),
-                None => active.claim.claim_generator.clone(),
-            };
-            rows.push(("Claim Generator", gen_str));
-        }
-        if let Some(signer) = &active.signature.signer_name {
-            rows.push(("Signer", signer.clone()));
-        }
-        if let Some(alg) = &active.signature.algorithm {
-            rows.push(("Signature Algorithm", alg.clone()));
-        }
-        if let Some(title) = &active.claim.title {
-            rows.push(("Claim Title", title.clone()));
-        }
-        if !active.claim.assertion_labels.is_empty() {
-            rows.push(("Assertions", active.claim.assertion_labels.join(", ")));
-        }
-        if !active.actions.is_empty() {
-            let summary = active
-                .actions
-                .iter()
-                .map(|a| a.action.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            rows.push(("Actions", summary));
-        }
-        let ai_badge = active.is_ai_generated.then(|| {
-            div()
-                .px_2()
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .bg(rgba(0xf59e0b2e))
-                .text_xs()
-                .text_color(rgb(0xfcd34d))
-                .child("Digital Source Type: AI-Generated Content")
-        });
+        let mut rows = amc_core::c2pa_display_rows(c2pa);
+        rows.push(("Stored In", c2pa.source.clone()));
         if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
             sections.push(section_card(
-                "C2PA Content Credentials",
+                C2PA_SECTION_TITLE,
                 border,
                 muted,
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .when_some(ai_badge, |el, b| el.child(b))
                     .child(grid)
-                    .child(
-                        div()
-                            .mt_1()
-                            .p_2()
-                            .rounded(design::radius::SM)
-                            .bg(design::surface::SUBSURFACE)
-                            .border(design::HAIRLINE)
-                            .border_color(design::ring::SUBTLE)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Note: Embedded C2PA manifest metadata is displayed without remote trust-list cryptographic verification. Verify signatures online:"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("c2pa-verify-cc")
-                                            .outline()
-                                            .xsmall()
-                                            .label("Content Credentials Verify ↗")
-                                            .on_click(|_, _, cx| {
-                                                cx.open_url("https://contentcredentials.org/verify");
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("c2pa-verify-sony")
-                                            .outline()
-                                            .xsmall()
-                                            .label("Sony Authenticity ↗")
-                                            .on_click(|_, _, cx| {
-                                                cx.open_url("https://creatorscloud.sony.net/cameraauthenticity/");
-                                            }),
-                                    ),
-                            ),
-                    )
+                    .child(render_c2pa_disclosure(
+                        "c2pa",
+                        &[("This file".into(), c2pa)],
+                        fg,
+                        muted,
+                    ))
                     .into_any_element(),
             ));
         }
@@ -1815,6 +1766,15 @@ fn render_multi_compare_metadata(
     let visible: Vec<&MetadataCompareRow> =
         amc_core::filter_comparison_rows(all_rows, query, diffs_only);
     let file_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+    // Each file's signed thumbnails are captioned with its name.
+    let c2pa_entries: Vec<(SharedString, &C2paData)> = targets
+        .iter()
+        .filter_map(|t| Some((SharedString::from(t.name.clone()), t.meta.c2pa_data.as_ref()?)))
+        .collect();
+    let any_c2pa = !c2pa_entries.is_empty()
+        || targets
+            .iter()
+            .any(|t| matches!(t.meta.c2pa, C2paStatus::Present { .. }));
 
     let size_delta = if targets.len() == 2 {
         match (targets[0].meta.size_bytes, targets[1].meta.size_bytes) {
@@ -2134,11 +2094,7 @@ fn render_multi_compare_metadata(
                     }))
                 })
         }))
-        .when(
-            targets
-                .iter()
-                .any(|t| matches!(t.meta.c2pa, C2paStatus::Present { .. })),
-            |el| {
+        .when(any_c2pa, |el| {
             el.child(
                 div()
                     .w_full()
@@ -2147,43 +2103,148 @@ fn render_multi_compare_metadata(
                     .bg(design::surface::CARD)
                     .border(design::HAIRLINE)
                     .border_color(design::ring::DEFAULT)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("C2PA Content Credentials detected — verify signatures online:"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("mc-c2pa-verify-cc")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Content Credentials Verify ↗")
-                                    .on_click(|_, _, cx| {
-                                        cx.open_url("https://contentcredentials.org/verify");
-                                    }),
-                            )
-                            .child(
-                                Button::new("mc-c2pa-verify-sony")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Sony Authenticity ↗")
-                                    .on_click(|_, _, cx| {
-                                        cx.open_url("https://creatorscloud.sony.net/cameraauthenticity/");
-                                    }),
-                            ),
-                    ),
+                    .child(render_c2pa_disclosure("mc-c2pa", &c2pa_entries, fg, muted)),
             )
         })
         .into_any_element()
+}
+
+
+const C2PA_SECTION_TITLE: &str = "Content Authenticity (C2PA)";
+
+/// Swift `ComparisonMetadataView.c2paDisclosureView`: the signed thumbnails, the note that
+/// signatures aren't verified here, and links to services that do verify them. `entries`
+/// pairs a caption (the file name, or "This file") with each file's credentials.
+fn render_c2pa_disclosure(
+    id_prefix: &str,
+    entries: &[(SharedString, &C2paData)],
+    fg: Hsla,
+    muted: Hsla,
+) -> AnyElement {
+    const VERIFICATION_LINKS: [(&str, &str); 3] = [
+        ("Content Credentials", "https://verify.contentauthenticity.org/"),
+        (
+            "Adobe Content Authenticity",
+            "https://contentauthenticity.adobe.com/inspect",
+        ),
+        (
+            "Sony Self Checker",
+            "https://digitalsignatureself-checker.authenticity.sony.net",
+        ),
+    ];
+    let thumbnail = |thumb: &C2paThumbnail, caption: SharedString| {
+        let format = c2pa_thumbnail_format(thumb)?;
+        let image = Arc::new(Image::from_bytes(format, thumb.data.clone()));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .max_w(px(160.0))
+                .child(
+                    div()
+                        .h(px(100.0))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .child(img(image).h_full().object_fit(ObjectFit::Contain)),
+                )
+                .child(div().text_xs().text_color(muted).truncate().child(caption)),
+        )
+    };
+    let thumbnails: Vec<Div> = entries
+        .iter()
+        .filter_map(|(caption, data)| {
+            let manifest = data.active_manifest()?;
+            let images: Vec<Div> = [
+                manifest
+                    .claim_thumbnail
+                    .as_ref()
+                    .and_then(|t| thumbnail(t, caption.clone())),
+                manifest
+                    .ingredient_thumbnail
+                    .as_ref()
+                    .and_then(|t| thumbnail(t, "Ingredient".into())),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            (!images.is_empty()).then(|| div().flex().items_start().gap_2().children(images))
+        })
+        .collect();
+    div()
+        .p_2()
+        .rounded(design::radius::SM)
+        .bg(design::surface::SUBSURFACE)
+        .border(design::HAIRLINE)
+        .border_color(design::ring::SUBTLE)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .when(!thumbnails.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child("Signed Thumbnails"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_4()
+                    .pb_1()
+                    .children(thumbnails),
+            )
+        })
+        .child(div().text_xs().text_color(muted).child(
+            "Signer details are read from the signing certificate. This app does not verify \
+             C2PA signatures or check signers against a trust list; use one of the services \
+             below for that.",
+        ))
+        .child(
+            div()
+                .mt_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child("Verification Resources"),
+        )
+        .child(
+            div().flex().flex_wrap().items_center().gap_2().children(
+                VERIFICATION_LINKS.iter().enumerate().map(|(i, (title, url))| {
+                    let url = *url;
+                    Button::new(SharedString::from(format!("{id_prefix}-verify-{i}")))
+                        .outline()
+                        .xsmall()
+                        .label(format!("{title} ↗"))
+                        .on_click(move |_, _, cx| cx.open_url(url))
+                }),
+            ),
+        )
+        .into_any_element()
+}
+
+/// The image format of a signed thumbnail, by its bytes (then its declared media type);
+/// `None` for formats GPUI can't draw, such as HEIC.
+fn c2pa_thumbnail_format(thumb: &C2paThumbnail) -> Option<ImageFormat> {
+    let data = thumb.data.as_slice();
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(ImageFormat::Jpeg);
+    }
+    if data.starts_with(b"\x89PNG") {
+        return Some(ImageFormat::Png);
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    match thumb.media_type.as_deref()?.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/png" => Some(ImageFormat::Png),
+        "image/webp" => Some(ImageFormat::Webp),
+        _ => None,
+    }
 }
 
 fn render_multi_comparison_html(
@@ -2231,7 +2292,7 @@ fn render_multi_comparison_html(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Metadata Comparison</title>\
          <style>@page{{size:A4;margin:14mm;}}body{{background:#111216;color:#e5e7eb;font-family:system-ui,sans-serif;padding:24px}}\
          table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #2b2f3a;padding:8px 10px;text-align:left;font-size:13px}}\
-         th{{background:#181b22}}tr.diff{{background:rgba(59,130,246,0.14)}}tr.hdr td{{font-weight:600;background:rgba(255,255,255,0.06)}}\
+         td{{white-space:pre-line}}th{{background:#181b22}}tr.diff{{background:rgba(59,130,246,0.14)}}tr.hdr td{{font-weight:600;background:rgba(255,255,255,0.06)}}\
          @media print{{body{{background:#ffffff;color:#0f172a;padding:0;}}th{{background:#f1f5f9;color:#0f172a;}}th,td{{border-color:#cbd5e1;color:#0f172a;}}tr.diff{{background:#dbeafe;}}}}</style>\
          </head><body><h1>Metadata Comparison{filter_note}</h1>\
          <table><thead><tr><th>Field</th>{th_cols}</tr></thead><tbody>\n{tr}</tbody></table></body></html>"

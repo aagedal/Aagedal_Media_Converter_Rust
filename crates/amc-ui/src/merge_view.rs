@@ -5,18 +5,19 @@ use crate::mpv_preview::{
     render_audio_meter, render_stereo_audio_meter,
 };
 use crate::queue_card::render_draggable_file_chip;
+use crate::waveform_paint::{WaveformPaintCache, WaveformPaintInput, paint_waveform};
 use amc_core::{
     AudioMeterTrack, EncodingGroupId, ExportPreset, KeyframeIndex, METER_FLOOR_DB,
     MergeClip, MergeCompatibility, MergeMode, MergePlan, MergeResolution, MergeTransition,
     PresetOptions, QueueItemId, StitchingTimeline, TimelineEditHistory, TimelineMarker, TrimPlan,
-    analyze_conformance, check_stream_copy_compatibility, format_duration, format_timecode,
+    WaveformAmplitudeScale, WaveformEnvelope, analyze_conformance,
+    check_stream_copy_compatibility, format_duration, format_timecode,
 };
-use amc_core::merge::{AudioMeterGroup, StreamCopyEdit};
+use amc_core::merge::{AudioMeterGroup, LoadedClipTrims, StreamCopyEdit};
 use amc_media::{
     CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
     extract_audio_meter_track_for_stream, extract_audio_meter_track_with_channels,
-    extract_filmstrip_png,
-    extract_waveform_png_with_scale, probe_file, probe_keyframes,
+    decode_waveform_envelopes, extract_filmstrip_png, probe_file, probe_keyframes,
     run_conformance_merge_with_options, run_merge_reporting,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,7 +26,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -43,9 +44,9 @@ pub enum MergeEvent {
         clips: Vec<MergeClip>,
         markers: Vec<TimelineMarker>,
         master_name: String,
-        /// The group's clips as the editor last loaded or saved them, so the save can keep
-        /// queue changes made since (see `reconcile_timeline_save_with_group`).
-        loaded_item_ids: Vec<QueueItemId>,
+        /// The group's clips and trims as the editor last loaded or saved them, so the save
+        /// can keep queue changes made since (see `reconcile_timeline_save_with_group`).
+        loaded_trims: Vec<(QueueItemId, LoadedClipTrims)>,
     },
     Completed {
         output_path: PathBuf,
@@ -397,7 +398,10 @@ pub struct MergeView {
     peak_hold_r_db: f32,
     track_visuals: TrackVisualStyle,
     clip_filmstrips: HashMap<PathBuf, Arc<RenderImage>>,
-    clip_waveforms: HashMap<PathBuf, Arc<RenderImage>>,
+    /// One envelope per source, all channels merged (Swift `PreviewAssets.waveformEnvelope`).
+    clip_waveforms: HashMap<PathBuf, Arc<Vec<WaveformEnvelope>>>,
+    /// Built waveform paths per clip block.
+    clip_wave_paint: HashMap<QueueItemId, Rc<RefCell<Option<WaveformPaintCache>>>>,
     visuals_requested: HashSet<PathBuf>,
     clip_keyframes: HashMap<PathBuf, KeyframeIndex>,
     keyframes_requested: HashSet<PathBuf>,
@@ -451,6 +455,9 @@ pub struct MergeView {
     merges_clips: bool,
     /// Group state at load or last save; edits since then are unsaved.
     group_baseline: Option<GroupBaseline>,
+    /// The queue's trims for the group's clips at load or last save. Stream Copy aligns
+    /// the baseline's trims to keyframes, so it can't tell a queue trim edit on its own.
+    group_queue_trims: HashMap<QueueItemId, TrimPlan>,
     /// Save / Discard / Cancel prompt shown when leaving with unsaved group edits.
     leave_prompt: Option<LeaveIntent>,
     /// The load behind `LeaveIntent::Replace`, run once the prompt is answered.
@@ -555,6 +562,7 @@ impl MergeView {
             track_visuals: TrackVisualStyle::StripAndWave,
             clip_filmstrips: HashMap::new(),
             clip_waveforms: HashMap::new(),
+            clip_wave_paint: HashMap::new(),
             visuals_requested: HashSet::new(),
             clip_keyframes: HashMap::new(),
             keyframes_requested: HashSet::new(),
@@ -595,6 +603,7 @@ impl MergeView {
             group_locked: false,
             merges_clips: true,
             group_baseline: None,
+            group_queue_trims: HashMap::new(),
             leave_prompt: None,
             pending_load: None,
             save_continues: false,
@@ -830,6 +839,7 @@ impl MergeView {
         self.group_locked = false;
         self.merges_clips = true;
         self.group_baseline = None;
+        self.group_queue_trims.clear();
         self.leave_prompt = None;
         self.pending_load = None;
         self.trim_drag = None;
@@ -844,6 +854,8 @@ impl MergeView {
         let active_paths: HashSet<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
         self.clip_filmstrips.retain(|p, _| active_paths.contains(p));
         self.clip_waveforms.retain(|p, _| active_paths.contains(p));
+        let active_ids: HashSet<QueueItemId> = self.clips.iter().map(|c| c.id).collect();
+        self.clip_wave_paint.retain(|id, _| active_ids.contains(id));
         self.clip_audio_meters.retain(|p, _| active_paths.contains(p));
         self.clip_keyframes.retain(|p, _| active_paths.contains(p));
         // Forget requests with the indices, or a clip seen before is never scanned again.
@@ -915,18 +927,23 @@ impl MergeView {
         let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
             return;
         };
-        let to_load: Vec<(PathBuf, Option<f64>, bool)> = self
+        let to_load: Vec<(PathBuf, Option<f64>, bool, u32)> = self
             .clips
             .iter()
             .filter_map(|c| {
                 if self.visuals_requested.insert(c.path.clone()) {
-                    Some((c.path.clone(), c.source_duration.filter(|&d| d > 0.0), c.has_audio))
+                    Some((
+                        c.path.clone(),
+                        c.source_duration.filter(|&d| d > 0.0),
+                        c.has_audio,
+                        c.audio_channels.unwrap_or(2),
+                    ))
                 } else {
                     None
                 }
             })
             .collect();
-        for (path, duration, has_audio) in to_load {
+        for (path, duration, has_audio, channels) in to_load {
             let ff_strip = ffmpeg.clone();
             let path_strip_bg = path.clone();
             let path_strip_key = path.clone();
@@ -952,26 +969,27 @@ impl MergeView {
                 let ff_wave = ffmpeg.clone();
                 let path_wave_bg = path.clone();
                 let path_wave_key = path.clone();
-                let wave_gain = self.waveform_gain_scale;
                 cx.spawn(async move |this, cx| {
                     let wave = cx
                         .background_executor()
                         .spawn(async move {
-                            extract_waveform_png_with_scale(
+                            let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+                            decode_waveform_envelopes(
                                 &ff_wave,
                                 &path_wave_bg,
-                                360,
-                                44,
-                                false,
-                                wave_gain,
+                                None,
+                                channels,
+                                duration.unwrap_or(0.0),
+                                &cancel,
+                                |_| {},
                             )
-                                .ok()
-                                .and_then(|png| png_bytes_to_render_image(&png))
+                            .ok()
+                            .and_then(|channels| WaveformEnvelope::merging(&channels))
                         })
                         .await;
-                    if let Some(img) = wave {
+                    if let Some(envelope) = wave {
                         let _ = this.update(cx, |view, cx| {
-                            view.clip_waveforms.insert(path_wave_key, img);
+                            view.clip_waveforms.insert(path_wave_key, Arc::new(vec![envelope]));
                             cx.notify();
                         });
                     }
@@ -1289,34 +1307,7 @@ impl MergeView {
             8 => 16.0,
             _ => 1.0,
         };
-        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
-            cx.notify();
-            return;
-        };
-        self.clip_waveforms.clear();
-        let gain = self.waveform_gain_scale;
-        let unique_paths: HashSet<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
-        for path in unique_paths {
-            let ff = ffmpeg.clone();
-            let p_bg = path.clone();
-            cx.spawn(async move |this, cx| {
-                let wave = cx
-                    .background_executor()
-                    .spawn(async move {
-                        extract_waveform_png_with_scale(&ff, &p_bg, 360, 44, false, gain)
-                            .ok()
-                            .and_then(|png| png_bytes_to_render_image(&png))
-                    })
-                    .await;
-                if let Some(img) = wave {
-                    let _ = this.update(cx, |view, cx| {
-                        view.clip_waveforms.insert(path, img);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
+        // Envelopes keep full precision, so a new gain only repaints.
         cx.notify();
     }
 
@@ -1432,10 +1423,50 @@ impl MergeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let queue_trims = clips.iter().map(|c| (c.id, c.trim.clone())).collect();
         self.load_clips(clips, group_name, preset, preferred_mode, window, cx);
         self.markers = markers;
         self.editing_group_id = Some(group_id);
+        self.group_queue_trims = queue_trims;
         self.mark_group_saved(cx);
+    }
+
+    /// Shows the timeline a save wrote to the group, which keeps queue changes made while the
+    /// editor was open (see `reconcile_timeline_save_with_group`), and records it as saved.
+    pub fn adopt_saved_group_timeline(
+        &mut self,
+        clips: Vec<MergeClip>,
+        markers: Vec<TimelineMarker>,
+        cx: &mut Context<Self>,
+    ) {
+        // The queue now holds exactly these trims, before any keyframe alignment below.
+        self.group_queue_trims = clips.iter().map(|c| (c.id, c.trim.clone())).collect();
+        if clips != self.clips || markers != self.markers {
+            self.pause_playback(cx);
+            self.trim_drag = None;
+            self.range_in = None;
+            self.range_out = None;
+            self.clips = clips;
+            self.markers = markers;
+            // Undo steps describe the timeline before the queue's changes; restoring one
+            // could bring back a clip the queue took out of the group.
+            self.history.clear();
+            let ids: HashSet<QueueItemId> = self.clips.iter().map(|c| c.id).collect();
+            self.selected_clip_ids.retain(|id| ids.contains(id));
+            if self.selected_clip_id.is_some_and(|id| !ids.contains(&id)) {
+                self.selected_clip_id = self.clips.first().map(|c| c.id);
+            }
+            // Clips the queue added need their visuals and durations.
+            self.schedule_clip_visuals(cx);
+            self.probe_clips_without_duration(cx);
+            self.seek_sequence(self.playhead, false, cx);
+        }
+        self.mark_group_saved(cx);
+        // Trims taken from the queue are unaligned; Stream Copy cuts at keyframes, so show
+        // them aligned (the baseline is aligned with them, so this isn't an edit).
+        if self.align_stream_copy_trims(None) {
+            self.seek_sequence(self.playhead, false, cx);
+        }
     }
 
     /// Records the current timeline as the group's saved state.
@@ -1507,17 +1538,25 @@ impl MergeView {
             return;
         };
         self.pause_playback(cx);
-        let loaded_item_ids = self
+        let loaded_trims = self
             .group_baseline
             .as_ref()
-            .map(|b| b.clips.iter().map(|c| c.id).collect())
+            .map(|b| {
+                b.clips
+                    .iter()
+                    .map(|c| {
+                        let queue = self.group_queue_trims.get(&c.id).unwrap_or(&c.trim).clone();
+                        (c.id, LoadedClipTrims { editor: c.trim.clone(), queue })
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         cx.emit(MergeEvent::SaveGroupEdits {
             group_id,
             clips: self.clips.clone(),
             markers: self.markers.clone(),
             master_name: self.resolved_stem(cx),
-            loaded_item_ids,
+            loaded_trims,
         });
     }
 
@@ -1649,6 +1688,7 @@ impl MergeView {
         if let Some(base) = self.group_baseline.as_mut() {
             base.forget_clip(clip_id);
         }
+        self.group_queue_trims.remove(&clip_id);
         self.group_output_names.per_clip.remove(&clip_id);
         self.selected_clip_ids.remove(&clip_id);
         // Undo steps still hold the clip; restoring one would bring it back into the group.
@@ -3431,6 +3471,10 @@ impl Render for MergeView {
 
         let total_dur = self.total_duration();
         let raw_sum: f64 = StitchingTimeline::total_duration(&self.clips).max(0.01);
+        for clip in &self.clips {
+            self.clip_wave_paint.entry(clip.id).or_default();
+        }
+        let wave_paint_caches = self.clip_wave_paint.clone();
         let seq_fps = self.sequence_fps();
         let output_preview = self.preview_output_path(self.mode, cx).display().to_string();
         let can_merge = !self.clips.is_empty() && !self.is_merging;
@@ -4819,9 +4863,26 @@ impl Render for MergeView {
                                                         let strip_img = show_strip
                                                             .then(|| self.clip_filmstrips.get(&clip.path).cloned())
                                                             .flatten();
+                                                        // Swift `StitchingClipWaveform`: the trimmed part of the
+                                                        // source, drawn at the block's pixel density.
                                                         let wave_img = show_wave
                                                             .then(|| self.clip_waveforms.get(&clip.path).cloned())
-                                                            .flatten();
+                                                            .flatten()
+                                                            .map(|envelopes| {
+                                                                let input = WaveformPaintInput {
+                                                                    envelopes,
+                                                                    source_start: clip.trim.start.unwrap_or(0.0),
+                                                                    duration: clip.effective_duration(),
+                                                                    gain: f64::from(self.waveform_gain_scale),
+                                                                    scale: WaveformAmplitudeScale::Linear,
+                                                                    marks_clipping: false,
+                                                                };
+                                                                let cache = wave_paint_caches
+                                                                    .get(&clip.id)
+                                                                    .cloned()
+                                                                    .unwrap_or_default();
+                                                                (input, cache)
+                                                            });
                                                         let has_visual_bg = strip_img.is_some() || wave_img.is_some();
                                                         // Dragging a clip of a multi-selection moves the whole selection.
                                                         let drag_payload = if self.selected_clip_ids.len() > 1
@@ -4952,16 +5013,20 @@ impl Render for MergeView {
                                                                         ),
                                                                 )
                                                             })
-                                                            .when_some(wave_img, |el, wave| {
+                                                            .when_some(wave_img, |el, (input, cache)| {
                                                                 el.child(
                                                                     div()
                                                                         .absolute()
                                                                         .inset_0()
                                                                         .opacity(if show_strip { 0.55 } else { 0.85 })
                                                                         .child(
-                                                                            img(wave)
-                                                                                .size_full()
-                                                                                .object_fit(ObjectFit::Fill),
+                                                                            canvas(
+                                                                                |_, _, _| {},
+                                                                                move |bounds, _, window, _| {
+                                                                                    paint_waveform(&input, &cache, bounds, window);
+                                                                                },
+                                                                            )
+                                                                            .size_full(),
                                                                         ),
                                                                 )
                                                             })

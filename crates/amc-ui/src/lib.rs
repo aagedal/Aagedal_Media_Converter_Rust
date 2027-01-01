@@ -20,6 +20,7 @@ pub mod scene_encode_view;
 pub mod settings_view;
 pub mod transcription_view;
 pub mod upload_view;
+mod waveform_paint;
 
 pub use app_view::ConverterAppView;
 
@@ -486,6 +487,7 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
                         false
                     }
                 });
+                view.update(cx, |v, _| v.clear_launcher_progress_before_quit());
             }
             cleanup_single_instance_socket();
             let exec = cx.background_executor().clone();

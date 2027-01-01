@@ -91,6 +91,8 @@ impl ConverterAppView {
                 .is_enabled();
             let wave_log_scale = self.settings.trim_waveform_log_scale;
             let wave_display_gain_db = self.settings.trim_waveform_display_gain_db;
+            let spectrum_distribution =
+                self.settings.preset_options.waveform_frequency_distribution;
 
             let audio_track_channels: Vec<u32> = item
                 .metadata
@@ -177,6 +179,7 @@ impl ConverterAppView {
             self.mpv_preview.update(cx, |preview, cx| {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
                 preview.set_waveform_display_gain(wave_display_gain_db);
+                preview.set_spectrum_distribution(spectrum_distribution);
                 // Before loading, so the first waveform is drawn at the export or display scale.
                 preview.set_export_gain_state(gain_db, export_volume_on, loudness_on, cx);
                 preview.set_sequence_media(seq_mf_url, is_img_seq.then_some(seq_fps), seq_audio);
@@ -331,7 +334,7 @@ impl ConverterAppView {
             })
             .unwrap_or_default();
         let source_tc_fs = item.metadata.as_ref().and_then(|m| m.timecode.clone());
-        let playlist_fs: Vec<FullscreenPlaylistItem> = self
+        let mut playlist_fs: Vec<FullscreenPlaylistItem> = self
             .items
             .iter()
             .chain(self.groups.iter().flat_map(|g| g.items.iter()))
@@ -435,6 +438,14 @@ impl ConverterAppView {
                 loop_playback: q.loop_playback,
             })
             .collect();
+        // Next and previous follow the queue as shown.
+        let clip_order = self.clip_ids_in_queue_order();
+        playlist_fs.sort_by_cached_key(|p| {
+            clip_order
+                .iter()
+                .position(|id| *id == p.item_id)
+                .unwrap_or(usize::MAX)
+        });
         let playlist_idx_fs = playlist_fs
             .iter()
             .position(|e| e.item_id == item_id)
@@ -620,6 +631,26 @@ impl ConverterAppView {
                     root
                 }
             })
+        });
+    }
+
+    /// Tells an open trim view whether loudness normalization applies to its clip, so the
+    /// volume line and playback gain follow a change made in the Inspector or Settings.
+    pub(super) fn sync_trim_view_loudness(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.mpv_preview.read(cx).active_item_id() else {
+            return;
+        };
+        let Some(item) = self.find_item(item_id) else {
+            return;
+        };
+        let adjustments = item.adjustments.as_ref();
+        let gain_db = adjustments.map(|a| a.audio_gain_db).unwrap_or(0.0);
+        let export_volume_on = adjustments.is_some_and(MediaAdjustments::export_volume_on);
+        let loudness_on = item
+            .effective_loudness(&self.settings.preset_options.loudness)
+            .is_enabled();
+        self.mpv_preview.update(cx, |preview, cx| {
+            preview.set_export_gain_state(gain_db, export_volume_on, loudness_on, cx);
         });
     }
 

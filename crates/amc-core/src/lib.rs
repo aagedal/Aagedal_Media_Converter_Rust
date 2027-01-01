@@ -1,9 +1,11 @@
 pub mod adjustments;
+pub mod agent_jobs;
 pub mod alignment;
 pub mod analytics;
 pub mod audio_routing;
 pub mod av2;
 pub mod av2_audio;
+pub mod c2pa_display;
 pub mod camera_card;
 pub mod capture;
 pub mod cinema;
@@ -21,6 +23,7 @@ pub mod i18n;
 pub mod keyframes;
 pub mod local_time;
 pub mod loudness;
+pub mod managed_tools;
 pub mod marker_export;
 pub mod merge;
 pub mod metadata;
@@ -29,6 +32,7 @@ pub mod mxf_broadcast;
 pub mod preset;
 pub mod progress;
 pub mod queue;
+pub mod queue_order;
 pub mod scene_encode;
 pub mod screenshot;
 pub mod settings;
@@ -40,7 +44,9 @@ pub mod subtitles;
 pub mod transcription;
 pub mod trim_editor;
 pub mod upload;
+pub mod waveform_envelope;
 pub mod waveform_render;
+pub mod word_aligners;
 pub mod ytdlp_router;
 
 pub use adjustments::{
@@ -62,7 +68,10 @@ pub use analytics::{
     AnalysisPresentation, AudioChannelPeakInterval, audio_peak_report_json, format_utc_iso8601,
     loudness_report_json, silence_report_json,
 };
-pub use analytics::{AudioPhaseScope, PhaseScopeAccumulator};
+pub use analytics::{
+    AudioPhaseScope, AudioPhaseWindows, PhaseEnergySums, PhaseScopeAccumulator,
+    audio_phase_report_json,
+};
 pub use analytics::{
     QualityComparison, QualitySourceRange, QualityTiming, VmafModel, canonical_vmaf_model_key,
     quality_timing_warnings,
@@ -100,7 +109,7 @@ pub use capture::{
     generate_screenshot_output_path, parse_wall_clock_hhmm_to_delay_secs,
 };
 pub use capture::{
-    CaptureAspectLock, format_wall_clock_hhmm, format_wall_clock_with_day, minute_start,
+    CaptureAspectLock, format_wall_clock_hhmm, gsr_app_inverse_source, format_wall_clock_with_day, minute_start,
 };
 pub use ytdlp_router::{STREAM_WAIT_KEEP_AWAKE_LEAD_SECS, download_keeps_system_awake};
 pub use ytdlp_router::{
@@ -123,9 +132,11 @@ pub use cinema_validate::{
     validate_dcp_directory, validate_dcp_directory_with_progress, validate_imf_package,
 };
 pub use command::{
-    CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
-    resolve_output_path_with_comment, resolve_output_path_with_processing,
+    CommandExtras, FfmpegCommand, FfmpegCommandBuilder, MATTE_EXTRACTION_FILTER, TrimPlan,
+    matte_output_options, matte_sidecar_command, matte_sidecar_path, output_keeps_alpha,
+    resolve_output_path, resolve_output_path_with_comment, resolve_output_path_with_processing,
     resolve_output_path_with_template, sanitize_ffmpeg_channel_layout, shell_quote_arg,
+    unique_matte_sidecar_path,
 };
 pub use crop::{CropAspectPreset, CropEditor, CropHandle, CropRect, crop_output_size};
 pub use dcp_color::{
@@ -187,8 +198,11 @@ pub use merge::{
     check_stream_copy_compatibility,
 };
 pub use amc_metadata::{
-    AscCdl, C2paAction, C2paClaim, C2paData, C2paManifest, C2paSignatureInfo, CameraMetadata,
-    XmpData,
+    AscCdl, C2paAction, C2paClaim, C2paData, C2paIngredient, C2paManifest, C2paSignatureInfo,
+    C2paThumbnail, C2paTrainingPermission, CameraMetadata, XmpData,
+};
+pub use c2pa_display::{
+    C2paDisplayField, c2pa_declares_generative_ai, c2pa_display_rows, c2pa_display_value,
 };
 pub use metadata::{
     AttachmentStream, AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo,
@@ -199,6 +213,9 @@ pub use metadata::{
     audio_stream_summary, filter_comparison_rows, subtitle_stream_summary, video_stream_summary,
 };
 pub use metadata::language_name;
+pub use metadata::{
+    TimecodeEntry, TimecodeSource, format_local_date_time, parse_iso8601_epoch,
+};
 pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, TimecodeMode, format_frames_to_timecode,
     is_drop_frame_rate, offset_timecode_by_seconds, parse_timecode_jump, parse_timecode_to_frames,
@@ -274,7 +291,7 @@ pub use settings::{
     AnalyticsAutoExportFormat, AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat,
     CommentSettings, McpClientKind, OutputDestinationSettings, OutputSubfolderMode,
     PackageMetadataSettings, PlayerTimecodeDisplayMode, PostConversionSettings,
-    PreviewCacheCleanupPolicy, SettingsSyncOutcome, UpdateCheckFrequency, WatchFolderDurationUnit,
+    PreviewCacheCleanupPolicy, RemoteSettingsSnapshot, SETTINGS_SYNC_FILE_NAME, SettingsSyncOutcome, UpdateCheckFrequency, WatchFolderDurationUnit,
     YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, atomic_write_string,
     default_capture_dir,
 };
@@ -284,7 +301,8 @@ pub use shortcuts::{
 };
 pub use shortcuts::{BUILT_IN_SHORTCUT_PRESET_NAME, ShortcutCategory, ShortcutPresetLibrary};
 pub use spectrum::{
-    AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,
+    AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, FrequencyDistribution,
+    SPECTRUM_BANDS,
 };
 pub use subtitle_ocr::{
     BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,
@@ -292,6 +310,10 @@ pub use subtitle_ocr::{
     parse_vobsub_idx_sub, tesseract_language_display_name,
 };
 pub use trim_editor::TrimEditor;
+pub use waveform_envelope::{
+    EnvelopeColumn, EnvelopeLayout, EnvelopePeak, StreamingWaveformEnvelope, WaveformAmplitudeScale,
+    WaveformEnvelope, envelope_columns,
+};
 pub use waveform_render::{
     BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState,
     render_simulated_waveform_preview_rgba, render_waveform_frame,

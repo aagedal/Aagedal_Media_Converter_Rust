@@ -161,6 +161,25 @@ impl SettingsView {
             .into_any_element(),
         );
 
+        // Per-preset matte sidecar (Swift `PresetMatteSidecarView`).
+        if selected.supports_matte_sidecar() {
+            detail_rows.push(
+                toggle_row(
+                    "pmd-matte-sidecar",
+                    "Export matte sidecar when alpha would be lost",
+                    "When a source video has an alpha channel and this format can't store alpha, a black-and-white \u{201c}_matte\u{201d} file is written next to the export with the same codec and settings. White is opaque, black is transparent. The main file keeps the original colors with the alpha removed, ready to combine with the matte as a track or luma matte in an editor.",
+                    opts.exports_matte_sidecar_for(selected),
+                    Box::new(move |this, cx| {
+                        let enabled = this.settings.preset_options.exports_matte_sidecar_for(selected);
+                        this.settings.preset_options.set_matte_sidecar_for(selected, !enabled);
+                        this.commit(cx);
+                    }),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
         if selected.custom_slot_index().is_some() {
             detail_rows.push(self.render_custom_slots_tab(cx));
         }
@@ -3304,7 +3323,7 @@ impl SettingsView {
                                 }))
                                 .into_any_element()
                             })
-                            .chain([16usize, 32, 64, 96, 128].into_iter().map(|bands| {
+                            .chain([16usize, 24, 32, 48, 64].into_iter().map(|bands| {
                                 let b = Button::new(SharedString::from(format!("pmd-wfb-{bands}")))
                                     .xsmall()
                                     .label(format!("{bands}b"));
@@ -3320,6 +3339,38 @@ impl SettingsView {
                                 }))
                                 .into_any_element()
                             }))
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Distribution",
+                        amc_core::FrequencyDistribution::ALL
+                            .into_iter()
+                            .map(|dist| {
+                                let b = Button::new(SharedString::from(format!(
+                                    "pmd-wfdist-{dist:?}"
+                                )))
+                                .xsmall()
+                                .label(dist.label())
+                                .tooltip(
+                                    "How frequency ranges are mapped to bands. Mel Scale \
+                                     matches human hearing perception.",
+                                );
+                                let b = if opts.waveform_frequency_distribution == dist {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.waveform_frequency_distribution =
+                                        dist;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
                             .collect(),
                     )
                     .into_any_element(),

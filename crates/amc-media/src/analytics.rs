@@ -1408,12 +1408,15 @@ pub fn analyze_audio_phase_with_selector(
     // measured mono fold-down change (Swift `AudioPhaseSampleCollector`).
     if !cancel.load(Ordering::Relaxed) {
         match accumulate_phase_scope(ffmpeg_path, input, selector, cancel) {
-            Ok(acc) if acc.sample_count() > 0 => {
+            Ok((mut acc, sample_rate)) if acc.sample_count() > 0 => {
                 if let Some(db) = acc.mono_folddown_db() {
                     report.mono_folddown_db = Some(db);
                     report.mono_folddown_measured = true;
                 }
                 report.scope = Some(acc.scope());
+                if let Some(rate) = sample_rate {
+                    report.windows = Some(acc.finish_windows(rate));
+                }
             }
             Ok(_) => {}
             Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
@@ -1425,13 +1428,14 @@ pub fn analyze_audio_phase_with_selector(
 }
 
 /// Streams the selected program as interleaved f32 stereo from FFmpeg's stdout into a
-/// [`PhaseScopeAccumulator`], without buffering the decoded audio.
+/// [`PhaseScopeAccumulator`], without buffering the decoded audio. Also returns the
+/// program's native sample rate (from FFmpeg's output stream line), which the windows use.
 fn accumulate_phase_scope(
     ffmpeg_path: &Path,
     input: &Path,
     selector: &LoudnessAudioSelector,
     cancel: CancelFlag,
-) -> Result<PhaseScopeAccumulator, AnalyticsError> {
+) -> Result<(PhaseScopeAccumulator, Option<u32>), AnalyticsError> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
@@ -1448,9 +1452,16 @@ fn accumulate_phase_scope(
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().ok_or(AnalyticsError::NoAudioPhaseData)?;
+    let stderr_reader = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = err.read_to_string(&mut text);
+            text
+        })
+    });
     let mut acc = PhaseScopeAccumulator::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut pending = 0usize;
@@ -1470,10 +1481,25 @@ fn accumulate_phase_scope(
         pending = filled - used;
     }
     let status = child.wait()?;
+    let stderr = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
         return Err(AnalyticsError::FfmpegFailed { code: status.code(), stderr: "Phase scope pass failed.".into() });
     }
-    Ok(acc)
+    Ok((acc, output_audio_sample_rate(&stderr)))
+}
+
+/// The sample rate of FFmpeg's first output audio stream, e.g. `48000` from
+/// `Stream #0:0: Audio: pcm_f32le, 48000 Hz, stereo, flt, 3072 kb/s` under `Output #0`.
+fn output_audio_sample_rate(stderr: &str) -> Option<u32> {
+    let output = &stderr[stderr.find("Output #0")?..];
+    output.lines().filter(|l| l.contains("Audio:")).find_map(|line| {
+        line.split(',').find_map(|part| {
+            part.trim()
+                .strip_suffix(" Hz")
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
+    })
 }
 
 /// Detects black frames, freeze frames, and scene cuts in a single FFmpeg pass
@@ -1981,6 +2007,14 @@ mod tests {
     }
 
     #[test]
+    fn reads_output_sample_rate_from_ffmpeg_stream_lines() {
+        let stderr = "Input #0, wav, from 'a.wav':\n  Stream #0:0: Audio: pcm_s24le, 96000 Hz, stereo\n\
+                      Output #0, f32le, to 'pipe:1':\n  Stream #0:0: Audio: pcm_f32le, 44100 Hz, stereo, flt, 2822 kb/s\n";
+        assert_eq!(output_audio_sample_rate(stderr), Some(44_100));
+        assert_eq!(output_audio_sample_rate("no streams"), None);
+    }
+
+    #[test]
     fn phase_scope_separates_matching_and_inverted_channels() {
         let bins = MediaBinaries::discover();
         let Some(ffmpeg) = bins.ffmpeg else {
@@ -2002,6 +2036,13 @@ mod tests {
                 &ffmpeg, &src, 0.0, &LoudnessAudioSelector::Default, cancel.clone(),
             )
             .unwrap();
+            let windows = report.windows.clone().expect("windows for the JSON export");
+            assert_eq!(windows.sample_rate, 48_000);
+            assert_eq!(windows.windows.len(), 10, "{name}: ten 100 ms windows");
+            assert!(amc_core::audio_phase_report_json(
+                &report, amc_core::AnalysisPresentation::Track(0), name, 0,
+            )
+            .is_ok());
             let scope = report.scope.expect("sample pass ran");
             assert_eq!(scope.bins.iter().sum::<u64>(), 48_000, "{name}: every sample binned");
             assert_eq!(scope.clipped_samples, 0);

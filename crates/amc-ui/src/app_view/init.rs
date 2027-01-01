@@ -446,8 +446,10 @@ impl ConverterAppView {
                     // The Statistics period is owned by the History view; the Settings view's
                     // copy may be stale, so keep the app's value.
                     let statistics_period = this.settings.statistics_period;
+                    let previous_rclone = this.settings.rclone.clone();
                     this.settings = (**new_settings).clone();
                     this.settings.statistics_period = statistics_period;
+                    this.sync_upload_secrets_after_edit(&previous_rclone, cx);
                     if shortcuts_changed {
                         crate::install_app_menus(&this.settings.shortcuts, cx);
                     }
@@ -474,6 +476,8 @@ impl ConverterAppView {
                         );
                     }
                     this.sync_watch_power_guard();
+                    // The global loudness target may have changed for the clip being trimmed.
+                    this.sync_trim_view_loudness(cx);
                     this.sync_all_child_views(cx);
                     this.sync_encode_history_if_enabled(cx);
                     cx.notify();
@@ -525,10 +529,10 @@ impl ConverterAppView {
                         }
                     }
                     AnalyticsEvent::ApplyLoudnessTarget { item_id, config } => {
-                        if let Some(item) = this.find_item_mut(*item_id) {
-                            item.loudness_override = Some(config.clone());
-                            cx.notify();
-                        }
+                        let config = config.clone();
+                        this.update_item_loudness(*item_id, |item| {
+                            item.loudness_override = Some(config);
+                        }, cx);
                     }
                     AnalyticsEvent::SeekPreview { item_id, time_secs } => {
                         let id = *item_id;
@@ -635,7 +639,7 @@ impl ConverterAppView {
                 clips,
                 markers,
                 master_name,
-                loaded_item_ids,
+                loaded_trims,
             } => {
                 // A save from the unsaved-edits prompt that goes on to another timeline
                 // keeps the editor open.
@@ -648,6 +652,7 @@ impl ConverterAppView {
                     .chain(this.groups.iter().filter(|g| g.id != *group_id).flat_map(|g| g.items.iter()))
                     .map(|i| i.id)
                     .collect();
+                let mut saved_timeline = None;
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
                     if amc_core::merge::group_timeline_locked(group) {
                         // Swift disables the editor while the group encodes; never rewrite
@@ -661,7 +666,8 @@ impl ConverterAppView {
                     }
                     // The editor's copy may predate queue changes (files added to the group,
                     // clips dragged out of it) made while it was left open.
-                    let loaded: HashSet<QueueItemId> = loaded_item_ids.iter().copied().collect();
+                    let loaded: HashMap<QueueItemId, amc_core::merge::LoadedClipTrims> =
+                        loaded_trims.iter().cloned().collect();
                     let (clips, markers) = amc_core::merge::reconcile_timeline_save_with_group(
                         group, clips, markers, &loaded, &taken_ids,
                     );
@@ -671,6 +677,7 @@ impl ConverterAppView {
                         &markers,
                         master_name,
                     );
+                    saved_timeline = Some((clips, markers));
                     let new_ids: Vec<QueueItemId> = group
                         .items
                         .iter()
@@ -691,7 +698,12 @@ impl ConverterAppView {
                 // The editor now matches the group (or the group is gone); stop guarding.
                 this.merge_view.update(cx, |mv, cx| {
                     if mv.editing_group_id() == Some(*group_id) {
-                        mv.mark_group_saved(cx);
+                        match saved_timeline {
+                            Some((clips, markers)) => {
+                                mv.adopt_saved_group_timeline(clips, markers, cx);
+                            }
+                            None => mv.mark_group_saved(cx),
+                        }
                     }
                 });
                 if !continues {
@@ -1243,8 +1255,11 @@ impl ConverterAppView {
 
         let upload_sub = cx.subscribe(&upload_view, |this, _, event: &UploadEvent, cx| match event {
             UploadEvent::ConfigChanged(cfg) => {
-                this.settings.rclone = cfg.clone();
+                let previous = std::mem::replace(&mut this.settings.rclone, cfg.clone());
+                // The page's copy may predate the keyring load.
+                this.settings.rclone.merge_keyring_state_from(&previous);
                 this.save_settings_safely();
+                this.sync_upload_secrets_after_edit(&previous, cx);
             }
             UploadEvent::RequestUploadCompletedQueue => {
                 let mut completed: Vec<PathBuf> = this
@@ -2035,6 +2050,7 @@ impl ConverterAppView {
             selected_preset,
             items: Vec::new(),
             groups: Vec::new(),
+            queue_order: Vec::new(),
             queue_undo_stack: Vec::new(),
             queue_redo_stack: Vec::new(),
             copied_clip_settings: None,
@@ -2142,6 +2158,10 @@ impl ConverterAppView {
             status_notice_tracked: None,
             status_notice_gen: 0,
             _status_notice_task: None,
+            settings_sync_notice: None,
+            _settings_sync_notice_task: None,
+            upload_secret_sync: Default::default(),
+            agent_jobs: Default::default(),
             mpv_preview,
             output_name_input,
             group_name_input,
@@ -2157,6 +2177,7 @@ impl ConverterAppView {
             p2_import_cancel: None,
             p2_import_generation: 0,
             p2_pending_drops: Default::default(),
+            p2_in_flight_sources: Vec::new(),
             group_created_toast: None,
             meta_timecode_input,
             metadata_search_input,
@@ -2216,6 +2237,10 @@ impl ConverterAppView {
         view._subscriptions
             .push(cx.observe_self(|view, _| view.sync_launcher_progress()));
         view.start_watch_folder_loop(cx);
+        view.start_settings_sync_loop(cx);
+        view.load_upload_secrets(cx);
+        view.start_managed_tool_update_loop(cx);
+        view.start_agent_job_sync(cx);
         // Scheduled downloads return to the queue after a relaunch (Swift
         // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
         view.download_view

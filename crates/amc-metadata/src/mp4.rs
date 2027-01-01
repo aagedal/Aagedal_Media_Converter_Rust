@@ -72,6 +72,12 @@ pub struct NativeAudioTrack {
     pub bit_depth: Option<u32>,
     pub language: Option<String>,
     pub title: Option<String>,
+    /// MXF ST 377-4 channel label(s), as `Name (Symbol)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mca_label: Option<String>,
+    /// MXF ST 377-4 soundfield group, as `Name (Symbol)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mca_soundfield_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -379,6 +385,9 @@ fn parse_moov(
                 if let Some(dur) = parse_mvhd_duration(b.data) {
                     meta.duration_secs = Some(dur);
                 }
+                if let Some(modified) = parse_mvhd_modification_iso(b.data) {
+                    meta.tags.insert("modification_time".to_string(), modified);
+                }
             }
             b"trak" => parse_trak(b.data, file, file_len, meta, frag),
             b"mvex" => parse_mvex(b.data, frag),
@@ -581,6 +590,48 @@ fn apply_fragment_durations(frag: &FragmentAccum, meta: &mut Mp4Metadata) {
     if any_fragment && max_dur > 0.0 {
         meta.duration_secs = Some(max_dur);
     }
+}
+
+/// The movie header's modification time as ISO 8601 UTC, when it is set (QuickTime counts
+/// seconds from 1904-01-01; zero means "not set").
+fn parse_mvhd_modification_iso(data: &[u8]) -> Option<String> {
+    const SECS_1904_TO_1970: i64 = 2_082_844_800;
+    let mut r = BinaryReader::new(data);
+    let version = r.read_u8().ok()?;
+    r.skip(3).ok()?; // flags
+    let modified = if version == 1 {
+        r.skip(8).ok()?; // creation
+        r.read_u64_be().ok()? as i64
+    } else {
+        r.skip(4).ok()?; // creation
+        r.read_u32_be().ok()? as i64
+    };
+    if modified <= 0 {
+        return None;
+    }
+    let unix = modified - SECS_1904_TO_1970;
+    // Ignore dates before 1990: muxers that leave the field garbage-filled.
+    if unix < 631_152_000 {
+        return None;
+    }
+    let days = unix.div_euclid(86_400);
+    let rem = unix.rem_euclid(86_400);
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    ))
 }
 
 fn parse_mvhd_duration(data: &[u8]) -> Option<f64> {
@@ -2191,5 +2242,18 @@ mod tests {
             extract_ilst_string(signed_box.as_slice()).as_deref(),
             Some("-42")
         );
+    }
+
+    #[test]
+    fn reads_mvhd_modification_time_as_iso_utc() {
+        let mut mvhd = vec![0u8; 20];
+        // 2024-05-01T10:20:30Z = 1714558830 unix = 3797403630 since 1904.
+        mvhd[8..12].copy_from_slice(&3_797_403_630u32.to_be_bytes());
+        assert_eq!(
+            parse_mvhd_modification_iso(&mvhd).as_deref(),
+            Some("2024-05-01T10:20:30Z")
+        );
+        let unset = vec![0u8; 20];
+        assert_eq!(parse_mvhd_modification_iso(&unset), None);
     }
 }

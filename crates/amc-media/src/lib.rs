@@ -4,6 +4,7 @@ pub mod binaries;
 pub mod bmx;
 pub mod camera_card;
 pub mod capture;
+pub mod credentials;
 pub mod cinema;
 pub mod converter;
 pub mod diagnostics;
@@ -18,12 +19,14 @@ pub mod screenshot;
 pub mod subtitle_ocr;
 pub mod system;
 pub mod thumbnail;
+pub mod managed_tool_store;
 pub mod tool_download;
 pub mod transcription;
 pub mod upload;
 pub mod watch_folder;
 pub mod wav2vec2;
 pub mod waveform;
+pub mod word_aligners;
 pub mod ytdlp;
 
 pub use analytics::{
@@ -56,9 +59,15 @@ pub use camera_card::{
     CameraCardError, CameraCardScanResult, MountedCardVolume, detect_mounted_camera_cards,
     detect_mounted_cards_in_roots, prepare_p2_shot, probe_card_entries, scan_camera_card,
 };
+pub use credentials::{
+    UploadSecretKind, hydrate_upload_secrets, persist_upload_secrets, removed_upload_profiles,
+};
 pub use capture::{
-    CaptureCapabilities, CaptureCompleted, CaptureError, ScreenCaptureSession, capture_preview_png,
-    discover_audio_devices, discover_capture_displays, parse_gsr_monitors,
+    CAPTURE_METER_FLOOR_DB, CaptureAudioLevels, CaptureCapabilities, CaptureCompleted,
+    CaptureError, CaptureLevelMonitor, CaptureMeterSource, ScreenCaptureSession,
+    capture_meter_command, capture_preview_png,
+    discover_audio_apps, discover_audio_devices, discover_capture_displays,
+    parse_gsr_application_audio, parse_gsr_monitors,
     parse_hyprctl_monitors_json, parse_pactl_sources, parse_slurp_region, parse_xrandr_monitors,
     pick_region_interactive, take_screenshot_to_file,
 };
@@ -127,8 +136,11 @@ pub use system::{
 };
 pub use thumbnail::{ThumbnailError, extract_frame_png_at, extract_thumbnail_png};
 pub use tool_download::{
-    ManagedTool, ManagedToolInstallResult, ToolDownloadError, ToolDownloadProgress,
-    download_managed_tool, download_url_for, ensure_ytdlp_and_deno, remove_managed_tool,
+    ManagedTool, ManagedToolInstallResult, ManagedToolRelease, ManagedToolSnapshot,
+    ToolDownloadError, ToolDownloadProgress, download_managed_tool, download_url_for,
+    ensure_ytdlp_and_deno, is_app_managed, latest_managed_tool_release, managed_tool_snapshot,
+    prepare_managed_tools, remove_managed_tool, run_scheduled_managed_tool_update,
+    set_managed_tool_pin,
 };
 pub use transcription::{
     SubtitleEmbedTrack, TranscriptionError, TranscriptionResult, WhisperModelStatus,
@@ -154,11 +166,17 @@ pub use wav2vec2::{
     find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
 };
 pub use waveform::{
-    WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
+    WAVEFORM_ENVELOPE_SAMPLE_RATE, WaveformError, decode_waveform_envelopes, extract_waveform_png,
+    extract_waveform_png_for_channel,
     extract_waveform_png_for_channel_scaled, extract_waveform_png_for_stream_channels,
     extract_waveform_png_for_stream_scaled, extract_waveform_png_with_scale,
     render_native_waveform_av2, render_native_waveform_video,
     render_native_waveform_video_with_background,
+};
+pub use word_aligners::{
+    delete_word_aligner, download_word_aligner, install_word_aligner_from_folder,
+    installed_word_aligner_for_language, installed_word_aligners, is_word_aligner_installed,
+    word_aligner_dir, word_aligners_dir,
 };
 pub use ytdlp::{
     PlaylistEntryUnavailability, YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress,

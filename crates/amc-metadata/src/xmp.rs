@@ -27,6 +27,12 @@ pub struct XmpData {
     pub lens: Option<String>,
     pub gps_latitude: Option<f64>,
     pub gps_longitude: Option<f64>,
+    /// `xmpDM:startTimecode` time value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timecode: Option<String>,
+    /// `xmpDM:altTimecode` time value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_timecode: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, String>,
 }
@@ -49,6 +55,8 @@ impl XmpData {
             && self.lens.is_none()
             && self.gps_latitude.is_none()
             && self.gps_longitude.is_none()
+            && self.start_timecode.is_none()
+            && self.alt_timecode.is_none()
             && self.extra.is_empty()
     }
 
@@ -278,7 +286,33 @@ pub fn parse_xmp(raw: &str) -> Result<XmpData> {
         }
     }
 
+    data.start_timecode = xmp_time_value(raw, "xmpDM:startTimecode");
+    data.alt_timecode = xmp_time_value(raw, "xmpDM:altTimecode");
+
     Ok(data)
+}
+
+/// The `xmpDM:timeValue` of a Timecode struct, in attribute form
+/// (`<xmpDM:startTimecode xmpDM:timeValue="01:00:00:00"/>`) or element form.
+fn xmp_time_value(raw: &str, tag: &str) -> Option<String> {
+    let attr = extract_all_tag_attributes(raw, tag).into_iter().find_map(|attrs| {
+        attrs
+            .into_iter()
+            .find(|(k, _)| k == "xmpDM:timeValue")
+            .map(|(_, v)| xml_unescape(&v))
+    });
+    attr.or_else(|| {
+        let inner = extract_element_inner(raw, tag)?;
+        extract_element_text(&inner, "xmpDM:timeValue").or_else(|| {
+            extract_all_tag_attributes(&inner, "rdf:Description")
+                .into_iter()
+                .flatten()
+                .find(|(k, _)| k == "xmpDM:timeValue")
+                .map(|(_, v)| xml_unescape(&v))
+        })
+    })
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty())
 }
 
 /// Reads an adjacent `.xmp` sidecar if present (`<stem>.xmp`, `<stem>.XMP`, `<file>.xmp`, or `<file>.XMP`).
@@ -630,5 +664,26 @@ mod tests {
         // Signed negative DMS without hemisphere letter preserves minus sign
         let lat = parse_xmp_gps("-59,54.83").unwrap();
         assert!((lat - -59.9138333).abs() < 1e-4, "expected negative lat, got {lat}");
+    }
+
+    #[test]
+    fn parses_xmp_dm_start_and_alternate_timecodes() {
+        let attr = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description rdf:about="">
+            <xmpDM:startTimecode xmpDM:timeFormat="25Timecode" xmpDM:timeValue="10:00:00:00"/>
+            <xmpDM:altTimecode rdf:parseType="Resource">
+              <xmpDM:timeValue>10:00:01:12</xmpDM:timeValue>
+              <xmpDM:timeFormat>25Timecode</xmpDM:timeFormat>
+            </xmpDM:altTimecode>
+        </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let x = parse_xmp(attr).unwrap();
+        assert_eq!(x.start_timecode.as_deref(), Some("10:00:00:00"));
+        assert_eq!(x.alt_timecode.as_deref(), Some("10:00:01:12"));
+
+        let nested = r#"<rdf:RDF><rdf:Description rdf:about=""><xmpDM:startTimecode>
+            <rdf:Description xmpDM:timeValue="01:02:03;04" xmpDM:timeFormat="2997DropTimecode"/>
+        </xmpDM:startTimecode></rdf:Description></rdf:RDF>"#;
+        let x = parse_xmp(nested).unwrap();
+        assert_eq!(x.start_timecode.as_deref(), Some("01:02:03;04"));
+        assert_eq!(x.alt_timecode, None);
     }
 }

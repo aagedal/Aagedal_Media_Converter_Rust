@@ -419,6 +419,18 @@ impl CaptureAspectLock {
     }
 }
 
+/// GPU Screen Recorder's audio source for every application except `apps`
+/// (`app-inverse:a|app-inverse:b`), or `None` when nothing is excluded.
+pub fn gsr_app_inverse_source(apps: &[String]) -> Option<String> {
+    let sources: Vec<String> = apps
+        .iter()
+        .map(|app| app.trim())
+        .filter(|app| !app.is_empty())
+        .map(|app| format!("app-inverse:{}", app.replace('|', "")))
+        .collect();
+    (!sources.is_empty()).then(|| sources.join("|"))
+}
+
 /// Persisted Screen Capture configuration inside `AppSettings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureSettings {
@@ -442,6 +454,11 @@ pub struct CaptureSettings {
     pub include_microphone: bool,
     #[serde(default)]
     pub microphone_device_id: Option<String>,
+    /// Applications whose sound is left out of the system audio (Swift "Hide and Exclude
+    /// Sound"). GPU Screen Recorder only: it then records every other app instead of the
+    /// output device.
+    #[serde(default)]
+    pub excluded_audio_apps: Vec<String>,
     #[serde(default)]
     pub hide_cursor: bool,
     #[serde(default)]
@@ -470,6 +487,7 @@ impl Default for CaptureSettings {
             system_audio_device_id: None,
             include_microphone: false,
             microphone_device_id: None,
+            excluded_audio_apps: Vec::new(),
             hide_cursor: false,
             region_mode: false,
             region: None,
@@ -507,6 +525,15 @@ impl CaptureRequest {
     /// from the chosen preset, HDR mode, or multi-track audio configuration.
     pub fn backend_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.settings.include_system_audio
+            && !self.settings.excluded_audio_apps.is_empty()
+            && self.backend != CaptureBackend::GpuScreenRecorder
+        {
+            warnings.push(
+                "Excluding app sound needs GPU Screen Recorder; this backend records all system audio."
+                    .into(),
+            );
+        }
         match self.backend {
             CaptureBackend::GpuScreenRecorder => {
                 if self.settings.preset == CapturePreset::ProRes4444 {
@@ -658,14 +685,18 @@ impl CaptureRequest {
         // Audio tracks: system audio + optional microphone (separate tracks in container)
         let mut has_gsr_audio = false;
         if self.settings.include_system_audio {
-            let sys = self
-                .settings
-                .system_audio_device_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(self.system_audio_source.as_deref().filter(|s| !s.is_empty()))
-                .unwrap_or("default_output");
-            args.extend(["-a".into(), sys.to_string()]);
+            let sys = match gsr_app_inverse_source(&self.settings.excluded_audio_apps) {
+                Some(every_other_app) => every_other_app,
+                None => self
+                    .settings
+                    .system_audio_device_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(self.system_audio_source.as_deref().filter(|s| !s.is_empty()))
+                    .unwrap_or("default_output")
+                    .to_string(),
+            };
+            args.extend(["-a".into(), sys]);
             has_gsr_audio = true;
         }
         if self.settings.include_microphone {
@@ -1406,6 +1437,26 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-a", "default_output"]));
         assert!(args.windows(2).any(|w| w == ["-a", "mic_usb"]));
         assert!(args.iter().any(|a| a.contains("frag_keyframe")));
+    }
+
+    #[test]
+    fn gsr_records_every_other_app_when_apps_are_excluded() {
+        assert_eq!(gsr_app_inverse_source(&[]), None);
+        assert_eq!(gsr_app_inverse_source(&[" ".into()]), None);
+        let mut req = sample_request(CapturePreset::HevcGrowing, None);
+        req.settings.excluded_audio_apps = vec!["Firefox".into(), "spotify".into()];
+        let args = req.build_gsr_args();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-a", "app-inverse:Firefox|app-inverse:spotify"]),
+            "{args:?}"
+        );
+        assert!(!args.windows(2).any(|w| w == ["-a", "default_output"]));
+        // The microphone stays its own track.
+        assert!(args.windows(2).any(|w| w == ["-a", "mic_usb"]));
+        assert!(req.backend_warnings().is_empty());
+        req.backend = CaptureBackend::WfRecorder;
+        assert!(req.backend_warnings().iter().any(|w| w.contains("Excluding app sound")));
     }
 
     #[test]

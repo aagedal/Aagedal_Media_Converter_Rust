@@ -6,6 +6,7 @@
 //! BGRA buffer for piping to FFmpeg (`-f rawvideo -pix_fmt bgra`).
 
 use crate::preset::{WaveformColor, WaveformStyle};
+use crate::spectrum::FrequencyDistribution;
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
@@ -45,6 +46,8 @@ pub struct NativeWaveformRenderConfig {
     pub height: u32,
     pub fps: u32,
     pub band_count: usize,
+    /// How the analyzer maps frequencies to bands.
+    pub frequency_distribution: FrequencyDistribution,
     pub normalize: bool,
     pub foreground: Rgb,
     pub foreground_gradient_end: Option<Rgb>,
@@ -62,6 +65,7 @@ impl Default for NativeWaveformRenderConfig {
             height: 720,
             fps: 30,
             band_count: 32,
+            frequency_distribution: FrequencyDistribution::default(),
             normalize: false,
             foreground: Rgb::from_waveform_color(WaveformColor::Cyan),
             foreground_gradient_end: Some(Rgb::from_waveform_color(WaveformColor::Violet)),

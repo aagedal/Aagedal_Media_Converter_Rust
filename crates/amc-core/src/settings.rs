@@ -991,6 +991,14 @@ pub struct AppSettings {
     /// Prefer native `yt-dlp-rs` for supported sites with automatic fallback to `yt-dlp`.
     #[serde(default = "crate::default_true")]
     pub prefer_ytdlp_rs: bool,
+    /// Keep the app-managed yt-dlp, Deno and yt-dlp-rs up to date in the background (Swift
+    /// "Update automatically"). Which version is chosen lives with the tools, per machine.
+    #[serde(default = "crate::default_true")]
+    pub ytdlp_auto_update: bool,
+    #[serde(default = "crate::default_true")]
+    pub deno_auto_update: bool,
+    #[serde(default = "crate::default_true")]
+    pub ytdlp_rs_auto_update: bool,
     /// Preserve source subtitle streams & Matroska font attachments when container supports them.
     #[serde(default)]
     pub keep_subtitles: bool,
@@ -1170,6 +1178,12 @@ pub struct AppSettings {
     /// UTC unix timestamp of the most recent successful settings sync.
     #[serde(default)]
     pub settings_last_synced_utc: Option<u64>,
+    /// The machine that wrote a synced snapshot (Swift `SettingsSnapshot.deviceName`). Set only
+    /// in the sync file, so a machine can skip its own writes and name the other one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_device_name: Option<String>,
     /// Automatically check GitHub Releases for newer versions on launch.
     #[serde(default = "crate::default_true")]
     pub auto_check_updates: bool,
@@ -1347,6 +1361,9 @@ impl Default for AppSettings {
             ytdlp_growing_file_recording: false,
             deno_path_override: None,
             prefer_ytdlp_rs: true,
+            ytdlp_auto_update: true,
+            deno_auto_update: true,
+            ytdlp_rs_auto_update: true,
             keep_subtitles: false,
             ffmpeg_path_override: None,
             ffprobe_path_override: None,
@@ -1418,6 +1435,8 @@ impl Default for AppSettings {
             fullscreen_player_volume: default_fullscreen_volume(),
             fullscreen_player_muted: false,
             settings_last_synced_utc: None,
+            sync_source_device_id: None,
+            sync_source_device_name: None,
             auto_check_updates: true,
             update_check_frequency: UpdateCheckFrequency::Weekly,
             last_update_check_utc: None,
@@ -1589,7 +1608,9 @@ impl AppSettings {
         let Some(path) = Self::config_path() else {
             return Ok(());
         };
-        let encoded = toml::to_string_pretty(self)
+        let mut stored = self.clone();
+        stored.rclone.strip_keyring_secrets();
+        let encoded = toml::to_string_pretty(&stored)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         atomic_write_string(&path, &encoded)
     }
@@ -1669,7 +1690,7 @@ impl AppSettings {
         }
         fs::create_dir_all(sync_folder)
             .map_err(|e| format!("Could not access sync folder: {e}"))?;
-        let remote_path = sync_folder.join("aagedal-media-converter-settings.json");
+        let remote_path = sync_folder.join(SETTINGS_SYNC_FILE_NAME);
 
         let local_mtime = Self::config_path()
             .and_then(|p| fs::metadata(p).ok())
@@ -1685,21 +1706,11 @@ impl AppSettings {
         if remote_is_newer && remote_path.is_file() {
             let raw = fs::read_to_string(&remote_path)
                 .map_err(|e| format!("Failed to read sync file: {e}"))?;
-            let mut incoming = Self::import_snapshot(&raw)?;
+            let incoming = Self::import_snapshot(&raw)?;
 
             // Automatic local backup before applying incoming settings
             let backup_path = self.write_local_backup().ok();
-
-            // Preserve machine-local sync folder pointer and all local binary/model path overrides
-            incoming.settings_sync_enabled = self.settings_sync_enabled;
-            incoming.settings_sync_folder = Some(sync_folder.to_path_buf());
-            incoming.encode_history_sync_enabled = self.encode_history_sync_enabled;
-            incoming.preserve_machine_local_overrides_from(self);
-            incoming.settings_last_synced_utc = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_secs());
-            *self = incoming;
+            *self = self.adopt_synced_snapshot(incoming, sync_folder);
             let _ = self.save();
             Ok(SettingsSyncOutcome::PulledFromSync {
                 remote_path,
@@ -1707,7 +1718,7 @@ impl AppSettings {
             })
         } else {
             let json = self
-                .export_snapshot_json()
+                .export_sync_snapshot_json()
                 .map_err(|e| format!("Failed to serialize settings: {e}"))?;
             atomic_write_string(&remote_path, &json)
                 .map_err(|e| format!("Failed to write sync file: {e}"))?;
@@ -1718,6 +1729,71 @@ impl AppSettings {
             let _ = self.save();
             Ok(SettingsSyncOutcome::PushedToSync { remote_path })
         }
+    }
+
+    /// The snapshot written to the sync folder: [`Self::export_snapshot_json`] stamped with this
+    /// machine's identity.
+    pub fn export_sync_snapshot_json(&self) -> Result<String, serde_json::Error> {
+        let (device_id, device_name) = crate::local_history_device_identity();
+        let mut stamped = self.clone();
+        stamped.sync_source_device_id = Some(device_id);
+        stamped.sync_source_device_name = Some(device_name);
+        stamped.export_snapshot_json()
+    }
+
+    /// `incoming` as this machine's settings: machine-local paths and the sync configuration are
+    /// kept, and the snapshot's source stamp is dropped.
+    pub fn adopt_synced_snapshot(&self, mut incoming: Self, sync_folder: &std::path::Path) -> Self {
+        incoming.settings_sync_enabled = self.settings_sync_enabled;
+        incoming.settings_sync_folder = Some(sync_folder.to_path_buf());
+        incoming.encode_history_sync_enabled = self.encode_history_sync_enabled;
+        incoming.preserve_machine_local_overrides_from(self);
+        incoming.sync_source_device_id = None;
+        incoming.sync_source_device_name = None;
+        incoming.settings_last_synced_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs());
+        incoming
+    }
+
+    /// Whether two settings differ in anything a sync carries (ignores the sync timestamp).
+    pub fn differs_for_sync(&self, other: &Self) -> bool {
+        let payload = |settings: &Self| {
+            let mut settings = settings.clone();
+            settings.settings_last_synced_utc = None;
+            settings.sync_source_device_id = None;
+            settings.sync_source_device_name = None;
+            serde_json::to_value(&settings).ok()
+        };
+        payload(self) != payload(other)
+    }
+
+    /// Reads the sync folder's snapshot when another machine wrote it, for applying live
+    /// (Swift `SettingsSyncService.checkForRemoteChanges`). `Ok(None)` for a missing file or
+    /// this machine's own write.
+    pub fn read_remote_sync_snapshot(
+        sync_folder: &std::path::Path,
+        local_device_id: &str,
+    ) -> Result<Option<RemoteSettingsSnapshot>, String> {
+        let path = sync_folder.join(SETTINGS_SYNC_FILE_NAME);
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("Failed to read sync file: {err}")),
+        };
+        let settings = Self::import_snapshot(&raw)?;
+        if settings.sync_source_device_id.as_deref() == Some(local_device_id) {
+            return Ok(None);
+        }
+        let device_name = settings
+            .sync_source_device_name
+            .clone()
+            .filter(|name| !name.trim().is_empty());
+        Ok(Some(RemoteSettingsSnapshot {
+            settings,
+            device_name,
+        }))
     }
 
     /// Copies all machine-local binary, AI model, local folder, and hardware-accelerator
@@ -1760,7 +1836,8 @@ impl AppSettings {
         self.rclone.restore_secrets_from(&local.rclone);
     }
 
-    fn write_local_backup(&self) -> std::io::Result<PathBuf> {
+    /// Writes a timestamped JSON backup of these settings to the local backups folder.
+    pub fn write_local_backup(&self) -> std::io::Result<PathBuf> {
         let backup_dir = ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
             .map(|d| d.config_dir().join("backups"))
             .unwrap_or_else(|| std::env::temp_dir().join("amc-settings-backups"));
@@ -1776,6 +1853,17 @@ impl AppSettings {
         atomic_write_string(&backup_path, &json)?;
         Ok(backup_path)
     }
+}
+
+/// File name of the settings snapshot inside the sync folder.
+pub const SETTINGS_SYNC_FILE_NAME: &str = "aagedal-media-converter-settings.json";
+
+/// A settings snapshot another machine wrote to the sync folder.
+#[derive(Debug, Clone)]
+pub struct RemoteSettingsSnapshot {
+    pub settings: AppSettings,
+    /// The writing machine's name, when the snapshot carries one.
+    pub device_name: Option<String>,
 }
 
 /// Outcome of a folder-based settings sync (`AppSettings::sync_with_folder`).
@@ -1823,6 +1911,49 @@ pub fn default_capture_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_sync_skips_own_writes_and_adopts_other_machines_keeping_local_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local_id, _) = crate::local_history_device_identity();
+        let mut local = AppSettings {
+            ffmpeg_path_override: Some(PathBuf::from("/opt/local/ffmpeg")),
+            settings_sync_enabled: true,
+            ..AppSettings::default()
+        };
+        local.settings_sync_folder = Some(dir.path().to_path_buf());
+        let path = dir.path().join(SETTINGS_SYNC_FILE_NAME);
+
+        // Our own write is ignored.
+        std::fs::write(&path, local.export_sync_snapshot_json().unwrap()).unwrap();
+        assert!(AppSettings::read_remote_sync_snapshot(dir.path(), &local_id).unwrap().is_none());
+
+        // Another machine's write is read with its name.
+        let mut other = AppSettings {
+            overwrite_existing: !local.overwrite_existing,
+            ffmpeg_path_override: Some(PathBuf::from("/elsewhere/ffmpeg")),
+            ..AppSettings::default()
+        };
+        other.sync_source_device_id = Some("other-machine".into());
+        other.sync_source_device_name = Some("studio-mac".into());
+        std::fs::write(&path, other.export_snapshot_json().unwrap()).unwrap();
+        let remote = AppSettings::read_remote_sync_snapshot(dir.path(), &local_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(remote.device_name.as_deref(), Some("studio-mac"));
+
+        let adopted = local.adopt_synced_snapshot(remote.settings, dir.path());
+        assert_eq!(adopted.overwrite_existing, other.overwrite_existing);
+        assert_eq!(adopted.ffmpeg_path_override, local.ffmpeg_path_override);
+        assert!(adopted.settings_sync_enabled);
+        assert_eq!(adopted.sync_source_device_id, None);
+        assert!(adopted.differs_for_sync(&local));
+        assert!(!adopted.differs_for_sync(&adopted.clone()));
+
+        // A missing file is not an error.
+        std::fs::remove_file(&path).unwrap();
+        assert!(AppSettings::read_remote_sync_snapshot(dir.path(), &local_id).unwrap().is_none());
+    }
 
     #[test]
     fn output_destination_resolves_default_next_to_source_and_subfolders() {

@@ -7,7 +7,10 @@ use amc_core::{
     format_bitrate, format_duration, format_timecode, suggest_non_silent_trim,
 };
 use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
-use amc_core::{AnalysisPresentation, audio_peak_report_json, loudness_report_json, silence_report_json};
+use amc_core::{
+    AnalysisPresentation, audio_peak_report_json, audio_phase_report_json, loudness_report_json,
+    silence_report_json,
+};
 use amc_media::{
     AnalyticsError, CancelFlag, LoudnessAudioSelector, MediaBinaries, QualityMetricsSelection,
     analyze_audio_peaks_with_options, analyze_audio_phase_with_selector, analyze_bitrate_stream,
@@ -90,6 +93,7 @@ struct ReportContexts {
     loudness: Option<ReportContext>,
     silence: Option<ReportContext>,
     peaks: Option<ReportContext>,
+    phase: Option<ReportContext>,
 }
 
 /// Which per-analysis JSON report to export.
@@ -98,6 +102,7 @@ enum AnalysisReportKind {
     Loudness,
     Silence,
     Peaks,
+    Phase,
 }
 
 /// The program a selector reads. The default stream is reported as track 0 (the first audio
@@ -1623,6 +1628,7 @@ impl AnalyticsView {
                 return;
             }
         };
+        let context = ReportContext::new(&path, vec![selector_presentation(&selector)]);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         let run_item = self.results_owner();
@@ -1649,6 +1655,7 @@ impl AnalyticsView {
                 if view.finish_job(run_gen, run_item, |r| {
                     if let Some(report) = value {
                         r.audio_phase_result = Some(report);
+                        r.report_contexts.phase = Some(ReportContext { timestamp_secs: amc_core::now_utc_secs(), ..context });
                     }
                 }) {
                     view.notice = notice;
@@ -1772,11 +1779,15 @@ impl AnalyticsView {
             }
             AnalysisReportKind::Silence => self.report_contexts.silence.is_some() && self.silence_results.is_some(),
             AnalysisReportKind::Peaks => self.report_contexts.peaks.is_some() && self.audio_peak_result.is_some(),
+            AnalysisReportKind::Phase => {
+                self.report_contexts.phase.is_some()
+                    && self.audio_phase_result.as_ref().is_some_and(|r| r.windows.is_some())
+            }
         }
     }
 
     /// Saves one analysis as Swift's versioned JSON report (`<file>_loudness.json`,
-    /// `<file>_audio_silence.json`, `<file>_audio_peaks.json`).
+    /// `<file>_audio_silence.json`, `<file>_audio_peaks.json`, `<file>_audio_phase.json`).
     fn export_analysis_report(&mut self, kind: AnalysisReportKind, cx: &mut Context<Self>) {
         let contexts = &self.report_contexts;
         let built = match kind {
@@ -1800,6 +1811,13 @@ impl AnalyticsView {
                     audio_peak_report_json(report, presentation, self.audio_peak_imbalance_threshold, &c.file_name, c.timestamp_secs),
                 )
             }),
+            AnalysisReportKind::Phase => contexts.phase.as_ref().zip(self.audio_phase_result.as_ref()).map(|(c, report)| {
+                let presentation = c.presentations.first().copied().unwrap_or(AnalysisPresentation::Track(0));
+                (
+                    format!("{}_audio_phase.json", c.file_stem),
+                    audio_phase_report_json(report, presentation, &c.file_name, c.timestamp_secs),
+                )
+            }),
         };
         match built {
             Some((name, Ok(json))) => self.save_text_export(name, json, cx),
@@ -1816,6 +1834,7 @@ impl AnalyticsView {
             AnalysisReportKind::Loudness => "an-report-loudness",
             AnalysisReportKind::Silence => "an-report-silence",
             AnalysisReportKind::Peaks => "an-report-peaks",
+            AnalysisReportKind::Phase => "an-report-phase",
         };
         self.can_export_report(kind).then(|| {
             Button::new(id)
@@ -5097,6 +5116,9 @@ impl Render for AnalyticsView {
                                                     .child("Stereo Phase Correlation"),
                                             )
                                             .child(
+                                                div().flex().items_center().gap_1().children(
+                                                    self.report_export_button(AnalysisReportKind::Phase, cx),
+                                                ).child(
                                                 Button::new("an-run-phase")
                                                     .primary()
                                                     .small()
@@ -5109,6 +5131,7 @@ impl Render for AnalyticsView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.run_audio_phase_analysis(cx);
                                                     })),
+                                                ),
                                             ),
                                     )
                                     .children(self.render_audio_target_picker(AudioSlot::Phase, cx))

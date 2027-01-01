@@ -82,6 +82,7 @@ pub fn read_flac_metadata(path: &Path) -> Result<FlacMetadata> {
                         bit_depth: Some(bps),
                         language: None,
                         title: None,
+                        ..Default::default()
                     });
                 }
             }

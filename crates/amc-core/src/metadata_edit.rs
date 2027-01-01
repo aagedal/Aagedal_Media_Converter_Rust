@@ -400,17 +400,13 @@ pub fn render_metadata_plain_text(file_name: &str, meta: &crate::metadata::Media
         ));
     }
     if let Some(c2pa) = &meta.c2pa_data
-        && let Some(m) = c2pa.active_manifest()
+        && c2pa.active_manifest().is_some()
     {
-        out.push_str(&format!(
-            "C2PA Content Credentials: claim_generator={} | actions={}\n",
-            if m.claim.claim_generator.is_empty() {
-                "unknown"
-            } else {
-                &m.claim.claim_generator
-            },
-            m.actions.len()
-        ));
+        out.push_str("\nContent Authenticity (C2PA):\n");
+        for (label, value) in crate::c2pa_display::c2pa_display_rows(c2pa) {
+            // Continuation lines of multi-line values (actions, history) stay indented.
+            out.push_str(&format!("  {label}: {}\n", value.replace('\n', "\n    ")));
+        }
     }
     if !meta.tags.is_empty() {
         out.push_str("\nTags:\n");
@@ -505,6 +501,11 @@ pub fn render_metadata_report_html(file_name: &str, meta: &crate::metadata::Medi
             ),
         );
     }
+    if let Some(c2pa) = &meta.c2pa_data {
+        for (label, value) in crate::c2pa_display::c2pa_display_rows(c2pa) {
+            add_row(&format!("C2PA: {label}"), value);
+        }
+    }
     let mut tags: Vec<(&String, &String)> = meta.tags.iter().collect();
     tags.sort_by(|a, b| a.0.cmp(b.0));
     for (k, v) in tags {
@@ -524,7 +525,7 @@ pub fn render_metadata_report_html(file_name: &str, meta: &crate::metadata::Medi
   table {{ width: 100%; border-collapse: collapse; background: #181a20; border-radius: 8px; overflow: hidden; }}
   th, td {{ text-align: left; padding: 9px 12px; border-bottom: 1px solid #262934; font-size: 13px; }}
   th {{ color: #9ca3af; width: 220px; font-weight: 600; }}
-  td {{ font-family: ui-monospace, SFMono-Regular, monospace; word-break: break-word; }}
+  td {{ font-family: ui-monospace, SFMono-Regular, monospace; word-break: break-word; white-space: pre-line; }}
   @media print {{ body {{ background: #fff; color: #111; }} table {{ background: #fff; }} th {{ color: #444; }} th, td {{ border-color: #ddd; }} }}
 </style>
 </head>

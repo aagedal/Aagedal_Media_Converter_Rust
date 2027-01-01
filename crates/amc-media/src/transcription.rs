@@ -417,6 +417,18 @@ pub fn find_local_whisper_model(config: &WhisperConfig) -> Option<PathBuf> {
     find_local_whisper_model_by_variant(config.model)
 }
 
+/// The wav2vec2 model that re-times a transcript's words: the installed catalog aligner for the
+/// transcript's language, else a model the user chose or installed by hand.
+fn word_aligner_for(config: &WhisperConfig, detected_language: Option<&str>) -> Option<PathBuf> {
+    amc_core::word_aligners::transcript_language(
+        &config.language,
+        config.translate_to_english,
+        detected_language,
+    )
+    .and_then(|language| crate::word_aligners::installed_word_aligner_for_language(&language))
+    .or_else(|| find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref()))
+}
+
 /// Runs Whisper speech-to-text transcription on a media file and writes SRT (plus VTT/TXT if requested).
 /// Uses external `whisper_path` if provided, or falls back automatically to FFmpeg's built-in `af_whisper` filter.
 pub fn run_transcription<F>(
@@ -451,6 +463,8 @@ where
         None
     };
     let mut vad_used = vad_model.is_some();
+    // The spoken language Whisper reports when asked to auto-detect; picks the word aligner.
+    let mut detected_language: Option<String> = None;
 
     if let Some(whisper_bin) = whisper_path {
         let bin_name = whisper_bin
@@ -567,6 +581,9 @@ where
                 let line = String::from_utf8_lossy(&raw)
                     .trim_end_matches(['\r', '\n'])
                     .to_string();
+                if detected_language.is_none() {
+                    detected_language = amc_core::word_aligners::parse_detected_language(&line);
+                }
                 if let Some(p) = parse_whisper_progress_line(&line) {
                     on_progress(WhisperProgress {
                         fraction: 0.12 + p * 0.85,
@@ -584,7 +601,12 @@ where
         finished.store(true, Ordering::Release);
         let _ = watchdog.join();
         let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
-        let _ = stdout_handle.join();
+        let stdout_lines = stdout_handle.join().unwrap_or_default();
+        if detected_language.is_none() {
+            detected_language = stdout_lines
+                .iter()
+                .find_map(|line| amc_core::word_aligners::parse_detected_language(line));
+        }
 
         if cancel.load(Ordering::Relaxed) {
             return Err(TranscriptionError::Cancelled);
@@ -670,6 +692,9 @@ where
                 if line.is_empty() {
                     return;
                 }
+                if detected_language.is_none() {
+                    detected_language = amc_core::word_aligners::parse_detected_language(&line);
+                }
                 let progress_opt = parse_whisper_progress_line(&line).or_else(|| {
                     let total = expected_dur_secs.filter(|d| d.is_finite() && *d > 0.1)?;
                     parse_ffmpeg_time_secs(&line).map(|t| (t / total).clamp(0.0, 0.99))
@@ -746,7 +771,7 @@ where
     let mut wav2vec2_aligned_words = 0usize;
     if config.wav2vec2_enabled
         && !segments.is_empty()
-        && let Some(w2v_dir) = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref())
+        && let Some(w2v_dir) = word_aligner_for(config, detected_language.as_deref())
     {
         let staged_wav = stage_dir.path().join("whisper_input.wav");
         let (align_input, align_stream_idx) = if staged_wav.is_file() {

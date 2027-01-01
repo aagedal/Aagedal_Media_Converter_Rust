@@ -1,3 +1,4 @@
+mod agent_jobs;
 mod conversion;
 mod init;
 mod inspector;
@@ -5,10 +6,14 @@ mod merge_clips;
 mod popovers;
 mod preview;
 mod queue;
+mod queue_order;
 mod render;
 mod routing_sheets;
 mod sheets;
+mod settings_sync;
+mod managed_tool_updates;
 mod shortcuts;
+mod upload_secrets;
 mod url_overlay;
 #[cfg(test)]
 mod tests;
@@ -34,6 +39,7 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
 use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
+    RemoteSettingsSnapshot, SETTINGS_SYNC_FILE_NAME,
     AppSettings, AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, ChannelDownmix,
     CombinedAnalyticsReport, CommandExtras, ConversionStatus, DcpContentKind, DcpItemMetadata,
     DownloadSection, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,
@@ -341,8 +347,10 @@ pub struct ConverterAppView {
     selected_preset: ExportPreset,
     items: Vec<QueueItem>,
     groups: Vec<EncodingGroup>,
-    queue_undo_stack: Vec<(Vec<QueueItem>, Vec<EncodingGroup>)>,
-    queue_redo_stack: Vec<(Vec<QueueItem>, Vec<EncodingGroup>)>,
+    /// Where the single clips and groups sit relative to each other (Swift `queueOrder`).
+    queue_order: Vec<amc_core::queue_order::QueueEntry>,
+    queue_undo_stack: Vec<QueueUndoState>,
+    queue_redo_stack: Vec<QueueUndoState>,
     copied_clip_settings: Option<CopiedClipSettings>,
     queue_filter: QueueFilter,
     queue_sort: QueueSortMode,
@@ -417,6 +425,12 @@ pub struct ConverterAppView {
     status_notice_tracked: Option<String>,
     status_notice_gen: u64,
     _status_notice_task: Option<Task<()>>,
+    /// "Settings updated from …", shown at the top after another machine's settings arrive.
+    settings_sync_notice: Option<String>,
+    _settings_sync_notice_task: Option<Task<()>>,
+    upload_secret_sync: upload_secrets::UploadSecretSync,
+    /// Conversions agents run through the MCP server, shown in the queue.
+    agent_jobs: agent_jobs::AgentJobs,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
     group_name_input: Entity<InputState>,
@@ -434,6 +448,9 @@ pub struct ConverterAppView {
     p2_import_generation: u64,
     /// P2 drops waiting for the preparation in progress to end.
     p2_pending_drops: std::collections::VecDeque<queue::PendingP2Drop>,
+    /// The dropped files of the P2 preparation in progress, saved with the session until
+    /// it ends (see `LastSessionSnapshot::pending_imports`).
+    p2_in_flight_sources: Vec<PathBuf>,
     group_created_toast: Option<(EncodingGroupId, String)>,
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,
@@ -682,13 +699,15 @@ impl ConverterAppView {
         if !self.settings.post_conversion.auto_save_session {
             return;
         }
+        let order = self.queue_entries();
         let persistable_items: Vec<QueueItem> = self
             .items
             .iter()
             .filter(|i| !i.is_downloading())
             .cloned()
             .collect();
-        if persistable_items.is_empty() && self.groups.is_empty() {
+        let pending_imports = self.unprepared_p2_drop_paths();
+        if persistable_items.is_empty() && self.groups.is_empty() && pending_imports.is_empty() {
             LastSessionSnapshot::clear_saved();
             self.last_session = None;
             return;
@@ -697,7 +716,9 @@ impl ConverterAppView {
             self.selected_preset,
             &persistable_items,
             &self.groups,
-        );
+        )
+        .with_order(&order, &persistable_items, &self.groups)
+        .with_pending_imports(pending_imports);
         let _ = snap.save();
         self.last_session = Some(snap);
     }
@@ -717,19 +738,28 @@ impl ConverterAppView {
         if let Some(p) = snap.selected_preset {
             self.selected_preset = p;
         }
-        let existing = snap.existing_items();
+        let order_before = self.queue_entries();
+        // Saved row index -> restored clip or group, to rebuild the saved order.
+        let mut restored_items: Vec<(usize, QueueItemId)> = Vec::new();
+        let mut restored_group_ids: Vec<(usize, EncodingGroupId)> = Vec::new();
         let mut added_ids = Vec::new();
-        for saved in existing {
-            if self.items.iter().any(|i| i.source_path == saved.source_path) {
+        for (index, saved) in snap.items.iter().enumerate() {
+            if !saved.source_path.exists()
+                || self.items.iter().any(|i| i.source_path == saved.source_path)
+            {
                 continue;
             }
-            let item = saved.into_queue_item();
+            let item = saved.clone().into_queue_item();
             let id = item.id;
             self.items.push(item);
             added_ids.push(id);
+            restored_items.push((index, id));
         }
         let mut restored_groups = 0usize;
-        for saved_grp in snap.existing_groups() {
+        for (index, saved_grp) in snap.groups.iter().enumerate() {
+            let Some(saved_grp) = saved_grp.with_existing_items() else {
+                continue;
+            };
             let grp_paths: Vec<&PathBuf> = saved_grp.items.iter().map(|i| &i.source_path).collect();
             let already_exists = self.groups.iter().any(|existing_grp| {
                 existing_grp.name == saved_grp.name
@@ -747,14 +777,30 @@ impl ConverterAppView {
             for child in &grp.items {
                 added_ids.push(child.id);
             }
+            restored_group_ids.push((index, grp.id));
             self.groups.push(grp);
             restored_groups += 1;
         }
+        self.apply_queue_order(restored_queue_order(
+            order_before,
+            &snap.order,
+            &restored_items,
+            &restored_group_ids,
+        ));
         if self.selected_item_id.is_none() {
             self.selected_item_id = self.items.first().map(|i| i.id);
         }
         for id in &added_ids {
             self.spawn_probe_and_thumbnail(*id, cx);
+        }
+        // Files whose P2 clips weren't prepared before the app quit (see `pending_imports`).
+        let pending_imports: Vec<PathBuf> = snap
+            .existing_pending_imports()
+            .into_iter()
+            .filter(|p| !self.unprepared_p2_drop_paths().contains(p))
+            .collect();
+        if !pending_imports.is_empty() {
+            self.enqueue_paths(pending_imports, cx);
         }
         self.persist_last_session();
         self.status_notice = Some(if restored_groups > 0 {
@@ -939,3 +985,46 @@ fn redact_diagnostic_text(raw: &str) -> String {
     redacted
 }
 
+
+/// A queue state kept for undo and redo.
+type QueueUndoState = (
+    Vec<QueueItem>,
+    Vec<EncodingGroup>,
+    Vec<amc_core::queue_order::QueueEntry>,
+);
+
+/// The queue order after restoring a saved session: the rows already in the queue, then the
+/// restored clips and groups in their saved order. Snapshots without an order put the groups
+/// first, as the queue used to show them.
+fn restored_queue_order(
+    mut order: Vec<amc_core::queue_order::QueueEntry>,
+    saved: &[amc_core::queue_order::SavedQueueSlot],
+    items: &[(usize, QueueItemId)],
+    groups: &[(usize, EncodingGroupId)],
+) -> Vec<amc_core::queue_order::QueueEntry> {
+    use amc_core::queue_order::{QueueEntry, SavedQueueSlot};
+    let item_entry = |index: usize| {
+        items
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, id)| QueueEntry::Item(*id))
+    };
+    let group_entry = |index: usize| {
+        groups
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, id)| QueueEntry::Group(*id))
+    };
+    order.extend(saved.iter().filter_map(|slot| match slot {
+        SavedQueueSlot::Item(i) => item_entry(*i),
+        SavedQueueSlot::Group(g) => group_entry(*g),
+    }));
+    let missing: Vec<QueueEntry> = groups
+        .iter()
+        .map(|(_, id)| QueueEntry::Group(*id))
+        .chain(items.iter().map(|(_, id)| QueueEntry::Item(*id)))
+        .filter(|entry| !order.contains(entry))
+        .collect();
+    order.extend(missing);
+    order
+}

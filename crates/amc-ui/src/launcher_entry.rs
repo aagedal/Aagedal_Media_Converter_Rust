@@ -29,10 +29,20 @@ fn launcher_state(progress: Option<f64>) -> Option<u8> {
     })
 }
 
+/// A message to the launcher worker.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+enum LauncherMessage {
+    /// Show this state.
+    Set(Option<u8>),
+    /// Reply once every state sent before it has gone out.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
 /// Sends launcher progress updates, skipping ones that wouldn't change it.
 pub(crate) struct LauncherProgress {
     #[cfg(target_os = "linux")]
-    tx: Option<std::sync::mpsc::Sender<Option<u8>>>,
+    tx: Option<std::sync::mpsc::Sender<LauncherMessage>>,
     last: Option<Option<u8>>,
 }
 
@@ -58,10 +68,28 @@ impl LauncherProgress {
         self.last = Some(state);
         #[cfg(target_os = "linux")]
         if let Some(tx) = &self.tx
-            && tx.send(state).is_err()
+            && tx.send(LauncherMessage::Set(state)).is_err()
         {
             self.tx = None;
         }
+    }
+
+    /// Hides the bar before the app quits, waiting up to `timeout` for the signal to go out.
+    /// Without this, a dock keeps showing the last progress after quit-on-complete.
+    pub(crate) fn clear_before_quit(&mut self, timeout: std::time::Duration) {
+        if !matches!(self.last, Some(Some(_))) {
+            return;
+        }
+        self.set(None);
+        #[cfg(target_os = "linux")]
+        if let Some(tx) = &self.tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if tx.send(LauncherMessage::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(timeout);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = timeout;
     }
 }
 
@@ -104,51 +132,82 @@ mod linux {
         }
     }
 
-    pub(super) fn spawn_worker() -> Option<mpsc::Sender<Option<u8>>> {
-        let (tx, rx) = mpsc::channel::<Option<u8>>();
+    pub(super) fn spawn_worker() -> Option<mpsc::Sender<LauncherMessage>> {
+        let (tx, rx) = mpsc::channel::<LauncherMessage>();
         let app_uri = launcher_app_uri(std::env::var("FLATPAK_ID").ok().as_deref());
         std::thread::Builder::new()
             .name("amc-launcher-progress".into())
             .spawn(move || {
-                let mut connection: Option<zbus::Connection> = None;
-                let mut bus_unavailable = false;
-                while let Ok(mut state) = rx.recv() {
+                let mut worker = Worker {
+                    app_uri,
+                    connection: None,
+                    bus_unavailable: false,
+                };
+                while let Ok(first) = rx.recv() {
                     // Only the newest state matters.
-                    while let Ok(next) = rx.try_recv() {
-                        state = next;
+                    let (state, acks) = coalesce(first, rx.try_iter());
+                    if let Some(state) = state {
+                        worker.send(state);
                     }
-                    if bus_unavailable {
-                        continue;
-                    }
-                    if connection.is_none() {
-                        match block_on_with_timeout(
-                            zbus::Connection::session(),
-                            Duration::from_secs(5),
-                        ) {
-                            Some(Ok(conn)) => connection = Some(conn),
-                            Some(Err(err)) => {
-                                tracing::debug!("launcher progress: no session bus: {err}");
-                                bus_unavailable = true;
-                                continue;
-                            }
-                            None => continue,
-                        }
-                    }
-                    let Some(conn) = connection.as_ref() else {
-                        continue;
-                    };
-                    let sent = block_on_with_timeout(
-                        emit_update(conn, &app_uri, state),
-                        Duration::from_secs(5),
-                    );
-                    if !matches!(sent, Some(Ok(()))) {
-                        // Reconnect on the next update.
-                        connection = None;
+                    for ack in acks {
+                        let _ = ack.send(());
                     }
                 }
             })
             .ok()
             .map(|_| tx)
+    }
+
+    /// The newest state among `first` and `rest`, and every flush reply they ask for.
+    pub(super) fn coalesce(
+        first: LauncherMessage,
+        rest: impl Iterator<Item = LauncherMessage>,
+    ) -> (Option<Option<u8>>, Vec<mpsc::Sender<()>>) {
+        let mut state = None;
+        let mut acks = Vec::new();
+        for message in std::iter::once(first).chain(rest) {
+            match message {
+                LauncherMessage::Set(next) => state = Some(next),
+                LauncherMessage::Flush(ack) => acks.push(ack),
+            }
+        }
+        (state, acks)
+    }
+
+    struct Worker {
+        app_uri: String,
+        connection: Option<zbus::Connection>,
+        bus_unavailable: bool,
+    }
+
+    impl Worker {
+        fn send(&mut self, state: Option<u8>) {
+            if self.bus_unavailable {
+                return;
+            }
+            if self.connection.is_none() {
+                match block_on_with_timeout(zbus::Connection::session(), Duration::from_secs(5)) {
+                    Some(Ok(conn)) => self.connection = Some(conn),
+                    Some(Err(err)) => {
+                        tracing::debug!("launcher progress: no session bus: {err}");
+                        self.bus_unavailable = true;
+                        return;
+                    }
+                    None => return,
+                }
+            }
+            let Some(conn) = self.connection.as_ref() else {
+                return;
+            };
+            let sent = block_on_with_timeout(
+                emit_update(conn, &self.app_uri, state),
+                Duration::from_secs(5),
+            );
+            if !matches!(sent, Some(Ok(()))) {
+                // Reconnect on the next update.
+                self.connection = None;
+            }
+        }
     }
 
     async fn emit_update(
@@ -209,7 +268,46 @@ mod tests {
         launcher.set(Some(0.43));
         launcher.set(None);
         launcher.set(None);
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Some(42), Some(43), None]);
+        let sent: Vec<_> = rx
+            .try_iter()
+            .map(|message| match message {
+                LauncherMessage::Set(state) => state,
+                LauncherMessage::Flush(_) => panic!("unexpected flush"),
+            })
+            .collect();
+        assert_eq!(sent, vec![Some(42), Some(43), None]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn clear_before_quit_hides_a_shown_bar_and_waits_for_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut launcher = LauncherProgress {
+            tx: Some(tx),
+            last: None,
+        };
+        // Nothing shown yet: nothing to clear and nothing to wait for.
+        launcher.clear_before_quit(std::time::Duration::from_secs(5));
+        assert!(rx.try_recv().is_err());
+
+        launcher.set(Some(0.5));
+        let worker = std::thread::spawn(move || {
+            let mut messages = Vec::new();
+            while let Ok(message) = rx.recv() {
+                let flush = matches!(message, LauncherMessage::Flush(_));
+                messages.push(message);
+                if flush {
+                    break;
+                }
+            }
+            let (state, acks) = linux::coalesce(messages.remove(0), messages.into_iter());
+            for ack in acks {
+                ack.send(()).unwrap();
+            }
+            state
+        });
+        launcher.clear_before_quit(std::time::Duration::from_secs(5));
+        assert_eq!(worker.join().unwrap(), Some(None));
     }
 
     #[::core::prelude::v1::test]
