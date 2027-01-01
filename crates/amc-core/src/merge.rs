@@ -1778,18 +1778,18 @@ impl MergePlan {
             let offset = start_times
                 .get(idx)
                 .copied()
-                .filter(|t| t.is_finite() && *t > 0.0)
+                .filter(|t| t.is_finite())
                 .unwrap_or(0.0);
             out.push_str(&format!("file '{escaped}'\n"));
             if let Some(start) = clip.trim.start
                 && start > 0.0005
             {
-                out.push_str(&format!("inpoint {:.3}\n", start + offset));
+                out.push_str(&format!("inpoint {:.3}\n", (start + offset).max(0.0)));
             }
             if let Some(end) = clip.trim.end
                 && end > 0.0005
             {
-                out.push_str(&format!("outpoint {:.3}\n", end + offset));
+                out.push_str(&format!("outpoint {:.3}\n", (end + offset).max(0.0)));
             }
         }
         out
