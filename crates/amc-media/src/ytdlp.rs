@@ -1228,14 +1228,56 @@ struct AttemptFlags {
 struct AttemptState {
     is_live: bool,
     growing_file: Option<PathBuf>,
+    /// Destinations the downloader reported (`[download] Destination:`, merger, filepath).
+    reported_paths: Vec<String>,
 }
 
 impl AttemptState {
-    /// A live recording that already wrote footage must be kept: retrying with another
-    /// engine deletes it and starts over, and the stream's DVR window may have passed.
-    fn has_recorded_live_output(&self) -> bool {
-        self.growing_file.as_deref().is_some_and(Path::exists)
+    /// A live recording that already wrote footage — a growing file, or a reported
+    /// destination (or its `.part`) of a live stream — must be kept: retrying with another
+    /// engine deletes it and starts over, and the stream's DVR window may have passed
+    /// (Swift `hasRecordedLiveOutput`).
+    fn has_recorded_live_output(&self, folder: &Path) -> bool {
+        if self.growing_file.as_deref().is_some_and(Path::exists) {
+            return true;
+        }
+        self.is_live && has_reported_output(folder, &self.reported_paths)
     }
+}
+
+/// Whether any reported destination, or its `.part`, is a non-empty regular file in `folder`
+/// (Swift `YTDLPDownloadControl.reportedFiles(in:)`).
+fn has_reported_output(folder: &Path, reported_paths: &[String]) -> bool {
+    let resolved_folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    reported_paths.iter().any(|raw| {
+        let p = Path::new(raw);
+        let dest = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            folder.join(p)
+        };
+        let in_folder = dest
+            .parent()
+            .map(|parent| {
+                fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+                    == resolved_folder
+            })
+            .unwrap_or(false);
+        if !in_folder {
+            return false;
+        }
+        let mut candidates = vec![dest.clone()];
+        if !raw.ends_with(".part") {
+            let mut part = dest.into_os_string();
+            part.push(".part");
+            candidates.push(PathBuf::from(part));
+        }
+        candidates.iter().any(|c| {
+            fs::symlink_metadata(c)
+                .map(|m| m.is_file() && !m.file_type().is_symlink() && m.len() > 0)
+                .unwrap_or(false)
+        })
+    })
 }
 
 struct AttemptOutcome {
@@ -1650,6 +1692,7 @@ where
     let _ = stop_watchdog.join();
     let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
     let stderr_text = stderr_tail.iter().cloned().collect::<Vec<_>>().join("\n");
+    state.reported_paths.extend(seen_paths.iter().cloned());
 
     if cancel.load(Ordering::Relaxed) {
         // Cancel discards the download, but a live recording keeps its footage: a growing
@@ -1676,24 +1719,14 @@ where
     if stop.is_requested() {
         // Finalized by the downloader (exit 0), or kept at its final name by
         // `--keep-partial-on-stop` (exit 1 with the after_move path).
-        if let Some(path) = output_path.filter(|p| p.is_file()) {
-            return Ok(AttemptOutcome {
-                path,
-                recovered_partial: false,
-            });
-        }
-        if let Some(path) = state.growing_file.clone().filter(|p| p.is_file()) {
-            return Ok(AttemptOutcome {
-                path,
-                recovered_partial: false,
-            });
-        }
-        return recover_stopped_partial(download_dir, &seen_paths, &preexisting_inner)
-            .map(|path| AttemptOutcome {
-                path,
-                recovered_partial: true,
-            })
-            .ok_or(YtDlpError::StoppedWithoutFile);
+        return recover_recorded_output(
+            output_path,
+            state,
+            download_dir,
+            &seen_paths,
+            &preexisting_inner,
+        )
+        .ok_or(YtDlpError::StoppedWithoutFile);
     }
 
     if !status.success() {
@@ -1708,7 +1741,25 @@ where
                 .to_string();
             return Err(YtDlpError::StreamNotStarted(reason));
         }
-        if !seen_paths.is_empty() && !state.has_recorded_live_output() {
+        // A live recording that ended with an error (e.g. ffmpeg's HTTP 403 once the signed
+        // URL expired) keeps what it recorded, as after Stop (Swift `liveRecordingStopped`).
+        let recorded_live = state.has_recorded_live_output(download_dir);
+        if recorded_live
+            && let Some(out) = recover_recorded_output(
+                output_path,
+                state,
+                download_dir,
+                &seen_paths,
+                &preexisting_inner,
+            )
+        {
+            // Never auto-encoded: the recording did not end the way the user asked.
+            return Ok(AttemptOutcome {
+                recovered_partial: true,
+                ..out
+            });
+        }
+        if !seen_paths.is_empty() && !recorded_live {
             let _ = cleanup_failed_ytdlp_leftovers(download_dir, &seen_paths, &preexisting_inner);
         }
         let tail: String = stderr_tail
@@ -1733,6 +1784,34 @@ where
             recovered_partial: false,
         })
         .ok_or(YtDlpError::MissingOutputPath)
+}
+
+/// The file a stopped or failed live recording leaves behind: the finalized output, the
+/// yt-dlp-rs growing file, or else a reported destination's partial file (renamed from
+/// `.part`; see [`recover_stopped_partial`]).
+fn recover_recorded_output(
+    output_path: Option<PathBuf>,
+    state: &AttemptState,
+    download_dir: &Path,
+    reported_paths: &[String],
+    preexisting: &HashSet<String>,
+) -> Option<AttemptOutcome> {
+    if let Some(path) = output_path.filter(|p| p.is_file()) {
+        return Some(AttemptOutcome {
+            path,
+            recovered_partial: false,
+        });
+    }
+    if let Some(path) = state.growing_file.clone().filter(|p| p.is_file()) {
+        return Some(AttemptOutcome {
+            path,
+            recovered_partial: false,
+        });
+    }
+    recover_stopped_partial(download_dir, reported_paths, preexisting).map(|path| AttemptOutcome {
+        path,
+        recovered_partial: true,
+    })
 }
 
 /// Snapshots filenames currently present in `folder` before a download attempt.
@@ -2385,7 +2464,7 @@ where
             Err(err @ (YtDlpError::AlreadyDownloaded { .. } | YtDlpError::StoppedWithoutFile)) => {
                 return Err(err);
             }
-            Err(err) if stop.is_requested() || state.has_recorded_live_output() => {
+            Err(err) if stop.is_requested() || state.has_recorded_live_output(download_dir) => {
                 return Err(err);
             }
             Err(err) => {
@@ -2580,6 +2659,50 @@ mod tests {
         let reported = vec!["Stream.mp4.part".to_string()];
         let got = recover_stopped_partial(folder, &reported, &preexisting).unwrap();
         assert_eq!(got, folder.join("Stream.ts"));
+    }
+
+    #[test]
+    fn live_recording_with_reported_partial_output_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let preexisting = snapshot_download_dir(folder);
+        let mut state = AttemptState {
+            is_live: true,
+            reported_paths: vec!["Title [id].mp4".to_string()],
+            ..Default::default()
+        };
+
+        // Nothing written yet (or only an empty .part): nothing to keep.
+        assert!(!state.has_recorded_live_output(folder));
+        std::fs::write(folder.join("Title [id].mp4.part"), b"").unwrap();
+        assert!(!state.has_recorded_live_output(folder));
+
+        // Hours of footage in the .part of a live recording are kept.
+        std::fs::write(folder.join("Title [id].mp4.part"), b"footage").unwrap();
+        assert!(state.has_recorded_live_output(folder));
+
+        // A finite download's leftovers are not.
+        state.is_live = false;
+        assert!(!state.has_recorded_live_output(folder));
+
+        // Destinations outside the download folder never count.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("Elsewhere.mp4"), b"x").unwrap();
+        let outside = AttemptState {
+            is_live: true,
+            reported_paths: vec![other.path().join("Elsewhere.mp4").display().to_string()],
+            ..Default::default()
+        };
+        assert!(!outside.has_recorded_live_output(folder));
+
+        // A failed live recording recovers the .part under its final name.
+        state.is_live = true;
+        let out =
+            recover_recorded_output(None, &state, folder, &state.reported_paths, &preexisting)
+                .unwrap();
+        assert_eq!(out.path, folder.join("Title [id].mp4"));
+        assert!(out.recovered_partial);
+        assert!(!folder.join("Title [id].mp4.part").exists());
     }
 
     #[test]
