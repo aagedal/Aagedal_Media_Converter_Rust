@@ -112,3 +112,19 @@ fn random_tip_index_never_repeats_the_current_tip() {
     }
     assert_eq!(queue::random_tip_index(0, 1, 7), 0);
 }
+
+#[::core::prelude::v1::test]
+fn output_dir_writability_check_creates_missing_folders() {
+    let root = std::env::temp_dir().join(format!("amc-outdir-test-{}", std::process::id()));
+    let nested = root.join("a").join("b");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(conversion::output_dir_is_writable(&nested));
+    assert!(nested.is_dir());
+    // The probe file is cleaned up again.
+    assert_eq!(std::fs::read_dir(&nested).unwrap().count(), 0);
+    // A path below a regular file can never be created.
+    let file = root.join("file.txt");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(!conversion::output_dir_is_writable(&file.join("sub")));
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -734,7 +734,7 @@ impl ConverterAppView {
                             "▶ Encode This Item".into(),
                             false,
                             Box::new(move |this, _, cx| {
-                                this.start_single_item_conversion(id, cx);
+                                this.start_conversion_interactive(ConversionTarget::SingleItem(id), cx);
                             }),
                         ));
                     }

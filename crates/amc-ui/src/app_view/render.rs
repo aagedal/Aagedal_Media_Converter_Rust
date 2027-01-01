@@ -660,7 +660,7 @@ impl Render for ConverterAppView {
                     }),
                     on_encode_item: Box::new(move |id, _, cx| {
                         e_encode_item.update(cx, |this, cx| {
-                            this.start_single_item_conversion(id, cx);
+                            this.start_conversion_interactive(ConversionTarget::SingleItem(id), cx);
                         });
                     }),
                     on_preset_override: Box::new(move |id, _, cx| {
@@ -1329,7 +1329,7 @@ impl Render for ConverterAppView {
                 if this.is_converting {
                     this.cancel_conversion(cx);
                 } else {
-                    this.start_conversion(cx);
+                    this.start_conversion_interactive(ConversionTarget::All, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::ToggleInspector, _, cx| {
@@ -1554,7 +1554,10 @@ impl Render for ConverterAppView {
                                                     if ev.modifiers().alt {
                                                         this.pick_output_folder_and_start_conversion(cx);
                                                     } else {
-                                                        this.start_conversion(cx);
+                                                        this.start_conversion_interactive(
+                                                            ConversionTarget::All,
+                                                            cx,
+                                                        );
                                                     }
                                                 }
                                             }))

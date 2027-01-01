@@ -498,7 +498,7 @@ impl ConverterAppView {
                     if self.is_converting {
                         self.cancel_conversion(cx);
                     } else {
-                        self.start_conversion(cx);
+                        self.start_conversion_interactive(ConversionTarget::All, cx);
                     }
                 }
                 ShortcutCommand::TogglePresetQuickSelect => {
