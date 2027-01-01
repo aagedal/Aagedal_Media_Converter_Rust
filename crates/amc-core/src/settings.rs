@@ -1205,6 +1205,10 @@ pub struct AppSettings {
     pub window_x: Option<f32>,
     #[serde(default)]
     pub window_y: Option<f32>,
+    /// Display-only waveform enlargement set by the trim timeline's volume line while export
+    /// volume is off, in dB (0…+24; Swift `waveformVisualScale`).
+    #[serde(default)]
+    pub trim_waveform_display_gain_db: f64,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1409,6 +1413,7 @@ impl Default for AppSettings {
             window_height: None,
             window_x: None,
             window_y: None,
+            trim_waveform_display_gain_db: 0.0,
         }
     }
 }

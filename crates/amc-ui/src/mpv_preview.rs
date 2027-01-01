@@ -18,6 +18,7 @@ use amc_media::{
     probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -37,6 +38,66 @@ const IMAGE_SEQUENCE_FRAME_RATES: [f64; 11] =
 /// Export volume range shared with the inspector and libmpv (Swift `MediaAdjustments.audioGainRange`).
 const EXPORT_GAIN_MIN_DB: f64 = -30.0;
 const EXPORT_GAIN_MAX_DB: f64 = 24.0;
+/// Display-only waveform enlargement range for the volume line, about 1× to 16×.
+const WAVEFORM_DISPLAY_MAX_DB: f64 = 24.0;
+
+/// The trim timeline's volume line (Swift `WaveformVolumeLine`): a level in decibels on a fixed
+/// −30…+24 dB axis over the waveform. With export off it only enlarges the waveform; with export
+/// on it sets the item's volume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VolumeLine {
+    decibels: f64,
+    min_db: f64,
+    max_db: f64,
+    applies_to_export: bool,
+    /// False while loudness normalization would undo an export volume.
+    enabled: bool,
+}
+
+impl VolumeLine {
+    fn gain(decibels: f64) -> f64 {
+        10f64.powf(decibels / 20.0)
+    }
+
+    /// Vertical position as a fraction of the waveform height, from the top.
+    fn fraction(decibels: f64) -> f64 {
+        let clamped = decibels.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
+        (EXPORT_GAIN_MAX_DB - clamped) / (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB)
+    }
+
+    /// The level for a vertical position, in half-decibel steps so 0 dB is easy to hit.
+    fn decibels_at_fraction(&self, fraction: f64) -> f64 {
+        let raw = EXPORT_GAIN_MAX_DB - fraction * (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB);
+        ((raw * 2.0).round() / 2.0).clamp(self.min_db, self.max_db)
+    }
+
+    /// Level a double-click resets to: 0 dB, or the nearest end of the range.
+    fn reset_decibels(&self) -> f64 {
+        0f64.clamp(self.min_db, self.max_db)
+    }
+
+    fn label(&self) -> String {
+        if self.applies_to_export {
+            let rounded = (self.decibels * 10.0).round() / 10.0;
+            let sign = if rounded > 0.0 {
+                "+"
+            } else if rounded < 0.0 {
+                "−"
+            } else {
+                ""
+            };
+            format!("{sign}{} dB", trim_decimal(rounded.abs()))
+        } else {
+            format!("{}×", trim_decimal((Self::gain(self.decibels) * 10.0).round() / 10.0))
+        }
+    }
+}
+
+/// Formats with at most one decimal and no trailing ".0".
+fn trim_decimal(value: f64) -> String {
+    let text = format!("{value:.1}");
+    text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewTrackMenu {
@@ -285,6 +346,8 @@ pub enum MpvPreviewEvent {
         item_id: QueueItemId,
         gain_db: f64,
     },
+    /// The display-only waveform enlargement changed (saved as a setting).
+    WaveformDisplayGainChanged(f64),
     /// The per-item loop flag changed (Swift `VideoItem.loopPlayback`).
     LoopPlaybackChanged {
         item_id: QueueItemId,
@@ -645,7 +708,8 @@ pub struct MpvPreviewView {
     load_generation: u64,
     waveform_generation: u64,
     audio_asset_generation: u64,
-    waveform_display_zoom: f32,
+    /// Display-only waveform enlargement set by the volume line while export is off (0…+24 dB).
+    waveform_display_gain_db: f64,
     crop_editing: bool,
     last_adjustments: Option<MediaAdjustments>,
     crop_drag: Option<(CropHandle, Point<Pixels>, CropRect)>,
@@ -797,7 +861,7 @@ impl MpvPreviewView {
             load_generation: 0,
             waveform_generation: 0,
             audio_asset_generation: 0,
-            waveform_display_zoom: 1.0,
+            waveform_display_gain_db: 0.0,
             crop_editing: false,
             last_adjustments: None,
             crop_drag: None,
@@ -919,9 +983,110 @@ impl MpvPreviewView {
         cx: &mut Context<Self>,
     ) {
         self.export_gain_db = gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
-        self.apply_gain_to_export = !loudness_active && self.export_gain_db.abs() > 0.05;
+        // Export volume stays on while loudness normalization applies; the line is then dimmed
+        // and playback ignores it (Swift `loudnessOverridesVolume`).
+        self.apply_gain_to_export = self.export_gain_db.abs() > 0.05;
         self.loudness_active = loudness_active;
         self.sync_mpv_export_gain();
+        cx.notify();
+    }
+
+    /// Restores the saved display-only waveform enlargement (Swift `waveformVisualScale`).
+    pub fn set_waveform_display_gain(&mut self, decibels: f64) {
+        self.waveform_display_gain_db = if decibels.is_finite() {
+            decibels.clamp(0.0, WAVEFORM_DISPLAY_MAX_DB)
+        } else {
+            0.0
+        };
+    }
+
+    /// The volume line over the waveform: the export volume when it applies to export,
+    /// otherwise the display-only enlargement.
+    fn volume_line(&self) -> VolumeLine {
+        if self.apply_gain_to_export {
+            VolumeLine {
+                decibels: self.export_gain_db,
+                min_db: EXPORT_GAIN_MIN_DB,
+                max_db: EXPORT_GAIN_MAX_DB,
+                applies_to_export: true,
+                enabled: !self.loudness_active,
+            }
+        } else {
+            VolumeLine {
+                decibels: self.waveform_display_gain_db,
+                min_db: 0.0,
+                max_db: WAVEFORM_DISPLAY_MAX_DB,
+                applies_to_export: false,
+                enabled: true,
+            }
+        }
+    }
+
+    /// Vertical waveform scale: the export gain while it applies, else the display enlargement.
+    fn waveform_gain_scale(&self) -> f32 {
+        let line = self.volume_line();
+        if line.applies_to_export && !line.enabled {
+            1.0
+        } else {
+            VolumeLine::gain(line.decibels).clamp(0.03, 16.0) as f32
+        }
+    }
+
+    /// Moves the volume line while it is dragged; playback follows an export volume live.
+    fn drag_volume_line(&mut self, fraction: f64, cx: &mut Context<Self>) {
+        let line = self.volume_line();
+        if !line.enabled {
+            return;
+        }
+        let decibels = line.decibels_at_fraction(fraction);
+        if (decibels - line.decibels).abs() < 0.01 {
+            return;
+        }
+        if line.applies_to_export {
+            self.export_gain_db = decibels;
+            self.sync_mpv_export_gain();
+        } else {
+            self.waveform_display_gain_db = decibels;
+        }
+        cx.notify();
+    }
+
+    /// Saves the volume line once a drag or reset ends and redraws the waveform at the new scale.
+    fn commit_volume_line(&mut self, cx: &mut Context<Self>) {
+        if self.volume_line().applies_to_export {
+            if let Some(item_id) = self.active_item_id {
+                cx.emit(MpvPreviewEvent::ExportGainChanged {
+                    item_id,
+                    gain_db: self.export_gain_db,
+                });
+            }
+        } else {
+            cx.emit(MpvPreviewEvent::WaveformDisplayGainChanged(
+                self.waveform_display_gain_db,
+            ));
+        }
+        self.reextract_waveform(cx);
+        cx.notify();
+    }
+
+    fn finish_volume_line_drag(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.gain_dragging) {
+            self.commit_volume_line(cx);
+        }
+    }
+
+    /// Turns "Apply volume to export" on (at 0 dB) or off, like Swift's checkbox.
+    fn set_volume_applies_to_export(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on && self.loudness_active && !self.apply_gain_to_export {
+            return;
+        }
+        self.apply_gain_to_export = on;
+        self.export_gain_db = 0.0;
+        self.sync_mpv_export_gain();
+        self.reextract_waveform(cx);
+        if let Some(item_id) = self.active_item_id {
+            cx.emit(MpvPreviewEvent::ExportGainChanged { item_id, gain_db: 0.0 });
+        }
         cx.notify();
     }
 
@@ -971,11 +1136,7 @@ impl MpvPreviewView {
             return;
         };
         let log_scale = self.waveform_log_scale;
-        let gain_scale = if self.apply_gain_to_export && !self.loudness_active {
-            10.0_f64.powf(self.export_gain_db / 20.0).clamp(0.03, 16.0) as f32
-        } else {
-            self.waveform_display_zoom.clamp(1.0, 16.0)
-        };
+        let gain_scale = self.waveform_gain_scale();
         self.waveform_generation = self.waveform_generation.wrapping_add(1);
         let expected_wave_gen = self.waveform_generation;
         let wave_h = if channels <= 2 {
@@ -1452,7 +1613,7 @@ impl MpvPreviewView {
             let ff_wave = ffmpeg.clone();
             self.last_ffmpeg_path = Some(ffmpeg.clone());
             let wave_log_scale = self.waveform_log_scale;
-            let wave_zoom = self.waveform_display_zoom;
+            let wave_zoom = self.waveform_gain_scale();
             let initial_channels = self
                 .audio_track_channels
                 .first()
@@ -4050,32 +4211,14 @@ impl Render for MpvPreviewView {
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                         if this.gain_dragging {
                             if ev.pressed_button != Some(MouseButton::Left) {
-                                this.gain_dragging = false;
-                                this.reextract_waveform(cx);
-                                cx.notify();
+                                this.finish_volume_line_drag(cx);
                                 return;
                             }
                             let bounds = timeline_bounds_click.get();
                             let h = f32::from(bounds.size.height).max(1.0);
                             let rel_y =
                                 (f32::from(ev.position.y) - f32::from(bounds.origin.y)).clamp(0.0, h);
-                            let frac = (rel_y / h) as f64;
-                            // Inverse of top_frac = 0.90 - norm * 0.80, snapped to 0.5 dB steps
-                            let norm = ((0.90 - frac) / 0.80).clamp(0.0, 1.0);
-                            let raw_db = EXPORT_GAIN_MIN_DB
-                                + norm * (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB);
-                            let snapped = (raw_db * 2.0).round() / 2.0;
-                            if (snapped - this.export_gain_db).abs() > 0.01 {
-                                this.export_gain_db = snapped.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
-                                this.sync_mpv_export_gain();
-                                if let Some(id) = this.active_item_id {
-                                    cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                        item_id: id,
-                                        gain_db: this.export_gain_db,
-                                    });
-                                }
-                                cx.notify();
-                            }
+                            this.drag_volume_line((rel_y / h) as f64, cx);
                             return;
                         }
                         if this.timeline_drag == TimelineDragMode::None {
@@ -4095,22 +4238,14 @@ impl Render for MpvPreviewView {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if this.gain_dragging {
-                                this.gain_dragging = false;
-                                this.reextract_waveform(cx);
-                                cx.notify();
-                            }
+                            this.finish_volume_line_drag(cx);
                             this.finish_timeline_drag(cx);
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if this.gain_dragging {
-                                this.gain_dragging = false;
-                                this.reextract_waveform(cx);
-                                cx.notify();
-                            }
+                            this.finish_volume_line_drag(cx);
                             this.finish_timeline_drag(cx);
                         }),
                     )
@@ -4146,82 +4281,78 @@ impl Render for MpvPreviewView {
                                         .opacity(alpha)
                                         .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
                                 )
-                                // Interactive Horizontal Export Volume Gain overlay line (drag vertically in 0.5 dB steps; double-click resets to 0 dB)
-                                .when(self.apply_gain_to_export && !self.loudness_active, |w| {
-                                    // Map -30..+24 dB to top fraction 0.90..0.10 (0 dB ~ 0.46)
-                                    let norm = ((self.export_gain_db - EXPORT_GAIN_MIN_DB)
-                                        / (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB))
-                                        .clamp(0.0, 1.0);
-                                    let top_frac = (0.90 - norm * 0.80) as f32;
-                                    let clipping = self.export_gain_db > 0.05;
-                                    w.child(
-                                        div()
-                                            .id("mpv-gain-line-drag")
-                                            .absolute()
-                                            .left_0()
-                                            .right_0()
-                                            .top(relative((top_frac - 0.06).max(0.0)))
-                                            .h(px(12.0))
-                                            .cursor_ns_resize()
-                                            .flex()
-                                            .items_center()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if ev.click_count >= 2 {
-                                                        this.export_gain_db = 0.0;
-                                                        this.sync_mpv_export_gain();
-                                                        this.reextract_waveform(cx);
-                                                        if let Some(id) = this.active_item_id {
-                                                            cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                                                item_id: id,
-                                                                gain_db: 0.0,
-                                                            });
-                                                        }
-                                                    } else {
-                                                        this.gain_dragging = true;
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .h(px(2.0))
-                                                    .bg(if clipping {
-                                                        rgba(0xfbbf24ee)
-                                                    } else {
-                                                        rgba(0x38bdf8ee)
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .right_2()
-                                            .top(relative((top_frac - 0.14).max(0.02)))
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .bg(if clipping {
-                                                rgba(0xf59e0bdd)
-                                            } else {
-                                                rgba(0x0284c7dd)
-                                            })
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(if clipping {
-                                                rgb(0x111216)
-                                            } else {
-                                                rgb(0xffffff)
-                                            })
-                                            .child(if clipping {
-                                                format!("{:+.1} dB ⚠", self.export_gain_db)
-                                            } else {
-                                                format!("{:+.1} dB", self.export_gain_db)
-                                            }),
-                                    )
+                                // Volume line (Swift `VolumeLineLayer`): solid while it sets the export
+                                // volume, dashed while it only enlarges the waveform, dimmed while
+                                // loudness normalization applies. Drag in 0.5 dB steps; double-click
+                                // resets it.
+                                .child({
+                                    let line = self.volume_line();
+                                    let top_frac = VolumeLine::fraction(line.decibels) as f32;
+                                    let color = if line.applies_to_export && line.enabled {
+                                        rgba(0xffffffff)
+                                    } else {
+                                        rgba(0xffffff8c)
+                                    };
+                                    let stroke = div()
+                                        .w_full()
+                                        .h_0()
+                                        .border_t(px(if self.gain_dragging { 2.0 } else { 1.0 }))
+                                        .border_color(color);
+                                    let stroke = if line.applies_to_export {
+                                        stroke
+                                    } else {
+                                        stroke.border_dashed()
+                                    };
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .child(
+                                            div()
+                                                .id("mpv-gain-line-drag")
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .top(relative(top_frac))
+                                                .mt(px(-5.0))
+                                                .h(px(10.0))
+                                                .flex()
+                                                .items_center()
+                                                .when(line.enabled, |band| {
+                                                    band.cursor_ns_resize().on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if ev.click_count >= 2 {
+                                                                let line = this.volume_line();
+                                                                this.gain_dragging = false;
+                                                                this.drag_volume_line(
+                                                                    VolumeLine::fraction(line.reset_decibels()),
+                                                                    cx,
+                                                                );
+                                                                this.commit_volume_line(cx);
+                                                            } else {
+                                                                this.gain_dragging = true;
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                })
+                                                .child(stroke),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .right(px(10.0))
+                                                .top(relative(top_frac.clamp(0.0, 1.0)))
+                                                .mt(px(-7.0))
+                                                .px(px(4.0))
+                                                .rounded(px(7.0))
+                                                .bg(color)
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x000000))
+                                                .child(line.label()),
+                                        )
                                 })
                             })
                         },
@@ -4823,6 +4954,45 @@ impl Render for MpvPreviewView {
                             ),
                     )
             })
+            // Waveform controls under the timeline (Swift `PreviewTrimControls.waveformControls`).
+            .when(self.waveform.is_some() && !show_crop_panel, |el| {
+                let export_on = self.apply_gain_to_export;
+                let export_blocked = !export_on && self.loudness_active;
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Checkbox::new("trim-volume-to-export")
+                                .small()
+                                .label("Apply volume to export")
+                                .checked(export_on)
+                                .disabled(export_blocked)
+                                .tooltip(if self.loudness_active {
+                                    "Loudness normalization sets this item's export level, so a volume change would have no effect. Turn it off for this item under Adjustments to use the volume line."
+                                } else {
+                                    "When on, dragging the line over the waveform changes this item's export volume, and playback follows it. When off, the line only enlarges the waveform. Double-click the line to reset it."
+                                })
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.set_volume_applies_to_export(*checked, cx);
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("trim-waveform-log-scale")
+                                .small()
+                                .label("Log scale")
+                                .checked(self.waveform_log_scale)
+                                .tooltip("Show the waveform in decibels, so quiet passages stay visible. Playback and export are unchanged.")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.waveform_log_scale = *checked;
+                                    this.reextract_waveform(cx);
+                                    cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(*checked));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             // Crop controls (Swift `CropControlsView`): aspect ratio, X/Y/W/H pixel fields,
             // Reset / Center / Done, and the output size with the re-encode note.
             .when(show_crop_panel, |el| {
@@ -5141,81 +5311,6 @@ impl Render for MpvPreviewView {
                                 this.compact_timeline = !this.compact_timeline;
                                 cx.notify();
                             }))
-                        })
-                        .child({
-                            let b = Button::new("mpv-wave-log-scale")
-                                .xsmall()
-                                .label(if self.waveform_log_scale { "Log dB" } else { "Lin" })
-                                .tooltip("Toggle logarithmic dB vs linear waveform scale");
-                            let b = if self.waveform_log_scale {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.waveform_log_scale;
-                                this.waveform_log_scale = next;
-                                this.reextract_waveform(cx);
-                                cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(next));
-                                cx.notify();
-                            }))
-                        })
-                        .child({
-                            let gain_on = self.apply_gain_to_export && !self.loudness_active;
-                            let b = Button::new("mpv-export-gain-toggle")
-                                .xsmall()
-                                .disabled(self.loudness_active)
-                                .label(if gain_on {
-                                    format!("Gain {:+.1}dB", self.export_gain_db)
-                                } else {
-                                    "Gain".to_string()
-                                })
-                                .tooltip(if self.loudness_active {
-                                    "Disabled while Loudness Normalization is active"
-                                } else {
-                                    "Apply audio gain line to export & live preview"
-                                });
-                            let b = if gain_on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                if this.loudness_active {
-                                    return;
-                                }
-                                this.apply_gain_to_export = !this.apply_gain_to_export;
-                                let emitted = if this.apply_gain_to_export {
-                                    this.export_gain_db
-                                } else {
-                                    0.0
-                                };
-                                this.sync_mpv_export_gain();
-                                this.reextract_waveform(cx);
-                                if let Some(id) = this.active_item_id {
-                                    cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                        item_id: id,
-                                        gain_db: emitted,
-                                    });
-                                }
-                                cx.notify();
-                            }))
-                        })
-                        .when(!(self.apply_gain_to_export && !self.loudness_active), |row| {
-                            let z = self.waveform_display_zoom;
-                            let btn = Button::new("mpv-wave-zoom")
-                                .xsmall()
-                                .label(format!("Wave {z:.0}×"))
-                                .tooltip("Display-only waveform vertical zoom (1×–16×)");
-                            let btn = if z > 1.01 { btn.outline() } else { btn.ghost() };
-                            row.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.waveform_display_zoom =
-                                    match this.waveform_display_zoom as u32 {
-                                        1 => 2.0,
-                                        2 => 4.0,
-                                        4 => 8.0,
-                                        8 => 16.0,
-                                        _ => 1.0,
-                                    };
-                                this.reextract_waveform(cx);
-                                cx.notify();
-                            })))
                         })
                         .when(self.apply_gain_to_export && !self.loudness_active, |row| {
                             row.child(
@@ -5671,5 +5766,41 @@ mod tests {
         assert_eq!(trim.end, None);
 
         assert!(trim_drag_update(TimelineDragMode::Scrub, 1.0, &bounded, &editor).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn volume_line_maps_a_fixed_axis_in_half_decibel_steps() {
+        assert!((VolumeLine::fraction(24.0) - 0.0).abs() < 1e-9);
+        assert!((VolumeLine::fraction(-30.0) - 1.0).abs() < 1e-9);
+        assert!((VolumeLine::fraction(0.0) - 24.0 / 54.0).abs() < 1e-9);
+        assert!((VolumeLine::fraction(99.0) - 0.0).abs() < 1e-9);
+
+        let export = VolumeLine {
+            decibels: 3.5,
+            min_db: EXPORT_GAIN_MIN_DB,
+            max_db: EXPORT_GAIN_MAX_DB,
+            applies_to_export: true,
+            enabled: true,
+        };
+        assert_eq!(export.decibels_at_fraction(VolumeLine::fraction(0.2)), 0.0);
+        assert_eq!(export.decibels_at_fraction(VolumeLine::fraction(-7.3)), -7.5);
+        assert_eq!(export.decibels_at_fraction(1.2), EXPORT_GAIN_MIN_DB);
+        assert_eq!(export.label(), "+3.5 dB");
+        assert_eq!(VolumeLine { decibels: -2.0, ..export }.label(), "−2 dB");
+        assert_eq!(VolumeLine { decibels: 0.02, ..export }.label(), "0 dB");
+        assert_eq!(export.reset_decibels(), 0.0);
+
+        // Display-only enlargement: 0…+24 dB, labelled as a factor.
+        let display = VolumeLine {
+            decibels: 12.0,
+            min_db: 0.0,
+            max_db: WAVEFORM_DISPLAY_MAX_DB,
+            applies_to_export: false,
+            enabled: true,
+        };
+        assert_eq!(display.decibels_at_fraction(VolumeLine::fraction(-10.0)), 0.0);
+        assert_eq!(display.label(), "4×");
+        assert_eq!(VolumeLine { decibels: 0.0, ..display }.label(), "1×");
+        assert_eq!(VolumeLine { decibels: 3.0, ..display }.label(), "1.4×");
     }
 }

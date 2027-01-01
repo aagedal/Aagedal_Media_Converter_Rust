@@ -380,6 +380,10 @@ impl ConverterAppView {
                     this.save_settings_safely();
                     cx.notify();
                 }
+                MpvPreviewEvent::WaveformDisplayGainChanged(decibels) => {
+                    this.settings.trim_waveform_display_gain_db = *decibels;
+                    this.save_settings_safely();
+                }
                 MpvPreviewEvent::LoopPlaybackChanged { item_id, loop_playback } => {
                     this.set_item_loop_playback(*item_id, *loop_playback, cx);
                 }

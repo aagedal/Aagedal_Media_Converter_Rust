@@ -87,6 +87,7 @@ impl ConverterAppView {
                 .effective_loudness(&self.settings.preset_options.loudness)
                 .is_enabled();
             let wave_log_scale = self.settings.trim_waveform_log_scale;
+            let wave_display_gain_db = self.settings.trim_waveform_display_gain_db;
 
             let audio_track_channels: Vec<u32> = item
                 .metadata
@@ -167,6 +168,9 @@ impl ConverterAppView {
 
             self.mpv_preview.update(cx, |preview, cx| {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
+                preview.set_waveform_display_gain(wave_display_gain_db);
+                // Before loading, so the first waveform is drawn at the export or display scale.
+                preview.set_export_gain_state(gain_db, loudness_on, cx);
                 preview.set_sequence_media(seq_mf_url, is_img_seq.then_some(seq_fps), seq_audio);
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
                 preview.set_audio_track_channels(audio_track_channels, cx);
@@ -190,7 +194,6 @@ impl ConverterAppView {
                 preview.set_media_context(source_tc, chapters, cx);
                 preview.set_preview_flags(has_alpha, is_stream_copy, is_img_seq, seq_fps, cx);
                 preview.sync_adjustments(adjustments.as_ref());
-                preview.set_export_gain_state(gain_db, loudness_on, cx);
                 preview.focus_view(window, cx);
             });
         }
