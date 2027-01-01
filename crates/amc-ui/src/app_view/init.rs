@@ -94,6 +94,7 @@ impl ConverterAppView {
                 settings.ignore_stitch_timecode_trim_offset,
                 cx,
             );
+            mv.set_replace_existing_chapters(settings.replace_existing_stitch_chapters, cx);
             mv
         });
         let scene_encode_view = cx.new(|_| {
@@ -609,7 +610,7 @@ impl ConverterAppView {
             },
         );
 
-        let merge_sub = cx.subscribe(&merge_view, |this, _, event: &MergeEvent, cx| match event {
+        let merge_sub = cx.subscribe_in(&merge_view, window, |this, _, event: &MergeEvent, window, cx| match event {
             MergeEvent::RequestSyncFromQueue => {
                 this.sync_merge_clips_from_queue(cx);
             }
@@ -622,47 +623,26 @@ impl ConverterAppView {
                 markers,
                 master_name,
             } => {
+                // A save from the unsaved-edits prompt that goes on to another timeline
+                // keeps the editor open.
+                let continues = this.merge_view.update(cx, |mv, _| mv.take_save_continues());
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
-                    let old_items = std::mem::take(&mut group.items);
-                    let mut rebuilt = Vec::with_capacity(clips.len());
-                    let mut any_changed = old_items.len() != clips.len();
-                    for (idx, mc) in clips.iter().enumerate() {
-                        let existing = old_items
-                            .iter()
-                            .find(|i| i.id == mc.id)
-                            .or_else(|| old_items.iter().find(|i| i.source_path == mc.path));
-                        let changed = match existing {
-                            Some(orig) => {
-                                orig.source_path != mc.path
-                                    || orig.trim != mc.trim
-                                    || old_items.get(idx).is_none_or(|at| at.id != orig.id)
-                            }
-                            None => true,
-                        };
-                        let mut item = existing
-                            .cloned()
-                            .unwrap_or_else(|| QueueItem::new(mc.path.clone()));
-                        item.id = mc.id;
-                        item.trim = mc.trim.clone();
-                        if changed {
-                            item.reset();
-                            any_changed = true;
-                        }
-                        rebuilt.push(item);
+                    if amc_core::merge::group_timeline_locked(group) {
+                        // Swift disables the editor while the group encodes; never rewrite
+                        // clips under a running job.
+                        let name = group.name.clone();
+                        this.merge_view.update(cx, |mv, cx| {
+                            mv.notify_group_save_blocked(&name, cx);
+                        });
+                        cx.notify();
+                        return;
                     }
-                    group.items = rebuilt;
-                    if group.markers != *markers {
-                        group.markers = markers.clone();
-                        any_changed = true;
-                    }
-                    if !master_name.trim().is_empty() && group.name != *master_name {
-                        group.name = master_name.clone();
-                        any_changed = true;
-                    }
-                    group.normalize_sequential_naming();
-                    if any_changed {
-                        group.reset();
-                    }
+                    amc_core::merge::apply_timeline_edits_to_group(
+                        group,
+                        clips,
+                        markers,
+                        master_name,
+                    );
                     let new_ids: Vec<QueueItemId> = group
                         .items
                         .iter()
@@ -679,7 +659,15 @@ impl ConverterAppView {
                         this.spawn_probe_and_thumbnail(id, cx);
                     }
                 }
-                this.active_page = ActivePage::Queue;
+                // The editor now matches the group (or the group is gone); stop guarding.
+                this.merge_view.update(cx, |mv, cx| {
+                    if mv.editing_group_id() == Some(*group_id) {
+                        mv.mark_group_saved(cx);
+                    }
+                });
+                if !continues {
+                    this.active_page = ActivePage::Queue;
+                }
                 cx.notify();
             }
             MergeEvent::Completed {
@@ -771,6 +759,69 @@ impl ConverterAppView {
                 this.active_page = ActivePage::Queue;
                 cx.notify();
             }
+            MergeEvent::ReopenGroup(gid) => {
+                this.open_group_in_timeline(*gid, window, cx);
+            }
+            MergeEvent::ReplaceExistingChaptersChanged(replace) => {
+                this.settings.replace_existing_stitch_chapters = *replace;
+                this.save_settings_safely();
+            }
+            MergeEvent::ShowClipMetadata(id) => {
+                if this.find_item(*id).is_some() {
+                    this.open_metadata_popover(*id, window, cx);
+                }
+            }
+            MergeEvent::PlayClipFullscreen(id) => {
+                this.open_fullscreen_player(*id, cx);
+            }
+            MergeEvent::MoveClipOutOfGroup {
+                group_id,
+                clip_id,
+                trim,
+            } => {
+                // Swift GroupEditorWindow.extractItem: the clip leaves the group and stays in
+                // the queue on its own, with the trim it has in the editor.
+                let Some(g) = this.groups.iter_mut().find(|g| g.id == *group_id) else {
+                    return;
+                };
+                if amc_core::merge::group_timeline_locked(g) || g.items.len() <= 1 {
+                    return;
+                }
+                let Some(pos) = g.items.iter().position(|i| i.id == *clip_id) else {
+                    return;
+                };
+                let was_seq = g.sequential_naming_enabled;
+                let mut item = g.items.remove(pos);
+                if was_seq {
+                    item.custom_output_stem = None;
+                }
+                if g.sequential_naming_enabled {
+                    g.normalize_sequential_naming();
+                }
+                let remaining = g.to_merge_clips();
+                g.markers.retain_mut(|m| m.resync_to_clips(&remaining));
+                if item.trim != *trim {
+                    item.trim = trim.clone();
+                    item.reset();
+                }
+                let group_name = g.name.clone();
+                let names = crate::merge_view::GroupOutputNames::for_group(
+                    g,
+                    &this.settings,
+                    this.selected_preset,
+                );
+                this.status_notice = Some(format!(
+                    "Moved {} out of \"{group_name}\".",
+                    item.file_name()
+                ));
+                this.items.push(item);
+                this.merge_view.update(cx, |mv, cx| {
+                    mv.forget_group_clip(*clip_id, cx);
+                    mv.set_group_output_names(names, cx);
+                });
+                this.persist_last_session();
+                cx.notify();
+            }
         });
 
         let camera_card_sub = cx.subscribe_in(
@@ -794,17 +845,24 @@ impl ConverterAppView {
                     let conf_ref = *conformance_ref_idx;
                     this.merge_view.update(cx, |mv, cx| {
                         mv.sync_config(bins, out_dir, opts, cx);
-                        mv.load_from_camera_card(
-                            clips,
-                            master_name,
-                            preset,
-                            preferred_mode,
+                        // Waits for Save / Discard when the editor holds unsaved group edits.
+                        mv.run_after_leave_confirm(
+                            Box::new(move |mv, window, cx| {
+                                mv.load_from_camera_card(
+                                    clips,
+                                    master_name,
+                                    preset,
+                                    preferred_mode,
+                                    window,
+                                    cx,
+                                );
+                                if let Some(ref_idx) = conf_ref {
+                                    mv.open_conformance_merge_dialog(ref_idx, cx);
+                                }
+                            }),
                             window,
                             cx,
                         );
-                        if let Some(ref_idx) = conf_ref {
-                            mv.open_conformance_merge_dialog(ref_idx, cx);
-                        }
                     });
                     this.active_page = ActivePage::Merge;
                     cx.notify();
@@ -875,6 +933,63 @@ impl ConverterAppView {
                     }
                     cx.notify();
                 }
+                CameraCardEvent::ImportConformanceGroup {
+                    name,
+                    paths,
+                    reference_index,
+                    preset,
+                    stream_copy_container,
+                    upload_enabled,
+                    upload_profile_id,
+                    auto_encode,
+                } => {
+                    if let Some(pid) = upload_profile_id {
+                        this.settings.rclone.active_profile_id = Some(*pid);
+                        this.save_settings_safely();
+                        let rc = this.settings.rclone.clone();
+                        let bins = this.binaries.clone();
+                        this.upload_view.update(cx, |uv, cx| {
+                            uv.sync_config(bins, rc, cx);
+                        });
+                    }
+                    if let Some(container) = stream_copy_container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        this.save_settings_safely();
+                    }
+                    let items: Vec<QueueItem> = paths
+                        .iter()
+                        .cloned()
+                        .map(|p| {
+                            let mut it = QueueItem::new(p);
+                            this.apply_default_item_flags(&mut it);
+                            it
+                        })
+                        .collect();
+                    if items.len() >= 2 {
+                        let wait_ids: Vec<QueueItemId> = items.iter().map(|i| i.id).collect();
+                        let reference_id = items.get(*reference_index).map(|i| i.id);
+                        let mut grp = EncodingGroup::new(name.clone(), items);
+                        grp.preset = Some(*preset);
+                        grp.concat_enabled = true;
+                        grp.upload_enabled = *upload_enabled;
+                        grp.conformance_merge_enabled = true;
+                        grp.conformance_reference_item_id = reference_id;
+                        let gid = grp.id;
+                        this.groups.push(grp);
+                        for id in &wait_ids {
+                            this.spawn_probe_and_thumbnail(*id, cx);
+                        }
+                        this.select_group(gid, window, cx);
+                        this.persist_last_session();
+                        this.status_notice =
+                            Some(format!("Queued conformance merge \"{name}\" from memory card."));
+                        if *auto_encode {
+                            this.schedule_auto_encode_after_probe(wait_ids, None, cx);
+                        }
+                    }
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
                 CameraCardEvent::OpenUploadSettings => {
                     this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
                 }
@@ -919,6 +1034,12 @@ impl ConverterAppView {
                 CameraCardEvent::Close => {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
+                }
+                CameraCardEvent::StreamCopyContainerChanged(container) => {
+                    if this.settings.preset_options.stream_copy_container != *container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        this.save_settings_safely();
+                    }
                 }
             },
         );

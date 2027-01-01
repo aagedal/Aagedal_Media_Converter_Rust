@@ -1450,6 +1450,7 @@ impl ConverterAppView {
                                 .settings
                                 .ignore_stitch_timecode_trim_offset,
                             markers: grp_markers.clone(),
+                            replace_existing_chapters: view.settings.replace_existing_stitch_chapters,
                         })
                         .unwrap_or_default();
                     let worker = cx.background_executor().spawn(async move {
@@ -1466,9 +1467,9 @@ impl ConverterAppView {
                                     let _ = tx.send(prog);
                                 },
                             )
-                            .map(|_| ())
+                            .map(|_| None)
                         } else {
-                            run_merge_with_options(
+                            run_merge_reporting(
                                 &ffmpeg_for_worker,
                                 bmx_for_worker.as_deref(),
                                 &plan,
@@ -1513,7 +1514,7 @@ impl ConverterAppView {
                     drop(poll_task);
                     let concat_elapsed = concat_started.elapsed().as_secs_f64();
                     match &result {
-                        Ok(()) => {
+                        Ok(_) => {
                             run_done += 1;
                             if let Some(parent) = out_path.parent() {
                                 last_completed_output_dir = Some(parent.to_path_buf());
@@ -1530,12 +1531,14 @@ impl ConverterAppView {
                     let _ = this.update(cx, |view, cx| {
                         let mut finished_out = None;
                         let (outcome, err_msg) = match result {
-                            Ok(()) => {
+                            Ok(merge_notice) => {
                                 if let Some(g) = view.groups.iter_mut().find(|g| g.id == gid) {
                                     g.status = ConversionStatus::Done;
                                     g.progress = 1.0;
                                     g.eta_label = None;
                                     g.output_path = Some(out_path.clone());
+                                    // Shown on the row like Swift's merge notice (C12).
+                                    g.error_message = merge_notice;
                                 }
                                 if out_path.is_file() {
                                     if let Ok(mut guard) = view.watch_scanner.lock() {

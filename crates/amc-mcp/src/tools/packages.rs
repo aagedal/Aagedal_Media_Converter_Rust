@@ -85,6 +85,8 @@ fn default_merge_run_options(settings: &AppSettings) -> MergeRunOptions {
         export_stitch_markers: settings.export_stitch_markers,
         ignore_stitch_timecode_trim_offset: settings.ignore_stitch_timecode_trim_offset,
         markers: Vec::new(),
+        // Headless runs never replace chapters the sources already contain.
+        replace_existing_chapters: false,
     }
 }
 

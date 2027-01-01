@@ -56,10 +56,10 @@ use amc_media::{
     QualityMetricsSelection, SubtitleEmbedTrack, WatchFolderScanner, WatchPollOptions,
     apply_preview_cache_policy, build_dcp_config, build_imf_config, capture_frame_screenshot,
     check_conversion_preflight, embed_subtitle_into_video, embed_subtitles_into_video,
-    execute_conversion_job_with_phase, extract_thumbnail_png, is_supported_media_file,
+    execute_conversion_job_with_phase, extract_thumbnail_png,
     measure_path_bytes, measure_video_quality_with_selection, play_completion_sound, probe_file,
     probe_file_native, probe_file_with_bmx, run_bitmap_subtitle_ocr,
-    run_conformance_merge_with_options, run_conversion, run_merge_with_options, run_transcription,
+    run_conformance_merge_with_options, run_conversion, run_merge_reporting, run_transcription,
     send_desktop_notification, write_metadata_sidecar_if_enabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -516,9 +516,11 @@ impl ConverterAppView {
             .map(|p| (p.id, p.name.clone()))
             .collect();
         let active_upload_profile_id = self.settings.rclone.active_profile_id;
+        let preset_options = self.settings.preset_options.clone();
         self.camera_card_view.update(cx, |cv, cx| {
             cv.sync_binaries(bins, cx);
             cv.sync_upload_profiles(card_upload_profiles, active_upload_profile_id, cx);
+            cv.sync_preset_options(preset_options, cx);
         });
     }
 

@@ -173,7 +173,12 @@ pub fn render_group_card(
     if let Some(e) = &group.eta_label {
         progress_meta.push(e.clone());
     }
-    let progress_caption = if let Some(err) = &group.error_message {
+    // A finished merge's message is a notice (e.g. camera metadata not kept), shown below.
+    let merge_notice = group
+        .error_message
+        .clone()
+        .filter(|_| status == ConversionStatus::Done);
+    let progress_caption = if let Some(err) = group.error_message.as_ref().filter(|_| merge_notice.is_none()) {
         err.clone()
     } else if status == ConversionStatus::Converting && !progress_meta.is_empty() {
         format!("{progress_pct:.0}%  •  {}", progress_meta.join(" · "))
@@ -800,6 +805,20 @@ pub fn render_group_card(
                                         .child(progress_caption),
                                 ),
                         )
+                        .when_some(merge_notice, |el, notice| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(design::radius::SM)
+                                    .bg(design::banner::WARNING.bg)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::banner::WARNING.border)
+                                    .text_xs()
+                                    .text_color(design::banner::WARNING.fg)
+                                    .child(notice),
+                            )
+                        })
                         // Row 3: Summary info + group controls
                         .child(
                             div()

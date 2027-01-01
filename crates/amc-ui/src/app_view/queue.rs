@@ -1639,130 +1639,59 @@ impl ConverterAppView {
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        fn is_hidden_or_package(path: &std::path::Path) -> bool {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
-            if name.starts_with('.') {
-                return true;
-            }
-            if path.is_dir() {
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".app")
-                    || lower.ends_with(".bundle")
-                    || lower.ends_with(".photoslibrary")
-                    || lower.ends_with(".fcpbundle")
-                {
-                    return true;
-                }
-            }
-            false
-        }
-
-        // Expand dropped folders into supported media files (up to depth 6), skipping hidden/package
-        // entries, recognizing numbered image-sequence folders, and auto-importing IMF packages
-        // with CPL virtual track display stems (Swift IMFPackageImporter parity).
+        // Expand dropped folders into supported media files (Swift FolderImportScanner parity):
+        // natural import order, image sequences beside other media, IMF packages with CPL
+        // virtual track display stems. See `amc_media::camera_card::expand_dropped_paths`.
         fn collect_media_paths(
-            path: PathBuf,
-            depth: usize,
+            paths: &[PathBuf],
             out: &mut Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
             imf_notes: &mut Vec<String>,
         ) {
-            if depth > 0 && is_hidden_or_package(&path) {
-                return;
-            }
-            if path.is_file() {
-                let seq = detect_image_sequence(&path);
-                out.push((path, seq, None));
-            } else if path.is_dir() && depth < 6 {
-                // Auto-detect SMPTE IMF package folders (ASSETMAP + CPL) on drag-drop
-                if let Ok(imf) = amc_core::parse_imf_package(&path)
-                    && !imf.essence_files.is_empty()
-                {
-                    let title_clean = amc_core::sanitize_output_stem(&imf.title)
-                        .unwrap_or_else(|| "IMF".to_string());
-                    let mut track_counts: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    let mut track_names_by_path: std::collections::HashMap<PathBuf, String> =
-                        std::collections::HashMap::new();
-                    for trk in &imf.tracks {
-                        let count = track_counts.entry(trk.kind.clone()).or_insert(0);
-                        *count += 1;
-                        let label = format!("{title_clean}_{}_{}", trk.kind, *count);
-                        track_names_by_path
-                            .entry(trk.file_path.clone())
-                            .or_insert(label);
-                    }
-                    let count = imf.essence_files.len();
-                    for ess in imf.essence_files {
-                        let stem_override = track_names_by_path.get(&ess).cloned();
-                        out.push((ess, None, stem_override));
-                    }
-                    imf_notes.push(format!("Imported IMF \"{}\" ({count} essence track(s))", imf.title));
-                    return;
-                }
-                let Ok(entries) = std::fs::read_dir(&path) else {
-                    return;
-                };
-                let mut children: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| !is_hidden_or_package(p))
-                    .collect();
-                children.sort();
-
-                // Check if this folder holds a numbered image sequence (e.g. PNG/EXR/DPX/TIFF/JPG frames)
-                if let Some(first_seq_frame) = children.iter().find(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| {
-                                matches!(
-                                    e.to_ascii_lowercase().as_str(),
-                                    "png"
-                                        | "jpg"
-                                        | "jpeg"
-                                        | "tif"
-                                        | "tiff"
-                                        | "webp"
-                                        | "exr"
-                                        | "dpx"
-                                        | "bmp"
-                                        | "tga"
-                                        | "sgi"
-                                        | "jxl"
-                                        | "jp2"
-                                        | "j2k"
-                                        | "j2c"
-                                )
-                            })
-                }) && let Some(seq) = detect_image_sequence(first_seq_frame)
-                    && seq.frame_count >= 2
-                {
-                    out.push((first_seq_frame.clone(), Some(seq), None));
-                    // Still recurse into subdirectories if any exist
-                    for child in children.into_iter().filter(|c| c.is_dir()) {
-                        collect_media_paths(child, depth + 1, out, imf_notes);
-                    }
-                    return;
-                }
-
-                for child in children {
-                    if child.is_dir() {
-                        collect_media_paths(child, depth + 1, out, imf_notes);
-                    } else if child.is_file() && is_supported_media_file(&child) {
-                        out.push((child, None, None));
-                    }
-                }
-            }
+            let dropped = amc_media::camera_card::expand_dropped_paths(paths);
+            out.extend(
+                dropped
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.path, e.image_sequence, e.custom_stem)),
+            );
+            imf_notes.extend(dropped.imf_notes);
         }
 
         let mut expanded = Vec::new();
         let mut imf_notes = Vec::new();
-        for path in paths {
-            collect_media_paths(path, 0, &mut expanded, &mut imf_notes);
-        }
+        collect_media_paths(&paths, &mut expanded, &mut imf_notes);
 
+        // Files on P2 cards become one rewrapped file per shot first (Swift P2CardImporter).
+        let expanded_paths: Vec<PathBuf> = expanded.iter().map(|(p, _, _)| p.clone()).collect();
+        if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
+            self.resolve_p2_drop(
+                plan,
+                move |this, resolved, cx| {
+                    let mut by_path: HashMap<PathBuf, (Option<amc_core::ImageSequenceImport>, Option<String>)> =
+                        expanded.into_iter().map(|(p, seq, stem)| (p, (seq, stem))).collect();
+                    let entries = resolved
+                        .into_iter()
+                        .map(|p| {
+                            let (seq, stem) = by_path.remove(&p).unwrap_or_default();
+                            (p, seq, stem)
+                        })
+                        .collect();
+                    this.enqueue_expanded_paths(entries, imf_notes, cx);
+                },
+                cx,
+            );
+            return;
+        }
+        self.enqueue_expanded_paths(expanded, imf_notes, cx);
+    }
+
+    /// Adds expanded drop entries (path, image sequence, display stem) to the queue.
+    fn enqueue_expanded_paths(
+        &mut self,
+        expanded: Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
+        imf_notes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let mut added_ids = Vec::new();
         for (path, detected_seq, custom_stem) in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
@@ -1793,6 +1722,117 @@ impl ConverterAppView {
         self.persist_last_session();
         self.status_notice = (!imf_notes.is_empty()).then(|| imf_notes.join(" · "));
         cx.notify();
+    }
+
+    /// Rewraps the P2 shots of a drop one by one, with progress and Cancel in the P2 overlay
+    /// (Swift `P2CardImporter.resolveCards`), then hands the drop's paths, with rewrapped
+    /// shots in place of their card files, to `finish`. Problems show in the failure capsule.
+    fn resolve_p2_drop(
+        &mut self,
+        plan: amc_media::camera_card::P2DropPlan,
+        finish: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.p2_import_progress.is_some() {
+            self.status_notice = Some("Wait until the P2 clips being prepared are done, then add more.".into());
+            cx.notify();
+            return;
+        }
+        let mut notes = Vec::new();
+        if plan.has_unread_files() {
+            notes.push("Some P2 clip metadata couldn't be read. Those files were added as they are.".to_string());
+        }
+        match plan.incomplete.as_slice() {
+            [] => {}
+            [one] => notes.push(format!(
+                "P2 clip {one} is missing part of its recording. Import all of its cards together to join it."
+            )),
+            many => notes.push(format!(
+                "P2 clips {} are missing parts of their recordings. Import all of their cards together to join them.",
+                many.join(", ")
+            )),
+        }
+        if plan.shots.is_empty() {
+            self.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+            finish(self, plan.resolve(&[]), cx);
+            return;
+        }
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        self.p2_import_cancel = Some(cancel.clone());
+        self.p2_import_progress = Some((0.0, "Preparing P2 clips…".into()));
+        cx.notify();
+        let binaries = self.binaries.clone();
+        let cache_dir = crate::camera_card_view::CameraCardImportView::p2_cache_dir();
+        cx.spawn(async move |this, cx| {
+            let shots: Vec<amc_core::P2Shot> = plan.shots.iter().map(|(_, shot)| shot.clone()).collect();
+            let (space_error, sizes) = {
+                let (shots, cache_dir, binaries) = (shots.clone(), cache_dir.clone(), binaries.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        let refs: Vec<&amc_core::P2Shot> = shots.iter().collect();
+                        let space = amc_media::camera_card::check_p2_rewrap_space(&refs, &cache_dir, &binaries)
+                            .err()
+                            .map(|e| e.to_string());
+                        let sizes: Vec<u64> = shots
+                            .iter()
+                            .map(|s| {
+                                s.source_paths()
+                                    .iter()
+                                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                                    .sum()
+                            })
+                            .collect();
+                        (space, sizes)
+                    })
+                    .await
+            };
+            let mut results: Vec<Option<PathBuf>> = vec![None; shots.len()];
+            let mut failures = Vec::new();
+            match space_error {
+                Some(err) => notes.push(err),
+                None => {
+                    let total = sizes.iter().sum::<u64>().max(1) as f32;
+                    let mut done = 0u64;
+                    for (idx, shot) in shots.iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let name = shot.name().to_string();
+                        let count = shots.len();
+                        let frac = done as f32 / total;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.p2_import_progress.is_some() {
+                                view.p2_import_progress =
+                                    Some((frac, format!("Preparing P2 clip {} of {count} ({name})…", idx + 1)));
+                                cx.notify();
+                            }
+                        });
+                        let (shot_bg, dir, bins, flag) =
+                            (shot.clone(), cache_dir.clone(), binaries.clone(), cancel.clone());
+                        let prepared = cx
+                            .background_executor()
+                            .spawn(async move { amc_media::camera_card::prepare_p2_shot(&shot_bg, &dir, &bins, flag) })
+                            .await;
+                        match prepared {
+                            Ok(path) => results[idx] = Some(path),
+                            Err(amc_media::camera_card::CameraCardError::Cancelled) => break,
+                            Err(err) => failures.push(format!("{name} ({err})")),
+                        }
+                        done += sizes.get(idx).copied().unwrap_or(0);
+                    }
+                }
+            }
+            if !failures.is_empty() {
+                notes.push(format!("Couldn't prepare P2 clip(s): {}.", failures.join(", ")));
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.p2_import_progress = None;
+                view.p2_import_cancel = None;
+                view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+                finish(view, plan.resolve(&results), cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn find_item(&self, id: QueueItemId) -> Option<&QueueItem> {
@@ -1974,22 +2014,42 @@ impl ConverterAppView {
     }
 
     pub(super) fn add_paths_to_group(&mut self, gid: EncodingGroupId, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut expanded = Vec::new();
-        for p in paths {
-            if p.is_file() {
-                expanded.push(p);
-            } else if p.is_dir()
-                && let Ok(entries) = std::fs::read_dir(&p)
-            {
-                let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                kids.sort();
-                for k in kids {
-                    if k.is_file() && is_supported_media_file(&k) {
-                        expanded.push(k);
-                    }
-                }
-            }
+        // Same folder expansion as queue drops: recursive, natural order, image sequences.
+        let expanded = amc_media::camera_card::expand_dropped_paths(&paths).entries;
+        // Files on P2 cards become one rewrapped file per shot first (Swift P2CardImporter).
+        let expanded_paths: Vec<PathBuf> = expanded.iter().map(|e| e.path.clone()).collect();
+        if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
+            self.resolve_p2_drop(
+                plan,
+                move |this, resolved, cx| {
+                    let mut by_path: HashMap<PathBuf, amc_media::camera_card::DroppedMediaEntry> =
+                        expanded.into_iter().map(|e| (e.path.clone(), e)).collect();
+                    let entries = resolved
+                        .into_iter()
+                        .map(|path| {
+                            by_path.remove(&path).unwrap_or(amc_media::camera_card::DroppedMediaEntry {
+                                path,
+                                image_sequence: None,
+                                custom_stem: None,
+                            })
+                        })
+                        .collect();
+                    this.add_entries_to_group(gid, entries, cx);
+                },
+                cx,
+            );
+            return;
         }
+        self.add_entries_to_group(gid, expanded, cx);
+    }
+
+    /// Adds expanded drop entries to a group.
+    fn add_entries_to_group(
+        &mut self,
+        gid: EncodingGroupId,
+        expanded: Vec<amc_media::camera_card::DroppedMediaEntry>,
+        cx: &mut Context<Self>,
+    ) {
         let mut added_ids = Vec::new();
         let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
         let default_auto_analytics = self.settings.post_conversion.auto_analytics_default;
@@ -1997,11 +2057,15 @@ impl ConverterAppView {
         let default_embed_subtitles = self.settings.post_conversion.embed_generated_subtitles;
         let default_auto_upload = self.settings.rclone.upload_default_enabled;
         if let Some(grp) = self.groups.iter_mut().find(|g| g.id == gid) {
-            for p in expanded {
-                if grp.items.iter().any(|i| i.source_path == p) {
+            for entry in expanded {
+                if grp.items.iter().any(|i| i.source_path == entry.path) {
                     continue;
                 }
-                let mut item = QueueItem::new(p);
+                let mut item = QueueItem::new(entry.path);
+                item.image_sequence = entry.image_sequence;
+                if let Some(stem) = entry.custom_stem {
+                    item.custom_output_stem = Some(stem);
+                }
                 item.include_date_tag = default_date_tag;
                 item.auto_analytics = default_auto_analytics;
                 item.auto_transcribe = default_auto_transcribe;
@@ -2046,6 +2110,20 @@ impl ConverterAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.groups.iter().any(|g| g.id == gid) {
+            return;
+        }
+        // Unsaved edits from an earlier open: the editor asks Save / Discard / Cancel first
+        // and reopens the group once answered.
+        if !self
+            .merge_view
+            .update(cx, |mv, cx| mv.request_leave(crate::merge_view::LeaveIntent::Reopen(gid), cx))
+        {
+            self.active_page = ActivePage::Merge;
+            self.merge_view.update(cx, |mv, cx| mv.focus_view(window, cx));
+            cx.notify();
+            return;
+        }
         let Some(grp) = self.groups.iter().find(|g| g.id == gid) else {
             return;
         };
@@ -2064,6 +2142,20 @@ impl ConverterAppView {
         } else {
             preset
         };
+        let locked = amc_core::merge::group_timeline_locked(grp);
+        let merges_clips = grp.concat_enabled;
+        let output_names =
+            crate::merge_view::GroupOutputNames::for_group(grp, &self.settings, self.selected_preset);
+        let app = cx.entity().downgrade();
+        let lock_probe: crate::merge_view::GroupLockProbe = std::rc::Rc::new(move |cx: &App| {
+            app.upgrade().is_some_and(|app| {
+                app.read(cx)
+                    .groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .is_some_and(amc_core::merge::group_timeline_locked)
+            })
+        });
         let bins = self.binaries.clone();
         let out_dir = self.settings.output_dir.clone();
         let opts = self.settings.preset_options.clone();
@@ -2079,6 +2171,9 @@ impl ConverterAppView {
                 window,
                 cx,
             );
+            mv.set_group_lock_probe(locked, Some(lock_probe), cx);
+            mv.set_merges_clips(merges_clips, cx);
+            mv.set_group_output_names(output_names, cx);
             mv.focus_view(window, cx);
         });
         self.active_page = ActivePage::Merge;

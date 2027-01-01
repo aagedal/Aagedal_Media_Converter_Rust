@@ -2,7 +2,7 @@ use crate::design;
 use crate::icons::{AmcIcon, icon};
 use amc_core::{
     CameraCardKind, CardClipEntry, CardGroupingMode, ExportPreset, MergeClip, MergeCompatibility,
-    MergeMode, StreamCopyContainer, TrimPlan, format_duration, preview_card_output_names,
+    MergeMode, PresetOptions, StreamCopyContainer, TrimPlan, format_duration, preview_card_output_names,
     propose_card_groups, validate_card_name,
 };
 use amc_media::{
@@ -48,6 +48,27 @@ pub enum CameraCardEvent {
         auto_encode: bool,
     },
     Close,
+    /// The Stream Copy container picker changed; it is shared with the preset setting.
+    StreamCopyContainerChanged(StreamCopyContainer),
+    /// Force Merge: queue one merge group that conforms its clips to the clip at
+    /// `reference_index` (Swift `performCameraCardForceMerge`).
+    ImportConformanceGroup {
+        name: String,
+        paths: Vec<PathBuf>,
+        reference_index: usize,
+        preset: ExportPreset,
+        stream_copy_container: Option<StreamCopyContainer>,
+        upload_enabled: bool,
+        upload_profile_id: Option<Uuid>,
+        auto_encode: bool,
+    },
+}
+
+/// What happens to clips once their P2 shots are rewrapped.
+enum CardDispatch {
+    Timeline,
+    Queue,
+    ConformanceGroup { name: String, reference_index: usize },
 }
 
 const CARD_PRESETS: &[ExportPreset] = &[
@@ -85,7 +106,11 @@ pub struct CameraCardImportView {
     master_name_input: Entity<InputState>,
     selected_preset: ExportPreset,
     stream_copy_container: StreamCopyContainer,
+    /// Preset settings, used for the output-name preview's extension.
+    preset_options: PresetOptions,
     grouping_mode: CardGroupingMode,
+    /// Time zone recording days are grouped in, shown with the recording-day modes.
+    time_zone_name: String,
     concat_enabled: bool,
     upload_enabled: bool,
     upload_profiles: Vec<(Uuid, String)>,
@@ -128,6 +153,17 @@ impl CameraCardImportView {
                 cx.notify();
             }
         });
+        // Like Swift at launch: drop P2 rewraps no import has used for the retention period.
+        let cache_dir = Self::p2_cache_dir();
+        cx.background_executor()
+            .spawn(async move {
+                amc_media::camera_card::prune_p2_rewrap_cache(
+                    &cache_dir,
+                    std::time::SystemTime::now(),
+                    amc_media::camera_card::P2_REWRAP_RETENTION,
+                );
+            })
+            .detach();
 
         Self {
             binaries,
@@ -139,7 +175,9 @@ impl CameraCardImportView {
             master_name_input,
             selected_preset: ExportPreset::StreamCopy,
             stream_copy_container: StreamCopyContainer::KeepCurrent,
+            preset_options: PresetOptions::default(),
             grouping_mode: CardGroupingMode::SingleTimeline,
+            time_zone_name: amc_media::camera_card::local_time_zone_name(),
             concat_enabled: true,
             upload_enabled: false,
             upload_profiles: Vec::new(),
@@ -162,6 +200,14 @@ impl CameraCardImportView {
 
     pub fn sync_binaries(&mut self, binaries: MediaBinaries, cx: &mut Context<Self>) {
         self.binaries = binaries;
+        cx.notify();
+    }
+
+    /// Syncs preset settings. The Stream Copy container picker mirrors the preset setting
+    /// (Swift shares one `streamCopyContainer` value between both).
+    pub fn sync_preset_options(&mut self, options: PresetOptions, cx: &mut Context<Self>) {
+        self.stream_copy_container = options.stream_copy_container;
+        self.preset_options = options;
         cx.notify();
     }
 
@@ -306,7 +352,29 @@ impl CameraCardImportView {
         cx.notify();
     }
 
-    fn p2_cache_dir() -> PathBuf {
+    /// Checks free space for the shots that still need rewrapping, off the main thread.
+    /// Returns the message to show when there isn't enough.
+    async fn check_p2_space(
+        shots: Vec<amc_core::P2Shot>,
+        cache_dir: &std::path::Path,
+        binaries: &MediaBinaries,
+        cx: &mut gpui::AsyncApp,
+    ) -> Option<String> {
+        if shots.is_empty() {
+            return None;
+        }
+        let (cache_dir, binaries) = (cache_dir.to_path_buf(), binaries.clone());
+        cx.background_executor()
+            .spawn(async move {
+                let refs: Vec<&amc_core::P2Shot> = shots.iter().collect();
+                amc_media::camera_card::check_p2_rewrap_space(&refs, &cache_dir, &binaries)
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .await
+    }
+
+    pub(crate) fn p2_cache_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
             && !xdg.trim().is_empty()
         {
@@ -376,13 +444,77 @@ impl CameraCardImportView {
 
         self.prepare_and_dispatch(
             group_clips,
-            true,
+            CardDispatch::Timeline,
             group_name,
             target_preset,
             preferred_mode,
             conformance_ref_idx,
             cx,
         );
+    }
+
+    /// Auto-Split: regroups the card by format (Swift `performCameraCardAutoSplit`). The
+    /// groups show for review before import, where Swift queues them at once.
+    fn auto_split_by_format(&mut self, cx: &mut Context<Self>) {
+        self.grouping_mode = CardGroupingMode::Format;
+        self.force_merge_group_idx = None;
+        self.notice = Some("Grouped clips that share a format, wherever they are on the card.".into());
+        cx.notify();
+    }
+
+    /// Force Merge queues a conformance-merge group with the import's preset, upload and
+    /// auto-encode choices, as Swift does, instead of only opening the timeline.
+    fn queue_conformance_merge(
+        &mut self,
+        group_clips: Vec<CardClipEntry>,
+        group_name: String,
+        reference_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if group_clips.len() < 2 || self.is_preparing_p2 {
+            return;
+        }
+        let reference_index = reference_index.min(group_clips.len() - 1);
+        if group_clips.iter().any(|c| c.p2_shot.is_some()) {
+            let preset = self.selected_preset;
+            self.prepare_and_dispatch(
+                group_clips,
+                CardDispatch::ConformanceGroup {
+                    name: group_name.clone(),
+                    reference_index,
+                },
+                group_name,
+                preset,
+                MergeMode::Reencode,
+                None,
+                cx,
+            );
+            return;
+        }
+        let paths = group_clips.into_iter().map(|c| c.source_path).collect();
+        self.emit_conformance_group(group_name, paths, reference_index, cx);
+    }
+
+    fn emit_conformance_group(
+        &mut self,
+        name: String,
+        paths: Vec<PathBuf>,
+        reference_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let preset = self.selected_preset;
+        let upload_enabled = self.upload_enabled;
+        cx.emit(CameraCardEvent::ImportConformanceGroup {
+            name,
+            paths,
+            reference_index,
+            preset,
+            stream_copy_container: (preset == ExportPreset::StreamCopy)
+                .then_some(self.stream_copy_container),
+            upload_enabled,
+            upload_profile_id: upload_enabled.then_some(self.selected_upload_profile_id).flatten(),
+            auto_encode: self.auto_encode_enabled,
+        });
     }
 
     fn import_groups_to_queue(&mut self, cx: &mut Context<Self>) {
@@ -459,7 +591,12 @@ impl CameraCardImportView {
             let total: usize = proposed.iter().map(|g| g.clips.len()).sum::<usize>().max(1);
             let mut done = 0usize;
             let mut out_groups: Vec<(String, Vec<PathBuf>, bool)> = Vec::new();
-            let mut err_msg: Option<String> = None;
+            let shots: Vec<_> = proposed
+                .iter()
+                .flat_map(|g| g.clips.iter().filter_map(|e| e.p2_shot.clone()))
+                .collect();
+            let mut err_msg: Option<String> = Self::check_p2_space(shots, &cache_dir, &binaries, cx).await;
+            let proposed = if err_msg.is_some() { Vec::new() } else { proposed };
 
             'outer: for g in proposed {
                 let group_concat = want_concat && g.compatibility.is_compatible();
@@ -558,7 +695,7 @@ impl CameraCardImportView {
         let master_name = self.resolved_master_name(cx);
         self.prepare_and_dispatch(
             selected,
-            false,
+            CardDispatch::Queue,
             master_name,
             self.selected_preset,
             MergeMode::StreamCopy,
@@ -571,7 +708,7 @@ impl CameraCardImportView {
     fn prepare_and_dispatch(
         &mut self,
         entries: Vec<CardClipEntry>,
-        for_timeline: bool,
+        dispatch: CardDispatch,
         master_name: String,
         preset: ExportPreset,
         preferred_mode: MergeMode,
@@ -593,7 +730,9 @@ impl CameraCardImportView {
             let total = entries.len().max(1);
             let mut prepared_clips: Vec<MergeClip> = Vec::with_capacity(entries.len());
             let mut prepared_paths: Vec<PathBuf> = Vec::with_capacity(entries.len());
-            let mut err_msg: Option<String> = None;
+            let shots: Vec<_> = entries.iter().filter_map(|e| e.p2_shot.clone()).collect();
+            let mut err_msg: Option<String> = Self::check_p2_space(shots, &cache_dir, &binaries, cx).await;
+            let entries = if err_msg.is_some() { Vec::new() } else { entries };
 
             for (idx, entry) in entries.into_iter().enumerate() {
                 let name = entry.display_name.clone();
@@ -649,24 +788,28 @@ impl CameraCardImportView {
                 view.p2_status = None;
                 if let Some(err) = err_msg {
                     view.notice = Some(err);
-                } else if for_timeline {
-                    cx.emit(CameraCardEvent::OpenInTimeline {
-                        clips: prepared_clips,
-                        master_name,
-                        preset,
-                        preferred_mode,
-                        conformance_ref_idx,
-                    });
                 } else {
-                    cx.emit(CameraCardEvent::ImportToQueue {
-                        paths: prepared_paths,
-                        preset,
-                        stream_copy_container: (preset == ExportPreset::StreamCopy)
-                            .then_some(view.stream_copy_container),
-                        upload_enabled: view.upload_enabled,
-                        upload_profile_id: view.selected_upload_profile_id,
-                        auto_encode: view.auto_encode_enabled,
-                    });
+                    match dispatch {
+                        CardDispatch::Timeline => cx.emit(CameraCardEvent::OpenInTimeline {
+                            clips: prepared_clips,
+                            master_name,
+                            preset,
+                            preferred_mode,
+                            conformance_ref_idx,
+                        }),
+                        CardDispatch::Queue => cx.emit(CameraCardEvent::ImportToQueue {
+                            paths: prepared_paths,
+                            preset,
+                            stream_copy_container: (preset == ExportPreset::StreamCopy)
+                                .then_some(view.stream_copy_container),
+                            upload_enabled: view.upload_enabled,
+                            upload_profile_id: view.selected_upload_profile_id,
+                            auto_encode: view.auto_encode_enabled,
+                        }),
+                        CardDispatch::ConformanceGroup { name, reference_index } => {
+                            view.emit_conformance_group(name, prepared_paths, reference_index, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1066,23 +1209,23 @@ impl Render for CameraCardImportView {
                             self.selected_preset,
                             ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
                         );
-                        let preview_ext = match self.selected_preset {
-                            ExportPreset::StreamCopy => self
-                                .stream_copy_container
-                                .extension()
-                                .unwrap_or("mp4"),
-                            ExportPreset::ProRes | ExportPreset::DnxHr | ExportPreset::CineForm => "mov",
-                            ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422 => "mxf",
-                            ExportPreset::Vp9 => "webm",
-                            ExportPreset::LosslessFfv1 => "mkv",
-                            ExportPreset::AudioOnly => "wav",
-                            _ => "mp4",
-                        };
+                        // The first clip decides the extension for Stream Copy's "Keep Current".
+                        let sample_clip = self
+                            .entries
+                            .iter()
+                            .find(|e| e.selected)
+                            .or_else(|| self.entries.first())
+                            .map(|e| e.source_path.clone());
+                        let mut preview_opts = self.preset_options.clone();
+                        preview_opts.stream_copy_container = self.stream_copy_container;
+                        let preview_ext = self
+                            .selected_preset
+                            .output_extension(&preview_opts, sample_clip.as_deref());
                         let output_preview = preview_card_output_names(
                             &raw_master,
                             selected_count,
                             self.concat_enabled,
-                            preview_ext,
+                            &preview_ext,
                         );
                         el.child(
                             // Import configuration panel
@@ -1202,6 +1345,8 @@ impl Render for CameraCardImportView {
                                                 let btn = if active { btn.primary() } else { btn.ghost() };
                                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                                     this.stream_copy_container = c;
+                                                    this.preset_options.stream_copy_container = c;
+                                                    cx.emit(CameraCardEvent::StreamCopyContainerChanged(c));
                                                     cx.notify();
                                                 }))
                                             })),
@@ -1282,6 +1427,26 @@ impl Render for CameraCardImportView {
                                                 cx.notify();
                                             }))
                                         })),
+                                )
+                                // Time-zone note for recording-day grouping (Swift review sheet)
+                                .when(
+                                    matches!(
+                                        self.grouping_mode,
+                                        CardGroupingMode::RecordingDay
+                                            | CardGroupingMode::RecordingDayAndGaps
+                                    ),
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .pl(px(113.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child(format!(
+                                                    "Dates use {}. Camera dates take precedence over container dates. Files without either date stay together in their own consecutive groups. Mark every segment that continues the recording above it before importing.",
+                                                    self.time_zone_name
+                                                )),
+                                        )
+                                    },
                                 )
                                 // Concat, Upload & Auto-Encode toggles (Swift CameraCardImportView)
                                 .child(
@@ -1441,8 +1606,7 @@ impl Render for CameraCardImportView {
                                                 )
                                                 .when(
                                                     self.concat_enabled
-                                                        && self.grouping_mode
-                                                            != CardGroupingMode::RecordingDayAndGaps
+                                                        && self.grouping_mode != CardGroupingMode::Format
                                                         && groups.iter().any(|g| {
                                                             matches!(
                                                                 g.compatibility,
@@ -1455,10 +1619,9 @@ impl Render for CameraCardImportView {
                                                                 .outline()
                                                                 .small()
                                                                 .label("Auto-Split Groups")
-                                                                .tooltip("Split incompatible clips by recording day, gaps, and format compatibility")
+                                                                .tooltip("Group clips that share a format, wherever they are on the card")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.grouping_mode = CardGroupingMode::RecordingDayAndGaps;
-                                                                    cx.notify();
+                                                                    this.auto_split_by_format(cx);
                                                                 })),
                                                         )
                                                     },
@@ -1595,7 +1758,7 @@ impl Render for CameraCardImportView {
                                 )
                                 .when(self.concat_enabled && group.requires_review(), |el| {
                                     let is_fm_open = self.force_merge_group_idx == Some(gidx);
-                                    let can_split = self.grouping_mode != CardGroupingMode::RecordingDayAndGaps;
+                                    let can_split = self.grouping_mode != CardGroupingMode::Format;
                                     let fm_clips = group.clips.clone();
                                     let fm_label = group.label.clone();
                                     let fm_ref_idx = self
@@ -1642,15 +1805,9 @@ impl Render for CameraCardImportView {
                                                                     .primary()
                                                                     .xsmall()
                                                                     .label("Auto-Split Groups")
+                                                                    .tooltip("Group clips that share a format, wherever they are on the card")
                                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.grouping_mode =
-                                                                            CardGroupingMode::RecordingDayAndGaps;
-                                                                        this.force_merge_group_idx = None;
-                                                                        this.notice = Some(
-                                                                            "Split clips into groups by recording day & time gaps."
-                                                                                .into(),
-                                                                        );
-                                                                        cx.notify();
+                                                                        this.auto_split_by_format(cx);
                                                                     })),
                                                                 )
                                                             })
@@ -1710,12 +1867,38 @@ impl Render for CameraCardImportView {
                                                                         )),
                                                                 )
                                                                 .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .child({
+                                                                            let clips_for_queue = fm_clips.clone();
+                                                                            let label_for_queue = fm_label.clone();
+                                                                            Button::new(SharedString::from(format!(
+                                                                                "card-fm-queue-{gidx}"
+                                                                            )))
+                                                                            .primary()
+                                                                            .xsmall()
+                                                                            .label("Add Merge to Queue")
+                                                                            .tooltip("Queue one merge group that conforms the other clips to the reference clip")
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                let chosen_ref = this.force_merge_ref_idx;
+                                                                                this.force_merge_group_idx = None;
+                                                                                this.queue_conformance_merge(
+                                                                                    clips_for_queue.clone(),
+                                                                                    label_for_queue.clone(),
+                                                                                    chosen_ref,
+                                                                                    cx,
+                                                                                );
+                                                                            }))
+                                                                        })
+                                                                        .child(
                                                                     Button::new(SharedString::from(format!(
                                                                         "card-fm-go-{gidx}"
                                                                     )))
-                                                                    .primary()
+                                                                    .ghost()
                                                                     .xsmall()
-                                                                    .label("Open Conformance Merge")
+                                                                    .label("Open in Timeline")
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                                         // Preserve natural clip order and forward user-selected conformance reference clip
                                                                         let chosen_ref = this.force_merge_ref_idx;
@@ -1732,6 +1915,7 @@ impl Render for CameraCardImportView {
                                                                             cx,
                                                                         );
                                                                     })),
+                                                                        ),
                                                                 ),
                                                         )
                                                         .child(

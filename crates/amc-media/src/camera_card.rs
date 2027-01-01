@@ -2,10 +2,10 @@ use crate::binaries::MediaBinaries;
 use crate::converter::CancelFlag;
 use crate::probe::probe_file;
 use crate::watch_folder::is_supported_media_file;
+use amc_core::camera_card::{RecordingStamp, extract_local_recording_stamp, local_recording_stamp};
 use amc_core::{
-    CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, extract_recording_time_display,
-    extract_recording_timestamp, group_p2_clips_into_shots, is_removable_media_path, natural_cmp,
-    parse_iso8601_date, parse_iso8601_time_display, parse_p2_clip_xml, sorted_for_import,
+    CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, group_p2_clips_into_shots,
+    is_removable_media_path, natural_cmp, parse_p2_clip_xml, sorted_for_import,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,6 +25,12 @@ pub enum CameraCardError {
     Io(#[from] std::io::Error),
     #[error("Failed to prepare P2 shot `{name}`: {detail}")]
     PrepareFailed { name: String, detail: String },
+    #[error(
+        "Not enough free disk space to prepare the P2 clips ({} needed, {} free).",
+        amc_core::format_bytes(*needed),
+        amc_core::format_bytes(*available)
+    )]
+    InsufficientSpace { needed: u64, available: u64 },
 }
 
 /// Directory names on camera cards that contain low-res proxies or thumbnails rather
@@ -218,6 +224,11 @@ pub fn scan_camera_card(root: &Path) -> CameraCardScanResult {
 }
 
 fn scan_p2_contents(contents_dir: &Path) -> Vec<P2Shot> {
+    group_p2_clips_into_shots(read_p2_card_clips(contents_dir))
+}
+
+/// Every clip described in a card's `CONTENTS/CLIP` folder that has essence files.
+fn read_p2_card_clips(contents_dir: &Path) -> Vec<amc_core::P2Clip> {
     let clip_dir = contents_dir.join("CLIP");
     let Ok(entries) = std::fs::read_dir(&clip_dir) else {
         return Vec::new();
@@ -242,7 +253,205 @@ fn scan_p2_contents(contents_dir: &Path) -> Vec<P2Shot> {
             clips.push(clip);
         }
     }
-    group_p2_clips_into_shots(clips)
+    clips
+}
+
+/// Whether `dir` is a P2 card: `CONTENTS/CLIP` beside `CONTENTS/VIDEO` or `CONTENTS/AUDIO`
+/// (Swift `P2CardImporter.isCardRoot`).
+pub fn is_p2_card_root(dir: &Path) -> bool {
+    let contents = dir.join("CONTENTS");
+    contents.join("CLIP").is_dir()
+        && (contents.join("VIDEO").is_dir() || contents.join("AUDIO").is_dir())
+}
+
+/// The P2 card `path` is on: the card folder itself, its `CONTENTS` folder or anything in
+/// it. Files beside `CONTENTS`, like other media next to a copied card, aren't on the card.
+pub fn p2_card_root_for(path: &Path) -> Option<PathBuf> {
+    let mut candidate = path.to_path_buf();
+    // A card file is at most three levels below the root (CONTENTS/VIDEO/file).
+    for _ in 0..4 {
+        if is_p2_card_root(&candidate) {
+            let on_card = path == candidate || path.starts_with(candidate.join("CONTENTS"));
+            return on_card.then_some(candidate);
+        }
+        candidate = candidate.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// The clip a card file belongs to. Audio and voice-memo files add a two-digit channel or
+/// memo number to the clip name.
+pub fn p2_clip_name_for_file(path: &Path) -> String {
+    let base = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let folder = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(folder.as_str(), "AUDIO" | "VOICE") && base.chars().count() > 2 {
+        base.chars().take(base.chars().count() - 2).collect()
+    } else {
+        base
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum P2DropEntry {
+    File(PathBuf),
+    Card(PathBuf),
+}
+
+/// A drop holding P2 card files, planned so each card's files give way to one rewrapped
+/// file per shot (Swift `P2CardImporter.resolveCards`).
+#[derive(Debug, Clone, Default)]
+pub struct P2DropPlan {
+    entries: Vec<P2DropEntry>,
+    /// Shots to rewrap, each with the card it's placed with (the card of its first clip).
+    pub shots: Vec<(PathBuf, P2Shot)>,
+    /// Card files whose clip metadata couldn't be read; they're added as they are.
+    unread: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+    /// Shots missing part of a spanned recording that's on a card not in the drop.
+    pub incomplete: Vec<String>,
+}
+
+impl P2DropPlan {
+    /// Whether some card files had no readable clip metadata.
+    pub fn has_unread_files(&self) -> bool {
+        self.unread.values().any(|files| !files.is_empty())
+    }
+
+    /// The paths to add, in drop order: each card's rewrapped shots (then its unread files)
+    /// where the card's first file was. `rewrapped[i]` is the file for `shots[i]`, or `None`
+    /// when it failed or was cancelled.
+    pub fn resolve(&self, rewrapped: &[Option<PathBuf>]) -> Vec<PathBuf> {
+        let mut by_card: std::collections::HashMap<&Path, Vec<PathBuf>> = Default::default();
+        for ((root, _), file) in self.shots.iter().zip(rewrapped) {
+            if let Some(file) = file {
+                by_card.entry(root.as_path()).or_default().push(file.clone());
+            }
+        }
+        self.entries
+            .iter()
+            .flat_map(|entry| match entry {
+                P2DropEntry::File(path) => vec![path.clone()],
+                P2DropEntry::Card(root) => {
+                    let mut out = by_card.remove(root.as_path()).unwrap_or_default();
+                    out.extend(self.unread.get(root).cloned().unwrap_or_default());
+                    out
+                }
+            })
+            .collect()
+    }
+}
+
+/// Plans a drop whose files include P2 card files: only shots with a dropped file are
+/// rewrapped, so dropping one clip doesn't import the whole card; a shot spanned over
+/// several dropped cards is joined; other paths pass through. `None` when no path is on
+/// a P2 card.
+pub fn plan_p2_drop(paths: &[PathBuf]) -> Option<P2DropPlan> {
+    use std::collections::{HashMap, HashSet};
+    let mut entries = Vec::new();
+    let mut requested: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut requested_files: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut root_by_folder: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    for path in paths {
+        let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let root = root_by_folder
+            .entry(folder)
+            .or_insert_with(|| p2_card_root_for(path))
+            .clone();
+        let Some(root) = root else {
+            entries.push(P2DropEntry::File(path.clone()));
+            continue;
+        };
+        if !requested.contains_key(&root) {
+            entries.push(P2DropEntry::Card(root.clone()));
+        }
+        requested
+            .entry(root.clone())
+            .or_default()
+            .insert(p2_clip_name_for_file(path).to_ascii_uppercase());
+        requested_files.entry(root).or_default().push(path.clone());
+    }
+    if requested.is_empty() {
+        return None;
+    }
+
+    let mut unread = HashMap::new();
+    let mut clips_by_card = Vec::new();
+    for entry in &entries {
+        let P2DropEntry::Card(root) = entry else {
+            continue;
+        };
+        let card_clips = read_p2_card_clips(&root.join("CONTENTS"));
+        let names: HashSet<String> = card_clips.iter().map(|c| c.name.to_ascii_uppercase()).collect();
+        let files: Vec<PathBuf> = requested_files
+            .get(root)
+            .into_iter()
+            .flatten()
+            .filter(|f| !names.contains(&p2_clip_name_for_file(f).to_ascii_uppercase()))
+            .cloned()
+            .collect();
+        unread.insert(root.clone(), files);
+        clips_by_card.push((root.clone(), card_clips));
+    }
+    let (all_clips, card_by_clip) = assign_p2_cards(clips_by_card, &requested);
+    let shots: Vec<(PathBuf, P2Shot)> = group_p2_clips_into_shots(all_clips)
+        .into_iter()
+        .filter(|shot| {
+            shot.clips.iter().any(|clip| {
+                card_by_clip
+                    .get(&clip.global_clip_id)
+                    .and_then(|root| requested.get(root))
+                    .is_some_and(|names| names.contains(&clip.name.to_ascii_uppercase()))
+            })
+        })
+        .filter_map(|shot| {
+            let root = card_by_clip.get(&shot.clips.first()?.global_clip_id)?.clone();
+            Some((root, shot))
+        })
+        .collect();
+    let incomplete = shots
+        .iter()
+        .filter(|(_, s)| s.is_missing_parts())
+        .map(|(_, s)| s.name().to_string())
+        .collect();
+    Some(P2DropPlan {
+        entries,
+        shots,
+        unread,
+        incomplete,
+    })
+}
+
+/// Picks one card per clip by global clip ID (Swift `assignCards`). A clip on several
+/// cards (a card and its copy) goes with a card it was picked from, so picking different
+/// clips from each card keeps them all. `requested` holds upper-cased clip names per card.
+fn assign_p2_cards(
+    clips_by_card: Vec<(PathBuf, Vec<amc_core::P2Clip>)>,
+    requested: &std::collections::HashMap<PathBuf, std::collections::HashSet<String>>,
+) -> (Vec<amc_core::P2Clip>, std::collections::HashMap<String, PathBuf>) {
+    let mut all = Vec::new();
+    let mut card_by_clip = std::collections::HashMap::new();
+    for picked in [true, false] {
+        for (root, clips) in &clips_by_card {
+            for clip in clips {
+                let was_picked = requested
+                    .get(root)
+                    .is_some_and(|names| names.contains(&clip.name.to_ascii_uppercase()));
+                if was_picked == picked && !card_by_clip.contains_key(&clip.global_clip_id) {
+                    card_by_clip.insert(clip.global_clip_id.clone(), root.clone());
+                    all.push(clip.clone());
+                }
+            }
+        }
+    }
+    (all, card_by_clip)
 }
 
 const MAX_CARD_SCAN_DEPTH: usize = 16;
@@ -306,8 +515,87 @@ fn collect_recursive_depth(
     }
 }
 
+/// Local offset east of UTC, in seconds, at the UTC instant `epoch_secs` (daylight saving
+/// included). Falls back to UTC where the platform offers no zone database.
+pub fn local_utc_offset_at(epoch_secs: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const std::ffi::c_char,
+        }
+        unsafe extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        // SAFETY: `localtime_r` only writes the caller-owned `tm` and reads `epoch_secs`.
+        let ptr = unsafe { localtime_r(&epoch_secs, tm.as_mut_ptr()) };
+        if !ptr.is_null() {
+            // SAFETY: a non-null result means `tm` was fully written.
+            let tm = unsafe { tm.assume_init() };
+            return tm.tm_gmtoff as i64;
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = epoch_secs;
+        0
+    }
+}
+
+/// Name of the time zone recording days are grouped in (`Europe/Oslo`), or `UTC+02:00`
+/// when the zone has no name.
+pub fn local_time_zone_name() -> String {
+    let from_env = std::env::var("TZ")
+        .ok()
+        .map(|tz| tz.trim().trim_start_matches(':').to_string())
+        .filter(|tz| !tz.is_empty() && !tz.starts_with('/'));
+    let from_etc = || {
+        std::fs::read_to_string("/etc/timezone")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let from_link = || {
+        std::fs::read_link("/etc/localtime").ok().and_then(|target| {
+            let text = target.to_string_lossy().into_owned();
+            text.split_once("zoneinfo/")
+                .map(|(_, zone)| zone.to_string())
+                .filter(|zone| !zone.is_empty())
+        })
+    };
+    from_env.or_else(from_etc).or_else(from_link).unwrap_or_else(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let offset = local_utc_offset_at(now);
+        let sign = if offset < 0 { '-' } else { '+' };
+        let abs = offset.abs();
+        format!("UTC{sign}{:02}:{:02}", abs / 3600, abs % 3600 / 60)
+    })
+}
+
+fn split_stamp(stamp: Option<RecordingStamp>) -> (Option<String>, Option<i64>, Option<String>) {
+    match stamp {
+        Some(s) => (Some(s.day), Some(s.epoch_secs), Some(s.time_display)),
+        None => (None, None, None),
+    }
+}
+
 /// Probes discovered clips (files or P2 shots) and builds `CardClipEntry` records
-/// ready for grouping and compatibility checking.
+/// ready for grouping and compatibility checking. Recording days are local days.
 pub fn probe_card_entries(
     scan: &CameraCardScanResult,
     binaries: &MediaBinaries,
@@ -327,20 +615,18 @@ pub fn probe_card_entries(
                     .ffprobe
                     .as_deref()
                     .and_then(|p| probe_file(p, &first_video).ok());
-                let (recording_day, recording_epoch_secs) = shot
-                    .clips
-                    .first()
-                    .and_then(|c| c.recording_date.as_deref())
-                    .and_then(parse_iso8601_date)
-                    .or_else(|| meta.as_ref().and_then(extract_recording_timestamp))
-                    .map(|(d, ts)| (Some(d), Some(ts)))
-                    .unwrap_or((None, None));
-                let recording_time_display = shot
-                    .clips
-                    .first()
-                    .and_then(|c| c.recording_date.as_deref())
-                    .and_then(parse_iso8601_time_display)
-                    .or_else(|| meta.as_ref().and_then(extract_recording_time_display));
+                let (recording_day, recording_epoch_secs, recording_time_display) =
+                    split_stamp(
+                        shot.clips
+                            .first()
+                            .and_then(|c| c.recording_date.as_deref())
+                            .and_then(|raw| local_recording_stamp(raw, &local_utc_offset_at))
+                            .or_else(|| {
+                                meta.as_ref().and_then(|m| {
+                                    extract_local_recording_stamp(m, &local_utc_offset_at)
+                                })
+                            }),
+                    );
                 CardClipEntry {
                     id: Uuid::new_v4(),
                     display_name: shot.name().to_string(),
@@ -364,12 +650,10 @@ pub fn probe_card_entries(
                 .ffprobe
                 .as_deref()
                 .and_then(|p| probe_file(p, path).ok());
-            let (recording_day, recording_epoch_secs) = meta
-                .as_ref()
-                .and_then(extract_recording_timestamp)
-                .map(|(d, ts)| (Some(d), Some(ts)))
-                .unwrap_or((None, None));
-            let recording_time_display = meta.as_ref().and_then(extract_recording_time_display);
+            let (recording_day, recording_epoch_secs, recording_time_display) = split_stamp(
+                meta.as_ref()
+                    .and_then(|m| extract_local_recording_stamp(m, &local_utc_offset_at)),
+            );
             let display_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -392,6 +676,146 @@ pub fn probe_card_entries(
 }
 
 const P2_MKV_FALLBACK_MARKER_EXT: &str = "mkv.amc-fallback";
+
+/// How long an unused P2 rewrap stays cached: Swift keeps rewraps for
+/// `max(7 days, LastSessionStore.pendingLifetime)`, which is 14 days.
+pub const P2_REWRAP_RETENTION: std::time::Duration = std::time::Duration::from_secs(14 * 86_400);
+
+/// Free space kept beyond the rewraps themselves (Swift `P2ClipRewrapper.spaceMargin`).
+pub const P2_REWRAP_SPACE_MARGIN: u64 = 512 * 1024 * 1024;
+
+/// The cached rewrap `prepare_p2_shot` would reuse for `shot`, if any.
+fn cached_p2_rewrap(shot: &P2Shot, cache_dir: &Path, binaries: &MediaBinaries) -> Option<PathBuf> {
+    let non_empty = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let cache_key = shot.cache_key();
+    let mxf_out = cache_dir.join(format!("{cache_key}.mxf"));
+    if non_empty(&mxf_out) {
+        return Some(mxf_out);
+    }
+    let mkv_out = cache_dir.join(format!("{cache_key}.mkv"));
+    let reusable = non_empty(&mkv_out)
+        && (p2_fallback_marker_path(cache_dir, &cache_key).is_file()
+            || shot.is_audio_only()
+            || binaries.bmxtranswrap.is_none());
+    reusable.then_some(mkv_out)
+}
+
+/// Marks a reused rewrap and its markers as just imported, so pruning keeps it.
+fn touch_p2_rewrap(cache_dir: &Path, cache_key: &str) {
+    let now = std::time::SystemTime::now();
+    let prefix = format!("{cache_key}.");
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| n.starts_with(&prefix))
+            && let Ok(file) = std::fs::File::options().append(true).open(entry.path())
+        {
+            let _ = file.set_modified(now);
+        }
+    }
+}
+
+/// Checks up front that the volume holding `cache_dir` can take every shot that still
+/// needs rewrapping, so a large card doesn't fill the disk shot by shot (Swift
+/// `rewrapWithProgress`). Shots with a reusable rewrap need no space.
+pub fn check_p2_rewrap_space(
+    shots: &[&P2Shot],
+    cache_dir: &Path,
+    binaries: &MediaBinaries,
+) -> Result<(), CameraCardError> {
+    let needed: u64 = shots
+        .iter()
+        .filter(|shot| cached_p2_rewrap(shot, cache_dir, binaries).is_none())
+        .flat_map(|shot| shot.source_paths())
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    if needed == 0 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(cache_dir)?;
+    match crate::diagnostics::available_disk_bytes(cache_dir) {
+        Some(available) if available < needed.saturating_add(P2_REWRAP_SPACE_MARGIN) => {
+            Err(CameraCardError::InsufficientSpace { needed, available })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Removes P2 rewraps not imported for `retention` (Swift `P2ClipRewrapper.removeStale`,
+/// run at launch): every file of a shot whose newest file is that old, abandoned partial
+/// rewraps and segment folders, and Matroska rewraps an MXF rewrap has superseded.
+/// Returns how many entries were removed.
+pub fn prune_p2_rewrap_cache(
+    cache_dir: &Path,
+    now: std::time::SystemTime,
+    retention: std::time::Duration,
+) -> usize {
+    use std::collections::HashMap;
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let is_stale = |modified: Option<std::time::SystemTime>| {
+        modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= retention))
+    };
+    // Shot files share the cache key before the first dot (keys hold no dots).
+    let mut shots: HashMap<String, Vec<(PathBuf, Option<std::time::SystemTime>)>> = HashMap::new();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().ok();
+        if meta.is_dir() {
+            // Segment scratch folders from a rewrap that never finished.
+            if is_stale(modified) && std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains(".tmp.") {
+            if is_stale(modified) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        let key = name.split('.').next().unwrap_or(name).to_string();
+        shots.entry(key).or_default().push((path, modified));
+    }
+    for (key, files) in shots {
+        let newest = files.iter().filter_map(|(_, m)| *m).max();
+        if is_stale(newest) {
+            for (path, _) in &files {
+                if std::fs::remove_file(path).is_ok() {
+                    removed += 1;
+                }
+            }
+            continue;
+        }
+        let mxf = cache_dir.join(format!("{key}.mxf"));
+        let mkv = cache_dir.join(format!("{key}.mkv"));
+        let mkv_modified = files.iter().find(|(p, _)| *p == mkv).and_then(|(_, m)| *m);
+        if files.iter().any(|(p, _)| *p == mxf) && is_stale(mkv_modified) {
+            for path in [mkv.clone(), p2_fallback_marker_path(cache_dir, &key)] {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+            let mut marker = mkv.into_os_string();
+            marker.push(".");
+            marker.push(amc_core::OutputDestinationSettings::P2_CARD_ROOT_MARKER_EXT);
+            if std::fs::remove_file(PathBuf::from(marker)).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
 
 fn p2_fallback_marker_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
     cache_dir.join(format!("{cache_key}.{P2_MKV_FALLBACK_MARKER_EXT}"))
@@ -439,19 +863,14 @@ pub fn prepare_p2_shot(
     std::fs::create_dir_all(cache_dir)?;
 
     let cache_key = shot.cache_key();
-    let mxf_out = cache_dir.join(format!("{cache_key}.mxf"));
-    if mxf_out.is_file() && std::fs::metadata(&mxf_out).is_ok_and(|m| m.len() > 0) {
-        return Ok(mxf_out);
+    if let Some(cached) = cached_p2_rewrap(shot, cache_dir, binaries) {
+        touch_p2_rewrap(cache_dir, &cache_key);
+        return Ok(cached);
     }
+    let mxf_out = cache_dir.join(format!("{cache_key}.mxf"));
     let mkv_out = cache_dir.join(format!("{cache_key}.mkv"));
     let fallback_marker = p2_fallback_marker_path(cache_dir, &cache_key);
     let audio_only = shot.is_audio_only();
-    let can_reuse_mkv = mkv_out.is_file()
-        && std::fs::metadata(&mkv_out).is_ok_and(|m| m.len() > 0)
-        && (fallback_marker.is_file() || audio_only || binaries.bmxtranswrap.is_none());
-    if can_reuse_mkv {
-        return Ok(mkv_out);
-    }
 
     if cancel.load(Ordering::Relaxed) {
         return Err(CameraCardError::Cancelled);
@@ -702,9 +1121,357 @@ fn write_concat_list(list_path: &Path, segments: &[&PathBuf]) -> std::io::Result
     std::fs::write(list_path, body)
 }
 
+/// One queue entry found by `expand_dropped_paths`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedMediaEntry {
+    pub path: PathBuf,
+    /// Set when `path` is the first frame of a numbered image sequence.
+    pub image_sequence: Option<amc_core::ImageSequenceImport>,
+    /// Output stem override (IMF virtual track names).
+    pub custom_stem: Option<String>,
+}
+
+/// What a drop of files and folders adds to the queue or a group.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DroppedMedia {
+    pub entries: Vec<DroppedMediaEntry>,
+    /// One note per auto-imported IMF package.
+    pub imf_notes: Vec<String>,
+}
+
+/// Folder depth searched below a dropped folder.
+const DROP_SCAN_MAX_DEPTH: usize = 6;
+
+fn is_hidden_or_package(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    if path.is_dir() {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".app")
+            || lower.ends_with(".bundle")
+            || lower.ends_with(".photoslibrary")
+            || lower.ends_with(".fcpbundle")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `file` is a frame of the sequence whose ffmpeg pattern is `pattern_name`
+/// (`shot_%04d.png` or `shot_%d.png`).
+fn is_sequence_frame(file: &Path, pattern_name: &str) -> bool {
+    let (Some((prefix, rest)), Some(name)) = (
+        pattern_name.split_once('%'),
+        file.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    let Some(ext) = rest.split_once('.').map(|(_, ext)| ext) else {
+        return false;
+    };
+    let Some(stem) = name.strip_prefix(prefix).and_then(|r| r.strip_suffix(ext)) else {
+        return false;
+    };
+    let digits = stem.strip_suffix('.').unwrap_or(stem);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn collect_dropped_folder(dir: &Path, depth: usize, out: &mut DroppedMedia) {
+    if depth > 0 && is_hidden_or_package(dir) {
+        return;
+    }
+    if depth >= DROP_SCAN_MAX_DEPTH {
+        return;
+    }
+    // Auto-detect SMPTE IMF package folders (ASSETMAP + CPL) and name essences after
+    // their CPL virtual tracks (Swift IMFPackageImporter).
+    if let Ok(imf) = amc_core::parse_imf_package(dir)
+        && !imf.essence_files.is_empty()
+    {
+        let title_clean =
+            amc_core::sanitize_output_stem(&imf.title).unwrap_or_else(|| "IMF".to_string());
+        let mut track_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut track_names_by_path: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::new();
+        for trk in &imf.tracks {
+            let count = track_counts.entry(trk.kind.clone()).or_insert(0);
+            *count += 1;
+            let label = format!("{title_clean}_{}_{}", trk.kind, *count);
+            track_names_by_path
+                .entry(trk.file_path.clone())
+                .or_insert(label);
+        }
+        let count = imf.essence_files.len();
+        for ess in imf.essence_files {
+            let custom_stem = track_names_by_path.get(&ess).cloned();
+            out.entries.push(DroppedMediaEntry {
+                path: ess,
+                image_sequence: None,
+                custom_stem,
+            });
+        }
+        out.imf_notes
+            .push(format!("Imported IMF \"{}\" ({count} essence track(s))", imf.title));
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let (mut dirs, mut files): (Vec<PathBuf>, Vec<PathBuf>) = read
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !is_hidden_or_package(p))
+        .partition(|p| p.is_dir());
+    // Same order as camera cards and Swift's folder import: natural file names, a
+    // folder's own files before its subfolders.
+    sorted_for_import(&mut files);
+    sorted_for_import(&mut dirs);
+
+    // Numbered stills form image sequences; other media beside them is still imported.
+    let mut sequence_patterns: Vec<String> = Vec::new();
+    let mut soundtracks: Vec<PathBuf> = Vec::new();
+    for file in files.iter().filter(|f| f.is_file()) {
+        if sequence_patterns.iter().any(|pat| is_sequence_frame(file, pat)) {
+            continue;
+        }
+        let Some(seq) = amc_core::detect_image_sequence(file) else {
+            continue;
+        };
+        if seq.frame_count < 2 {
+            continue;
+        }
+        let Some(pattern) = seq
+            .pattern_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        // Audio a gap-free sequence uses as its soundtrack isn't queued on its own.
+        if !seq.has_gaps
+            && let Some(audio) = &seq.associated_audio_path
+        {
+            soundtracks.push(audio.clone());
+        }
+        sequence_patterns.push(pattern);
+        out.entries.push(DroppedMediaEntry {
+            path: file.clone(),
+            image_sequence: Some(seq),
+            custom_stem: None,
+        });
+    }
+    for file in files {
+        if !file.is_file()
+            || !is_supported_media_file(&file)
+            || soundtracks.contains(&file)
+            || sequence_patterns.iter().any(|pat| is_sequence_frame(&file, pat))
+        {
+            continue;
+        }
+        out.entries.push(DroppedMediaEntry {
+            path: file,
+            image_sequence: None,
+            custom_stem: None,
+        });
+    }
+    for sub in dirs {
+        collect_dropped_folder(&sub, depth + 1, out);
+    }
+}
+
+/// Expands dropped files and folders into queue entries (Swift `FolderImportScanner`).
+///
+/// Files pass through (a numbered still becomes its image sequence). Folders are searched
+/// up to six levels deep, skipping hidden entries and packages, in `sorted_for_import`
+/// order. Numbered stills become image sequences without hiding the videos and audio
+/// beside them, and IMF packages expand to their essence tracks.
+pub fn expand_dropped_paths(paths: &[PathBuf]) -> DroppedMedia {
+    let mut out = DroppedMedia::default();
+    for path in paths {
+        if path.is_file() {
+            out.entries.push(DroppedMediaEntry {
+                path: path.clone(),
+                image_sequence: amc_core::detect_image_sequence(path),
+                custom_stem: None,
+            });
+        } else if path.is_dir() {
+            collect_dropped_folder(path, 0, &mut out);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes a P2 clip (XML, video, two audio channels) onto the card at `root`.
+    fn write_p2_clip(root: &Path, name: &str, global_id: &str, relation: &str) {
+        let contents = root.join("CONTENTS");
+        for dir in ["CLIP", "VIDEO", "AUDIO"] {
+            std::fs::create_dir_all(contents.join(dir)).unwrap();
+        }
+        std::fs::write(
+            contents.join("CLIP").join(format!("{name}.XML")),
+            format!(
+                "<P2Main><ClipContent><ClipName>{name}</ClipName>\
+                 <GlobalClipID>{global_id}</GlobalClipID>{relation}</ClipContent></P2Main>"
+            ),
+        )
+        .unwrap();
+        std::fs::write(contents.join("VIDEO").join(format!("{name}.MXF")), b"v").unwrap();
+        for ch in 0..2 {
+            std::fs::write(contents.join("AUDIO").join(format!("{name}{ch:02}.MXF")), b"a").unwrap();
+        }
+    }
+
+    #[test]
+    fn p2_drop_rewraps_only_dropped_shots_in_place_of_their_card_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = dir.path().join("CARD1");
+        write_p2_clip(&card, "0001AB", "GID-1", "");
+        write_p2_clip(&card, "0002CD", "GID-2", "");
+        let beside = dir.path().join("beside.mp4");
+        std::fs::write(&beside, b"v").unwrap();
+        let contents = card.join("CONTENTS");
+
+        assert_eq!(p2_card_root_for(&contents.join("VIDEO/0001AB.MXF")), Some(card.clone()));
+        assert_eq!(p2_card_root_for(&card), Some(card.clone()));
+        assert_eq!(p2_card_root_for(&beside), None);
+        assert_eq!(p2_clip_name_for_file(&contents.join("AUDIO/0001AB01.MXF")), "0001AB");
+        assert_eq!(p2_clip_name_for_file(&contents.join("VIDEO/0001AB.MXF")), "0001AB");
+        assert!(plan_p2_drop(std::slice::from_ref(&beside)).is_none());
+
+        // The video and an audio file of the first clip, between two ordinary files.
+        let before = dir.path().join("before.mov");
+        let plan = plan_p2_drop(&[
+            before.clone(),
+            contents.join("VIDEO/0001AB.MXF"),
+            contents.join("AUDIO/0001AB00.MXF"),
+            beside.clone(),
+        ])
+        .unwrap();
+        assert_eq!(plan.shots.len(), 1);
+        assert_eq!(plan.shots[0].1.name(), "0001AB");
+        assert!(!plan.has_unread_files());
+        assert!(plan.incomplete.is_empty());
+        let rewrap = PathBuf::from("/cache/0001AB.mxf");
+        assert_eq!(plan.resolve(&[Some(rewrap.clone())]), vec![before.clone(), rewrap, beside.clone()]);
+        // A failed rewrap drops the shot and keeps the rest.
+        assert_eq!(plan.resolve(&[None]), vec![before, beside]);
+    }
+
+    #[test]
+    fn p2_drop_joins_shots_spanned_over_cards_and_keeps_unreadable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (card1, card2) = (dir.path().join("CARD1"), dir.path().join("CARD2"));
+        write_p2_clip(
+            &card1,
+            "0001AB",
+            "GID-A",
+            "<Relation><Connection><Top><GlobalClipID>SHOT</GlobalClipID></Top>\
+             <Offset>0</Offset><Next><GlobalClipID>GID-B</GlobalClipID></Next></Connection></Relation>",
+        );
+        write_p2_clip(
+            &card2,
+            "0002CD",
+            "GID-B",
+            "<Relation><Connection><Top><GlobalClipID>SHOT</GlobalClipID></Top>\
+             <Offset>1</Offset></Connection></Relation>",
+        );
+        // A card file whose clip has no metadata.
+        let stray = card2.join("CONTENTS/VIDEO/0009ZZ.MXF");
+        std::fs::write(&stray, b"v").unwrap();
+
+        let plan = plan_p2_drop(&[
+            card1.join("CONTENTS/VIDEO/0001AB.MXF"),
+            card2.join("CONTENTS/VIDEO/0002CD.MXF"),
+            stray.clone(),
+        ])
+        .unwrap();
+        assert_eq!(plan.shots.len(), 1);
+        let (root, shot) = &plan.shots[0];
+        assert_eq!(root, &card1);
+        assert!(shot.is_spanned());
+        assert!(plan.has_unread_files());
+        let rewrap = PathBuf::from("/cache/shot.mxf");
+        // The shot goes with its first card; the second card contributes its stray file.
+        assert_eq!(plan.resolve(&[Some(rewrap.clone())]), vec![rewrap, stray]);
+
+        // Only the second half dropped: the shot is reported as missing a part.
+        let half = plan_p2_drop(&[card2.join("CONTENTS/VIDEO/0002CD.MXF")]).unwrap();
+        assert_eq!(half.incomplete, vec!["0002CD".to_string()]);
+    }
+
+    #[test]
+    fn dropped_folders_keep_media_beside_image_sequences_and_sort_naturally() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Shoot");
+        let sub = root.join("B-Cam");
+        let hidden = root.join(".cache");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        for name in ["frame_0001.png", "frame_0002.png", "frame_0003.png"] {
+            std::fs::write(root.join(name), b"png").unwrap();
+        }
+        std::fs::write(root.join("C0010.MP4"), b"v").unwrap();
+        std::fs::write(root.join("C0002.MP4"), b"v").unwrap();
+        std::fs::write(root.join("soundtrack.wav"), b"a").unwrap();
+        std::fs::write(root.join("notes.txt"), b"t").unwrap();
+        std::fs::write(sub.join("B0001.MOV"), b"v").unwrap();
+        std::fs::write(hidden.join("skip.mp4"), b"v").unwrap();
+
+        let dropped = expand_dropped_paths(std::slice::from_ref(&root));
+        let names: Vec<String> = dropped
+            .entries
+            .iter()
+            .map(|e| e.path.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        // The gap-free sequence owns the WAV as its soundtrack; videos beside it stay.
+        assert_eq!(names, ["frame_0001.png", "C0002.MP4", "C0010.MP4", "B-Cam/B0001.MOV"]);
+        let seq = dropped.entries[0].image_sequence.as_ref().unwrap();
+        assert_eq!(seq.frame_count, 3);
+        assert!(dropped.entries[1..].iter().all(|e| e.image_sequence.is_none()));
+    }
+
+    #[test]
+    fn dropped_folders_detect_every_sequence_and_keep_audio_of_gapped_stills() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a_001.jpg", "a_002.jpg", "b_010.jpg", "b_014.jpg"] {
+            std::fs::write(root.join(name), b"jpg").unwrap();
+        }
+        std::fs::write(root.join("voice.wav"), b"a").unwrap();
+        let dropped = expand_dropped_paths(&[root.to_path_buf()]);
+        let seqs: Vec<_> = dropped
+            .entries
+            .iter()
+            .filter_map(|e| e.image_sequence.as_ref())
+            .collect();
+        assert_eq!(seqs.len(), 2);
+        // `a` is gap-free and claims the WAV; a dropped file still passes through.
+        assert!(!dropped.entries.iter().any(|e| e.path.ends_with("voice.wav")));
+        assert!(is_sequence_frame(Path::new("/x/a_002.jpg"), "a_%03d.jpg"));
+        assert!(!is_sequence_frame(Path::new("/x/ab_002.jpg"), "a_%03d.jpg"));
+        assert!(!is_sequence_frame(Path::new("/x/a_002.png"), "a_%03d.jpg"));
+        let single = expand_dropped_paths(&[root.join("voice.wav")]);
+        assert_eq!(single.entries.len(), 1);
+    }
+
+    #[test]
+    fn local_time_zone_is_named_and_offsets_are_bounded() {
+        assert!(!local_time_zone_name().is_empty());
+        for epoch in [0, 1_750_000_000, 1_767_225_600] {
+            assert!(local_utc_offset_at(epoch).abs() <= 14 * 3600);
+        }
+    }
 
     #[test]
     fn scans_sony_xavc_card_and_skips_proxy_subfolders() {
@@ -722,6 +1489,56 @@ mod tests {
         assert_eq!(scan.media_files.len(), 2);
         assert!(scan.media_files[0].ends_with("C0002.MP4"));
         assert!(scan.media_files[1].ends_with("C0010.MP4"));
+    }
+
+    #[test]
+    fn prunes_unused_p2_rewraps_and_keeps_recent_ones() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(20 * 86_400);
+        let write = |name: &str, modified: SystemTime| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").expect("write");
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(modified))
+                .expect("set mtime");
+        };
+        // A shot last imported 20 days ago, with its markers.
+        write("P2-OLD-1.mxf", old);
+        write("P2-OLD-1.mxf.amc-p2-card-root", old);
+        // A recent shot whose Matroska rewrap an MXF rewrap superseded long ago.
+        write("P2-NEW-2.mxf", now);
+        write("P2-NEW-2.mkv", old);
+        write("P2-NEW-2.mkv.amc-fallback", old);
+        // A recent Matroska-only shot, and an abandoned partial rewrap.
+        write("P2-MKV-1.mkv", now);
+        write("P2-MKV-1.mkv.amc-fallback", now);
+        write("P2-MKV-1.tmp.1234.mkv", old);
+
+        let removed = prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION);
+        assert_eq!(removed, 5);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["P2-MKV-1.mkv", "P2-MKV-1.mkv.amc-fallback", "P2-NEW-2.mxf"]);
+        assert_eq!(prune_p2_rewrap_cache(&dir.path().join("missing"), now, P2_REWRAP_RETENTION), 0);
+    }
+
+    #[test]
+    fn insufficient_p2_space_reports_needed_and_free_bytes() {
+        let err = CameraCardError::InsufficientSpace {
+            needed: 3 * 1024 * 1024 * 1024,
+            available: 1024 * 1024 * 1024,
+        };
+        let text = err.to_string();
+        assert!(text.starts_with("Not enough free disk space to prepare the P2 clips ("));
+        assert!(text.contains("needed") && text.contains("free"));
     }
 
     #[test]

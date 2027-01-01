@@ -1212,6 +1212,11 @@ pub struct AppSettings {
     /// volume is off, in dB (0…+24; Swift `waveformVisualScale`).
     #[serde(default)]
     pub trim_waveform_display_gain_db: f64,
+    /// When merged clips already contain chapters, replace them with chapters at each
+    /// clip boundary instead of keeping them. Off by default; Swift asks each time and
+    /// keeps them when nobody can answer.
+    #[serde(default)]
+    pub replace_existing_stitch_chapters: bool,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1418,6 +1423,7 @@ impl Default for AppSettings {
             window_y: None,
             active_shortcut_preset: None,
             trim_waveform_display_gain_db: 0.0,
+            replace_existing_stitch_chapters: false,
         }
     }
 }
