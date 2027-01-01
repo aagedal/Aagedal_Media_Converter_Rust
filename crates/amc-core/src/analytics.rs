@@ -119,7 +119,9 @@ impl BitrateAnalysisReport {
             automatic_bitrate_window(duration)
         };
         size = size.max(duration / MAX_BITRATE_BUCKETS);
-        let count = ((duration / size).ceil() as usize).max(1);
+        // The duration comes from rounded ffprobe times, so a clip of exactly N windows can
+        // come out a hair longer; don't let that add an empty last window.
+        let count = ((duration / size - 1e-9).ceil() as usize).max(1);
         let mut bytes = vec![0u64; count];
         let mut keys = vec![0u32; count];
         for p in &self.packets {
@@ -401,6 +403,9 @@ pub struct AudioPeakReport {
     /// Samples per analysis window (per channel).
     #[serde(default)]
     pub window_samples: Option<usize>,
+    /// Samples per channel across all windows, when every window reported its count.
+    #[serde(default)]
+    pub source_samples: Option<u64>,
 }
 
 /// A run of analysis windows where one channel's peak met the threshold.
@@ -474,6 +479,9 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
     let mut per_channel: std::collections::BTreeMap<usize, (f64, f64, usize)> = Default::default();
     let mut sample_rate: Option<u32> = None;
     let mut windows: Vec<PeakWindow> = Vec::new();
+    // Integer pts per window, for exact window starts: older FFmpeg prints `pts_time` with
+    // six significant digits, which past ~16 minutes is too coarse to tell adjacent windows.
+    let mut window_pts: Vec<Option<i64>> = Vec::new();
 
     let flush = |time: &mut Option<f64>,
                  peak: &mut Option<f64>,
@@ -511,19 +519,21 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
             flush(&mut cur_time, &mut cur_peak, &mut cur_rms, &mut samples);
             let tok = rest.split_whitespace().next().unwrap_or("");
             cur_time = tok.parse::<f64>().ok();
+            let pts = line
+                .split("pts:")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|p| p.parse::<i64>().ok());
             if let Some(t) = cur_time {
                 windows.push((t, None, Vec::new()));
+                window_pts.push(pts);
             }
             // Audio frame timestamps count samples, so pts / pts_time is the sample rate.
             if sample_rate.is_none()
                 && let Some(t) = cur_time.filter(|t| *t > 0.0)
-                && let Some(pts) = line
-                    .split("pts:")
-                    .nth(1)
-                    .and_then(|r| r.split_whitespace().next())
-                    .and_then(|p| p.parse::<f64>().ok())
+                && let Some(pts) = pts
             {
-                let rate = (pts / t).round();
+                let rate = (pts as f64 / t).round();
                 sample_rate = (1.0..=1_000_000.0).contains(&rate).then_some(rate as u32);
             }
         } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.Number_of_samples=") {
@@ -609,6 +619,18 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
             },
         })
         .collect();
+    if let Some(rate) = sample_rate.filter(|r| *r > 0) {
+        for (window, pts) in windows.iter_mut().zip(&window_pts) {
+            if let Some(pts) = pts {
+                window.0 = *pts as f64 / f64::from(rate);
+            }
+        }
+    }
+    let source_samples = windows
+        .iter()
+        .map(|w| w.1)
+        .sum::<Option<f64>>()
+        .map(|n| n.round() as u64);
     let (channel_intervals, duration_secs) =
         channel_peak_intervals(&windows, sample_rate, clip_threshold_dbfs);
     let window_samples = windows.first().and_then(|w| w.1).map(|n| n.round() as usize);
@@ -635,6 +657,7 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
         channel_intervals,
         duration_secs,
         window_samples,
+        source_samples,
     })
 }
 
@@ -2880,6 +2903,45 @@ lavfi.astats.Overall.Peak_level=-0.9
         assert_eq!(runs[1].0, 2);
         assert_eq!((runs[1].1, runs[1].3), (0.25, -0.8));
         assert!((runs[1].2 - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn channel_peak_runs_use_integer_pts_when_pts_time_is_coarse() {
+        // FFmpeg before 7.1 prints pts_time with six significant digits: past 1000 s at
+        // 44.1 kHz the printed starts no longer meet the previous window's computed end.
+        let mut out = String::new();
+        for i in 0..10u64 {
+            let pts = 44_100 * 1007 + i * 12_000;
+            let coarse = format!("{:.2}", pts as f64 / 44_100.0);
+            out.push_str(&format!(
+                "frame:{i} pts:{pts} pts_time:{coarse}\n\
+                 lavfi.astats.1.Peak_level=-0.2\n\
+                 lavfi.astats.Overall.Peak_level=-0.2\n\
+                 lavfi.astats.Overall.Number_of_samples=12000.000000\n"
+            ));
+        }
+        let report = parse_audio_peak_output(&out, -1.0).expect("report");
+        assert_eq!(report.sample_rate, Some(44_100));
+        assert_eq!(report.channel_intervals.len(), 1, "one run across ten adjacent windows");
+        let run = &report.channel_intervals[0];
+        assert!((run.start_secs - 1007.0).abs() < 1e-9);
+        assert!((run.end_secs - (1007.0 + 120_000.0 / 44_100.0)).abs() < 1e-9);
+        assert_eq!(report.source_samples, Some(120_000));
+    }
+
+    #[test]
+    fn bitrate_windows_ignore_rounding_in_the_duration() {
+        // 75 frames at 25 fps from a 1.4 s start: (last pts + duration) − origin comes out as
+        // 3.0000000000000004, which must not add an empty seventh 0.5 s window.
+        let packets: Vec<BitratePacket> = (0..75)
+            .map(|i| BitratePacket { secs: 1.4 + i as f64 * 0.04, bytes: 1_000, keyframe: i == 0 })
+            .collect();
+        let end = 1.4 + 74.0 * 0.04 + 0.04;
+        let mut report = BitrateAnalysisReport::from_packets(packets, Some(end), 0.5).expect("report");
+        report.duration_secs = 3.0000000000000004;
+        report.set_window(0.5);
+        assert_eq!(report.buckets.len(), 6);
+        assert!(report.min_bps > 0, "no empty trailing window");
     }
 
     fn peak_report_fixture(channels: usize) -> AudioPeakReport {

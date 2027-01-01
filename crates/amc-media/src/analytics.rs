@@ -1341,10 +1341,17 @@ pub fn analyze_audio_peaks_with_options(
             });
         }
         let osr = rate * 4;
+        // Like Swift: drop the 64-sample edge context at both ends (×4 after oversampling) and
+        // keep file time, so the windows line up with the sample-peak pass even when the audio
+        // starts after 0 s.
+        let end_trim = report
+            .source_samples
+            .map(|n| format!(":end_sample={}", (n + 64) * 4))
+            .unwrap_or_default();
         let chain = format!(
             "adelay=64S:all=1,apad=pad_len=64,\
              aresample=osr={osr}:osf=dbl:resampler=swr:filter_size=64:phase_shift=10:linear_interp=0:cutoff=0.97,\
-             atrim=start_sample=256,asetpts=PTS-STARTPTS,\
+             atrim=start_sample=256{end_trim},asettb=1/sr,asetpts=PTS-256,\
              asetnsamples=n={}:p=0,astats=metadata=1:reset=1,ametadata=print:file=-",
             PEAK_WINDOW_SAMPLES * 4
         );
@@ -1889,6 +1896,42 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["schemaVersion"], 3);
         assert_eq!(v["result"]["truePeaks"]["sourceSampleRate"], 48_000);
+    }
+
+    #[test]
+    fn true_peak_windows_keep_file_time_when_audio_starts_late() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("delayed.mov");
+        // Video from 0 s, a loud 3 s tone from 1 s.
+        let ok = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:r=25:d=4",
+                "-itsoffset", "1.0", "-f", "lavfi", "-i", "sine=f=1000:sample_rate=48000:duration=3",
+                "-map", "0:v", "-map", "1:a", "-af", "volume=6", "-c:v", "mpeg4", "-c:a", "pcm_s16le",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        if !ok {
+            return; // no mpeg4 encoder in this FFmpeg build
+        }
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let report = analyze_audio_peaks_with_options(
+            &ffmpeg, &src, -6.0, &LoudnessAudioSelector::Default, Some(-6.0), cancel,
+        )
+        .unwrap();
+        let sample_run = report.channel_intervals.first().expect("sample-peak run").clone();
+        let tp = report.true_peak.clone().expect("true-peak pass ran");
+        let tp_run = tp.channel_intervals.first().expect("true-peak run");
+        assert!((sample_run.start_secs - 1.0).abs() < 1e-3, "sample run {sample_run:?}");
+        assert!((tp_run.start_secs - sample_run.start_secs).abs() < 1e-3, "true-peak run {tp_run:?}");
+        assert!((tp_run.end_secs - sample_run.end_secs).abs() < 1e-3, "no padded tail: {tp_run:?}");
     }
 
     #[test]
