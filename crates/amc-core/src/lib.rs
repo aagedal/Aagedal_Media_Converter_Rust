@@ -84,6 +84,8 @@ pub use capture::{
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, generate_capture_output_path,
     generate_screenshot_output_path, parse_wall_clock_hhmm_to_delay_secs,
 };
+pub use capture::{format_wall_clock_hhmm, format_wall_clock_with_day};
+pub use ytdlp_router::{STREAM_WAIT_KEEP_AWAKE_LEAD_SECS, download_keeps_system_awake};
 pub use cinema::{
     DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
     ImageSequenceImport, ImfConfig, ImfContentKind, ImfCplParams, ImfItemMetadata, ImfProfile,

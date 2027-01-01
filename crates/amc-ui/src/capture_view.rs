@@ -844,7 +844,7 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn local_utc_offset_secs() -> i64 {
+pub(crate) fn local_utc_offset_secs() -> i64 {
     #[cfg(unix)]
     {
         #[repr(C)]

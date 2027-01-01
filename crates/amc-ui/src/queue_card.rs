@@ -22,6 +22,19 @@ pub type QueueCardContextMenuAction =
     Box<dyn Fn(QueueItemId, Point<Pixels>, &mut Window, &mut App)>;
 pub type QueueCardAltAction = Box<dyn Fn(QueueItemId, bool, &mut Window, &mut App)>;
 pub type QueueReorderAction = Box<dyn Fn(QueueItemId, QueueItemId, &mut Window, &mut App)>;
+/// Download-row buttons (Swift `VideoFileCellView` stop / retry / redownload / auto-encode).
+/// Cancel keeps using `on_cancel_item` (it discards the download).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueDownloadAction {
+    /// Stop and keep the file; a second press forces it.
+    Stop,
+    Retry,
+    /// Download again, overwriting the file that already exists.
+    Redownload,
+    ToggleAutoEncode,
+}
+pub type QueueCardDownloadAction =
+    Box<dyn Fn(QueueItemId, QueueDownloadAction, &mut Window, &mut App)>;
 
 /// Drag payload for dragging an encoded output file out of the app into Finder,
 /// Nautilus/Dolphin, NLEs (Premiere/Resolve), or browsers via native OS DND.
@@ -236,6 +249,7 @@ pub struct QueueCardCallbacks {
     pub on_reencode_output: QueueCardAction,
     pub on_reset: QueueCardAltAction,
     pub on_remove: QueueCardAction,
+    pub on_download_action: QueueCardDownloadAction,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -595,6 +609,7 @@ pub fn render_queue_card(
     let on_reencode_output = callbacks.on_reencode_output;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
+    let on_download_action = Rc::new(callbacks.on_download_action);
 
     let is_muted = item.audio_routing.as_ref().is_some_and(|r| r.mute_all);
     let has_bitmap_subtitles = item.metadata.as_ref().is_some_and(|m| {
@@ -628,6 +643,11 @@ pub fn render_queue_card(
     let is_downloading = item.status == ConversionStatus::Downloading;
     let is_scheduled_download = item.is_scheduled_download();
     let is_downloaded_source = item.is_downloaded_source();
+    // A download placeholder that failed or was cancelled before finishing.
+    let is_failed_download = matches!(
+        item.status,
+        ConversionStatus::Failed | ConversionStatus::Cancelled
+    ) && item.download.as_ref().is_some_and(|d| !d.is_completed);
     let has_any_error = item.has_any_error();
     let quick_action_file = item.quick_action_file_path();
     let shareable_path = quick_action_file.as_ref().map(|(p, _)| p.clone());
@@ -668,6 +688,23 @@ pub fn render_queue_card(
                     }
                 };
                 format!("Scheduled {countdown}")
+            } else if dl.is_stopping {
+                dl.stage.clone()
+            } else if dl.is_live {
+                dl.live_recording_text()
+            } else if dl.waiting_for_stream {
+                let now = amc_core::now_utc_secs();
+                match dl.stream_starts_at_utc.filter(|t| *t > now) {
+                    Some(start) => format!(
+                        "Stream starts {}",
+                        amc_core::format_wall_clock_with_day(
+                            start,
+                            now,
+                            crate::capture_view::local_utc_offset_secs(),
+                        )
+                    ),
+                    None => "Waiting for the stream to start".to_string(),
+                }
             } else {
                 let pct_part = format!("{:.0}%", (dl.progress * 100.0).clamp(0.0, 100.0));
                 let mut detail = match (&dl.speed, &dl.eta) {
@@ -1079,10 +1116,16 @@ pub fn render_queue_card(
             .child(label)
     };
 
+    let dl_is_live = item.download.as_ref().is_some_and(|d| d.is_live);
+    let dl_is_waiting = item.download.as_ref().is_some_and(|d| d.waiting_for_stream);
     let status_pill_text = match item.status {
         ConversionStatus::Downloading => {
             if is_scheduled_download {
                 "SCHEDULED".to_string()
+            } else if dl_is_live {
+                "LIVE".to_string()
+            } else if dl_is_waiting {
+                "UPCOMING".to_string()
             } else {
                 "DOWNLOADING".to_string()
             }
@@ -1103,8 +1146,10 @@ pub fn render_queue_card(
     };
     let status_pill_icon = match item.status {
         ConversionStatus::Downloading => {
-            if is_scheduled_download {
+            if is_scheduled_download || dl_is_waiting {
                 AmcIcon::Clock
+            } else if dl_is_live {
+                AmcIcon::RecordCircle
             } else {
                 AmcIcon::DownloadCircle
             }
@@ -1759,6 +1804,7 @@ pub fn render_queue_card(
                         .gap_1p5()
                         .child(
                             div()
+                                .id(SharedString::from(format!("q-status-pill-{id}")))
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded(design::radius::PILL)
@@ -1768,6 +1814,16 @@ pub fn render_queue_card(
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
+                                .when_some(
+                                    is_downloading
+                                        .then(|| {
+                                            item.download
+                                                .as_ref()
+                                                .and_then(|d| d.engine_description(true))
+                                        })
+                                        .flatten(),
+                                    |el, tip| el.tooltip(design::tooltip(tip)),
+                                )
                                 .child(icon(status_pill_icon, 11.0, badge_fg))
                                 .child(
                                     div()
@@ -1825,7 +1881,19 @@ pub fn render_queue_card(
                         })
                         .when(
                             is_downloaded_source && item.status != ConversionStatus::Done,
-                            |el| el.child(chip_pill(design::chip::PURPLE, "Downloaded".to_string())),
+                            |el| {
+                                let engine_tip = item
+                                    .download
+                                    .as_ref()
+                                    .and_then(|d| d.engine_description(false));
+                                el.child(
+                                    chip_pill(design::chip::PURPLE, "Downloaded".to_string())
+                                        .id(SharedString::from(format!("q-downloaded-{id}")))
+                                        .when_some(engine_tip, |el, tip| {
+                                            el.tooltip(design::tooltip(tip))
+                                        }),
+                                )
+                            },
                         )
                         .when(is_partial_download, |el| {
                             el.child(
@@ -2666,7 +2734,48 @@ pub fn render_queue_card(
                                     .items_center()
                                     .gap_1()
                                     .child(v_sep())
+                                    // Encode automatically once downloaded (Swift
+                                    // `autoEncodeButton`, shown while downloading or scheduled).
                                     .when(is_downloading, |row| {
+                                        let on = item.download.as_ref().is_some_and(|d| d.auto_encode);
+                                        let act = on_download_action.clone();
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "dl-auto-encode-{id}"
+                                                )))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    act(id, QueueDownloadAction::ToggleAutoEncode, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(if on {
+                                                    "Auto-encode enabled"
+                                                } else {
+                                                    "Enable auto-encode after download"
+                                                }))
+                                                .child(icon(
+                                                    if on { AmcIcon::PlaySolid } else { AmcIcon::PlayCircle },
+                                                    14.0,
+                                                    if on { rgb(0x22c55e) } else { rgb(0x94a3b8) },
+                                                )),
+                                        )
+                                    })
+                                    // Stop keeps the file (a second press forces it); nothing
+                                    // is recorded while waiting for a stream, so Cancel covers it.
+                                    .when(is_downloading && !is_scheduled_download && !dl_is_waiting, |row| {
+                                        let stopping = item.download.as_ref().is_some_and(|d| d.is_stopping);
+                                        let act = on_download_action.clone();
                                         row.child(
                                             div()
                                                 .id(SharedString::from(format!(
@@ -2688,12 +2797,14 @@ pub fn render_queue_card(
                                                 })
                                                 .on_click(move |_, window, cx| {
                                                     cx.stop_propagation();
-                                                    on_cancel_download(id, window, cx);
+                                                    act(id, QueueDownloadAction::Stop, window, cx);
                                                 })
-                                                .tooltip(design::tooltip(if is_scheduled_download {
-                                                    "Cancel scheduled download"
+                                                .tooltip(design::tooltip(if stopping {
+                                                    "Stop immediately without finishing the file"
+                                                } else if dl_is_live {
+                                                    "Stop recording and keep the file"
                                                 } else {
-                                                    "Stop download"
+                                                    "Stop download and keep partial file"
                                                 }))
                                                 .child(icon(
                                                     AmcIcon::StopCircle,
@@ -2702,7 +2813,85 @@ pub fn render_queue_card(
                                                 )),
                                         )
                                     })
-                                    .when(item.status.is_terminal(), |row| {
+                                    .when(is_downloading, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "cancel-download-{id}"
+                                                )))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .hover(|s| s.bg(design::chip::RED.bg))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_cancel_download(id, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(if is_scheduled_download {
+                                                    "Cancel scheduled download"
+                                                } else {
+                                                    "Cancel and discard download"
+                                                }))
+                                                .child(icon(AmcIcon::Close, 14.0, rgb(0xf87171))),
+                                        )
+                                    })
+                                    // Failed or cancelled download: Retry, or Redownload over the
+                                    // file that already exists (Swift retry/redownload buttons).
+                                    .when(is_failed_download, |row| {
+                                        let redownload = item
+                                            .download
+                                            .as_ref()
+                                            .is_some_and(|d| d.file_already_exists_path.is_some());
+                                        let act = on_download_action.clone();
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "retry-download-{id}"
+                                                )))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    act(
+                                                        id,
+                                                        if redownload {
+                                                            QueueDownloadAction::Redownload
+                                                        } else {
+                                                            QueueDownloadAction::Retry
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .tooltip(design::tooltip(if redownload {
+                                                    "Redownload (overwrite existing file)"
+                                                } else {
+                                                    "Retry download"
+                                                }))
+                                                .child(icon(
+                                                    AmcIcon::DownloadCircle,
+                                                    15.0,
+                                                    rgb(0xc084fc),
+                                                )),
+                                        )
+                                    })
+                                    .when(item.status.is_terminal() && !is_failed_download, |row| {
                                         row.child(
                                             div()
                                                 .id(SharedString::from(format!("q-reset-bar-{id}")))

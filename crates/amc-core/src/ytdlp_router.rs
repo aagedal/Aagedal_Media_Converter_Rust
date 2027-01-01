@@ -495,6 +495,27 @@ pub fn decide_ytdlp_engine(
     }
 }
 
+/// How long before an announced stream start a waiting download keeps the system awake.
+pub const STREAM_WAIT_KEEP_AWAKE_LEAD_SECS: u64 = 60 * 60;
+
+/// Whether a running download should keep the system from idle-sleeping (Swift
+/// `DownloadManager.keepsMacAwake`). Unless the user keeps it awake for the whole wait,
+/// waiting for a scheduled stream only does so close to its announced start, or when the
+/// start is unknown.
+pub fn download_keeps_system_awake(
+    waiting_for_stream: bool,
+    starts_at_utc: Option<u64>,
+    now_utc: u64,
+    keep_awake_while_waiting: bool,
+) -> bool {
+    match starts_at_utc {
+        Some(start) if waiting_for_stream && !keep_awake_while_waiting => {
+            start.saturating_sub(now_utc) <= STREAM_WAIT_KEEP_AWAKE_LEAD_SECS
+        }
+        _ => true,
+    }
+}
+
 /// Thread-safe per-session failure counter so flaky sites fall back cleanly to `yt-dlp`.
 #[derive(Debug)]
 pub struct YtDlpEngineFailureMemory {
@@ -860,6 +881,20 @@ impl PreviewFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_download_keeps_awake_only_near_announced_start() {
+        let now = 1_000_000;
+        // Actively downloading, or start unknown: always awake.
+        assert!(download_keeps_system_awake(false, Some(now + 86_400), now, false));
+        assert!(download_keeps_system_awake(true, None, now, false));
+        // Waiting far from the start lets the system sleep until an hour before it.
+        assert!(!download_keeps_system_awake(true, Some(now + 7200), now, false));
+        assert!(download_keeps_system_awake(true, Some(now + 3600), now, false));
+        assert!(download_keeps_system_awake(true, Some(now - 60), now, false));
+        // "Keep awake while waiting" holds it for the whole wait.
+        assert!(download_keeps_system_awake(true, Some(now + 7200), now, true));
+    }
 
     #[test]
     fn routes_supported_sites_respecting_boundaries_versions_and_operations() {

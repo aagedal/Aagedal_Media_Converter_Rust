@@ -1040,6 +1040,29 @@ fn unix_secs_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     (year, m, d, hour, min, sec)
 }
 
+/// Local wall-clock `"HH:MM"` for a UTC epoch, given the local offset east of UTC.
+pub fn format_wall_clock_hhmm(epoch_secs: u64, utc_offset_secs: i64) -> String {
+    let local = (epoch_secs as i64).saturating_add(utc_offset_secs).rem_euclid(86_400);
+    format!("{:02}:{:02}", local / 3600, (local % 3600) / 60)
+}
+
+/// `"HH:MM"` when `epoch_secs` falls on the same local day as `now_epoch_secs`, `"tomorrow
+/// HH:MM"` on the next day, otherwise `"YYYY-MM-DD HH:MM"` (Swift formats non-today starts
+/// with a relative medium date).
+pub fn format_wall_clock_with_day(epoch_secs: u64, now_epoch_secs: u64, utc_offset_secs: i64) -> String {
+    let local_day = |t: u64| ((t as i64).saturating_add(utc_offset_secs)).div_euclid(86_400);
+    let hhmm = format_wall_clock_hhmm(epoch_secs, utc_offset_secs);
+    match local_day(epoch_secs) - local_day(now_epoch_secs) {
+        0 => hhmm,
+        1 => format!("tomorrow {hhmm}"),
+        _ => {
+            let local = (epoch_secs as i64).saturating_add(utc_offset_secs).max(0) as u64;
+            let (y, mo, d, _, _, _) = unix_secs_to_utc_parts(local);
+            format!("{y:04}-{mo:02}-{d:02} {hhmm}")
+        }
+    }
+}
+
 /// A scheduled future screen recording (matches Swift's `ScheduledCapture`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledCapture {
@@ -1307,6 +1330,24 @@ mod tests {
         let first = q.take_due(1005).expect("first should be due");
         assert_eq!(first.label, "First");
         assert_eq!(q.entries().len(), 1);
+    }
+
+    #[test]
+    fn formats_wall_clock_times_with_day() {
+        // 2027-01-01 00:00:00 UTC = 1798761600
+        let midnight = 1_798_761_600;
+        assert_eq!(format_wall_clock_hhmm(midnight + 14 * 3600 + 30 * 60, 0), "14:30");
+        assert_eq!(format_wall_clock_hhmm(midnight, 3600), "01:00");
+        assert_eq!(format_wall_clock_hhmm(midnight, -3600), "23:00");
+        let now = midnight + 10 * 3600;
+        assert_eq!(format_wall_clock_with_day(now + 3600, now, 0), "11:00");
+        assert_eq!(format_wall_clock_with_day(now + 86_400, now, 0), "tomorrow 10:00");
+        assert_eq!(format_wall_clock_with_day(now + 3 * 86_400, now, 0), "2027-01-04 10:00");
+        // Local offset moves the day boundary: 23:30 UTC is the next day at UTC+1.
+        assert_eq!(
+            format_wall_clock_with_day(midnight + 23 * 3600 + 1800, now, 3600),
+            "tomorrow 00:30"
+        );
     }
 
     #[test]

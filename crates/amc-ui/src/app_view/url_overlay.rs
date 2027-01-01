@@ -1185,4 +1185,41 @@ impl ConverterAppView {
             )
     }
 
+    /// Stop / retry / redownload / auto-encode actions from a downloading queue row
+    /// (Swift `QueueRowView` download controls).
+    pub(super) fn handle_download_row_action(
+        &mut self,
+        id: QueueItemId,
+        action: QueueDownloadAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dl) = self.find_item(id).and_then(|i| i.download.clone()) else {
+            return;
+        };
+        match action {
+            QueueDownloadAction::Stop => {
+                self.download_view.update(cx, |dv, cx| dv.stop_job(dl.job_id, cx));
+            }
+            QueueDownloadAction::Retry | QueueDownloadAction::Redownload => {
+                let force = action == QueueDownloadAction::Redownload;
+                let fallback = Some((dl.url.clone(), dl.audio_only, dl.requested_section.clone()));
+                let started = self.download_view.update(cx, |dv, cx| {
+                    dv.retry_download(dl.job_id, force, fallback, cx)
+                });
+                if !started {
+                    self.status_notice = Some("Could not restart this download.".to_string());
+                }
+            }
+            QueueDownloadAction::ToggleAutoEncode => {
+                let enabled = !dl.auto_encode;
+                if let Some(d) = self.find_item_mut(id).and_then(|i| i.download.as_mut()) {
+                    d.auto_encode = enabled;
+                }
+                self.download_view
+                    .update(cx, |dv, cx| dv.set_auto_encode_for(dl.job_id, enabled, cx));
+                self.persist_last_session();
+            }
+        }
+        cx.notify();
+    }
 }

@@ -27,7 +27,7 @@ use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
 };
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
-use crate::queue_card::{QueueCardCallbacks, render_queue_card};
+use crate::queue_card::{QueueCardCallbacks, QueueDownloadAction, render_queue_card};
 use crate::scene_encode_view::{SceneEncodeView, SceneEncodeViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};

@@ -643,6 +643,7 @@ impl Render for ConverterAppView {
                 let e_reencode = entity.clone();
                 let e_date = entity.clone();
                 let e_remove = entity.clone();
+                let e_download = entity.clone();
 
                 let callbacks = QueueCardCallbacks {
                     on_select: Box::new(move |id, modifiers, window, cx| {
@@ -969,6 +970,11 @@ impl Render for ConverterAppView {
                             }
                             this.persist_last_session();
                             cx.notify();
+                        });
+                    }),
+                    on_download_action: Box::new(move |id, action, _, cx| {
+                        e_download.update(cx, |this, cx| {
+                            this.handle_download_row_action(id, action, cx);
                         });
                     }),
                 };
