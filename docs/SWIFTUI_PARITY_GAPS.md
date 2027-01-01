@@ -252,6 +252,7 @@ These are smaller problems that reviewers noticed and that weren't fixed on the 
 - **P2 import:**
   - A P2 drop waiting behind another preparation is kept only in memory. If the app quits first, those watch-folder files are lost.
   - The launch cache prune could race a P2 drop made at launch that reuses an old rewrap. Swift protects in-flight keys.
+- **Stream Copy merges of MPEG-TS/MTS with B-frames:** a trim at the start can lose up to a GOP of video, so video starts after audio. The concat demuxer seeks TS by DTS, but `inpoint` is the keyframe's PTS. This predates the parity work. MKV and MOV cut exactly. Fix: write the keyframe DTS as `inpoint` for TS inputs, or remux trimmed TS clips first.
 - **Group editor:** saving from a group editor that was left open still overwrites trims changed on the group's clips in the queue since the editor loaded them. Only added and removed clips are reconciled.
 - **Downloads:** if yt-dlp is missing when a playlist starts, the first entry starts the install, and the other entries fail at once.
 - **Presets and export:**
