@@ -1,5 +1,13 @@
 use super::*;
 
+impl UrlOverlayState {
+    /// Whether the videos of the post at `url` are being listed. A load still running for a
+    /// URL that has since been replaced in the input does not block this one.
+    pub(super) fn is_loading_post(&self, url: &str) -> bool {
+        self.post_loading_for.as_deref() == Some(url)
+    }
+}
+
 impl ConverterAppView {
     pub(super) fn open_url_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_tools_menu = false;
@@ -68,7 +76,7 @@ impl ConverterAppView {
         }
         self.url_overlay.post_videos = None;
         self.url_overlay.post_selected.clear();
-        self.url_overlay.post_loading = true;
+        self.url_overlay.post_loading_for = Some(url.clone());
         let yt_dlp = self.binaries.yt_dlp.clone();
         let yt_dlp_rs = self.binaries.yt_dlp_rs.clone();
         let cookies = self.settings.ytdlp_cookie_source;
@@ -89,11 +97,11 @@ impl ConverterAppView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let current = view.url_overlay.input.read(cx).value().trim().to_string();
-                if current != url {
+                // A load for another URL has started since: that one owns the picker.
+                if view.url_overlay.post_loading_for.as_deref() != Some(url.as_str()) {
                     return;
                 }
-                view.url_overlay.post_loading = false;
+                view.url_overlay.post_loading_for = None;
                 if let Ok(videos) = &res
                     && videos.len() == 1
                 {
@@ -228,7 +236,7 @@ impl ConverterAppView {
                 _ => {
                     self.url_overlay.error =
                         Some("Finding the videos in this post… choose them, then download.".into());
-                    if !self.url_overlay.post_loading {
+                    if !self.url_overlay.is_loading_post(&url) {
                         self.load_post_videos(url, cx);
                     }
                     cx.notify();
@@ -768,7 +776,7 @@ impl ConverterAppView {
                                     })))
                                 },
                             );
-                        let body: AnyElement = match (&post_state, self.url_overlay.post_loading) {
+                        let body: AnyElement = match (&post_state, self.url_overlay.is_loading_post(&overlay_url)) {
                             (_, true) => div()
                                 .text_xs()
                                 .text_color(muted)
