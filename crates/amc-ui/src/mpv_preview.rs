@@ -2192,7 +2192,7 @@ impl MpvPreviewView {
         change: impl FnOnce(&CropEditor, &CropRect) -> CropRect,
         cx: &mut Context<Self>,
     ) {
-        let Some(item_id) = self.active_item_id else {
+        let Some(item_id) = self.active_item_id.filter(|_| self.has_video) else {
             return;
         };
         let editor = self.crop_editor();
@@ -2667,7 +2667,7 @@ impl MpvPreviewView {
         let resolved = self
             .shortcuts
             .resolve(ShortcutScope::Preview, key, primary, alt, shift)
-            .filter(|cmd| !is_crop_tool_command(*cmd) || self.crop_editing)
+            .filter(|cmd| !is_crop_tool_command(*cmd) || (self.crop_editing && self.has_video))
             // Audio-only clips have no crop tool or still capture (Swift hides and disables them).
             .filter(|cmd| {
                 self.has_video
@@ -3067,6 +3067,10 @@ impl MpvPreviewView {
     /// Opens the crop controls without changing the crop (Swift `PreviewPlayerView` opens them in
     /// Free mode with a full-frame box; nothing is cropped until the box is edited).
     pub fn enter_crop_mode(&mut self, cx: &mut Context<Self>) {
+        // Audio-only clips have no crop tool, and nothing would show to close it again.
+        if !self.has_video {
+            return;
+        }
         self.crop_editing = true;
         cx.notify();
     }
