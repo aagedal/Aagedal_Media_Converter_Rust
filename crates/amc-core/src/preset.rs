@@ -1,5 +1,5 @@
 use crate::av2::Av2Settings;
-use crate::cinema::{DcpResolution, ImageSequenceFormat, ImfProfile};
+use crate::cinema::{DcpResolution, DcpScalingMode, ImageSequenceFormat, ImfProfile};
 use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -2144,6 +2144,12 @@ pub struct PresetOptions {
     /// Audio codec for the Audio Only preset's MP4 format.
     #[serde(default)]
     pub audio_only_mp4_codec: AudioOnlyMp4Codec,
+    /// How the picture is fitted into the DCP container.
+    #[serde(default)]
+    pub dcp_scaling_mode: DcpScalingMode,
+    /// Keep the DCP picture's JPEG 2000 frames as an image sequence.
+    #[serde(default)]
+    pub dcp_keep_jp2_frames: bool,
 }
 
 /// Parses a 6-digit hex RGB color string (`#RRGGBB` or `RRGGBB`) into `(r, g, b)`.
@@ -2486,6 +2492,8 @@ impl Default for PresetOptions {
             av1: Some(WebCodecSettings::default()),
             audio_only_bitrate: Some(AudioBitrate::K192),
             audio_only_mp4_codec: AudioOnlyMp4Codec::Aac,
+            dcp_scaling_mode: DcpScalingMode::Fit,
+            dcp_keep_jp2_frames: false,
         }
     }
 }

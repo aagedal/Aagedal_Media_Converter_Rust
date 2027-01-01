@@ -474,6 +474,48 @@ where
     })
 }
 
+/// Copies the JPEG 2000 codestreams out of a DCP picture MXF into `package_dir/jp2/`
+/// (`frame_000001.j2c`, …) without re-encoding, so they can be used as an image sequence.
+fn extract_jp2_frames(
+    ffmpeg_path: &Path,
+    video_mxf: &Path,
+    package_dir: &Path,
+    eff_dur: f64,
+    cancel: &CancelFlag,
+) -> Result<(), ConversionError> {
+    let jp2_dir = package_dir.join("jp2");
+    std::fs::create_dir_all(&jp2_dir)?;
+    let pattern = jp2_dir.join("frame_%06d.j2c");
+    let cmd = FfmpegCommand {
+        args: vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-stats_period".into(),
+            "0.25".into(),
+            "-i".into(),
+            video_mxf.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-c:v".into(),
+            "copy".into(),
+            "-f".into(),
+            "image2".into(),
+            pattern.to_string_lossy().into_owned(),
+        ],
+        output_path: pattern,
+        effective_duration: Some(eff_dur),
+        source_fps: None,
+    };
+    let result = run_conversion(ffmpeg_path, &cmd, cancel.clone(), |_| {});
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&jp2_dir);
+    }
+    result
+}
+
 /// Generates a structured Digital Cinema Package (DCP) directory containing JPEG 2000 XYZ
 /// video MXF, 24-bit 48 kHz PCM audio MXF (when audio is present), and SMPTE XML manifests
 /// (`ASSETMAP.xml`, `VOLINDEX.xml`, `PKL_*.xml`, `CPL_*.xml`).
@@ -531,7 +573,8 @@ where
         "-an".into(),
         "-vf".into(),
         format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},{color_filter}"
+            "{},fps={fps},{color_filter}",
+            config.scaling_mode.scale_filter(w, h)
         ),
     ]);
     if has_libopenjpeg {
@@ -567,6 +610,12 @@ where
         p.finished = false;
         on_progress(p);
     }) {
+        let _ = std::fs::remove_file(&video_mxf);
+        return Err(err);
+    }
+    if config.keep_jp2_frames
+        && let Err(err) = extract_jp2_frames(ffmpeg_path, &video_mxf, package_dir, eff_dur, &cancel)
+    {
         let _ = std::fs::remove_file(&video_mxf);
         return Err(err);
     }
@@ -1035,6 +1084,8 @@ mod tests {
             fps: 24,
             max_bitrate_mbps: 100,
             content_title: "TestFilm_FTR".to_string(),
+            scaling_mode: amc_core::DcpScalingMode::Fill,
+            keep_jp2_frames: true,
             ..Default::default()
         };
         run_dcp_package(
@@ -1061,6 +1112,9 @@ mod tests {
         let dcp_report = amc_core::validate_dcp_directory(&dcp_dir, true);
         assert!(dcp_report.is_valid(), "{}", dcp_report.to_plain_text());
         assert_eq!(dcp_report.hashes_verified, 3);
+        let jp2_frames = std::fs::read_dir(dcp_dir.join("jp2")).unwrap().count();
+        assert_eq!(jp2_frames, 12, "0.5 s at 24 fps");
+        assert!(dcp_dir.join("jp2/frame_000001.j2c").is_file());
 
         // 3. Build SMPTE IMF RDD 45 ProRes HQ Package
         let imf_dir = dir.path().join("TestFilm_IMF");

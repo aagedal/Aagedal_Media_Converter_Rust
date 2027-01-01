@@ -612,6 +612,8 @@ pub fn build_dcp_config(
         rating_label: resolved.rating_label,
         audio_language: resolved.audio_language,
         keep_intermediate_files: options.dcp_keep_intermediate_files,
+        scaling_mode: options.dcp_scaling_mode,
+        keep_jp2_frames: options.dcp_keep_jp2_frames,
     }
 }
 

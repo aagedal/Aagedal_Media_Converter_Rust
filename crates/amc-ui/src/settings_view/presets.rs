@@ -3612,6 +3612,65 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                // Swift parity: Scaling picker and "Keep JP2 image sequence" (PresetSettingsView.swift:512-527).
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Scaling",
+                        amc_core::DcpScalingMode::ALL
+                            .iter()
+                            .copied()
+                            .map(|m| {
+                                let b = Button::new(SharedString::from(format!("pmd-dcpsc-{m:?}")))
+                                    .xsmall()
+                                    .label(m.label());
+                                let b = if opts.dcp_scaling_mode == m {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.dcp_scaling_mode = m;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "JPEG 2000 Frames",
+                        vec![{
+                            let keep = opts.dcp_keep_jp2_frames;
+                            let b = Button::new("pmd-dcp-keep-jp2").xsmall().label(if keep {
+                                "Keep as Image Sequence: On"
+                            } else {
+                                "Keep as Image Sequence: Off"
+                            });
+                            let b = if keep { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.preset_options.dcp_keep_jp2_frames =
+                                    !this.settings.preset_options.dcp_keep_jp2_frames;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        }],
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(
+                            "Fill crops the picture to fill the DCP frame; Fit adds black bars to keep the whole picture. \
+                             Kept frames are written to the package's jp2 folder.",
+                        )
+                        .into_any_element(),
+                );
             }
             ExportPreset::Imf => {
                 detail_rows.push(

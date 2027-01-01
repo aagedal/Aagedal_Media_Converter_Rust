@@ -84,6 +84,7 @@ pub use capture::{
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, generate_capture_output_path,
     generate_screenshot_output_path, parse_wall_clock_hhmm_to_delay_secs,
 };
+pub use cinema::DcpScalingMode;
 pub use cinema::{
     DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
     ImageSequenceImport, ImfConfig, ImfContentKind, ImfCplParams, ImfItemMetadata, ImfProfile,

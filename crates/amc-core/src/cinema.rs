@@ -524,6 +524,39 @@ impl ImfItemMetadata {
     }
 }
 
+/// How the source picture is fitted into the DCP container (Swift `DCPScalingMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DcpScalingMode {
+    /// Letterbox or pillarbox to keep the whole picture.
+    #[default]
+    Fit,
+    /// Crop to fill the whole container.
+    Fill,
+}
+
+impl DcpScalingMode {
+    pub const ALL: &'static [Self] = &[Self::Fit, Self::Fill];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit (letterbox/pillarbox)",
+            Self::Fill => "Fill (crop to fill)",
+        }
+    }
+
+    /// FFmpeg filter that scales the picture into a `w`×`h` container.
+    pub fn scale_filter(self, w: u32, h: u32) -> String {
+        match self {
+            Self::Fit => format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+            ),
+            Self::Fill => {
+                format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DcpConfig {
     pub resolution: DcpResolution,
@@ -542,6 +575,12 @@ pub struct DcpConfig {
     pub audio_language: String,
     #[serde(default)]
     pub keep_intermediate_files: bool,
+    #[serde(default)]
+    pub scaling_mode: DcpScalingMode,
+    /// Also write the picture's JPEG 2000 frames to `jp2/frame_NNNNNN.j2c` in the package
+    /// folder, for use as an image sequence.
+    #[serde(default)]
+    pub keep_jp2_frames: bool,
 }
 
 impl Default for DcpConfig {
@@ -557,6 +596,8 @@ impl Default for DcpConfig {
             rating_label: String::new(),
             audio_language: default_audio_language(),
             keep_intermediate_files: false,
+            scaling_mode: DcpScalingMode::Fit,
+            keep_jp2_frames: false,
         }
     }
 }
@@ -1296,6 +1337,25 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dcp_fit_keeps_the_legacy_filter_and_fill_crops() {
+        assert_eq!(DcpScalingMode::default(), DcpScalingMode::Fit);
+        assert_eq!(
+            DcpScalingMode::Fit.scale_filter(1998, 1080),
+            "scale=1998:1080:force_original_aspect_ratio=decrease,pad=1998:1080:(ow-iw)/2:(oh-ih)/2:color=black"
+        );
+        assert_eq!(
+            DcpScalingMode::Fill.scale_filter(2048, 858),
+            "scale=2048:858:force_original_aspect_ratio=increase,crop=2048:858"
+        );
+        let legacy: DcpConfig = serde_json::from_str(
+            r#"{"resolution":"Flat2K","fps":24,"max_bitrate_mbps":200,"content_title":"T"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.scaling_mode, DcpScalingMode::Fit);
+        assert!(!legacy.keep_jp2_frames);
+    }
 
     #[test]
     fn computes_rfc3174_sha1_base64() {
