@@ -190,6 +190,23 @@ impl TrackVisualStyle {
     }
 }
 
+/// Seconds between ruler labels for `total` seconds across `width` px: labels sit about
+/// 115 px apart on a 1/2/5 × 10ⁿ grid (Swift's ruler step).
+fn ruler_interval(total: f64, width: f64) -> f64 {
+    let scale = (width / total.max(0.01)).max(0.01);
+    let label_spacing = 115.0;
+    let per_label = (label_spacing / scale).max(1e-3);
+    let step = 10f64.powf(per_label.max(1.0).log10().floor());
+    let ratio = per_label / step;
+    step * if ratio > 5.0 {
+        10.0
+    } else if ratio > 2.0 {
+        5.0
+    } else {
+        2.0
+    }
+}
+
 /// Applies a signed shuttle speed to the player: negative plays backwards.
 fn apply_shuttle_rate(player: &mut MpvPlayer, speed: f64) {
     let _ = player.set_reverse(speed < 0.0);
@@ -1624,6 +1641,102 @@ impl MergeView {
                 .push_snapshot_with_markers(&drag.before_clips, &drag.before_markers);
         }
         cx.notify();
+    }
+
+    /// Timecode ruler above the timeline (Swift `timeline` ruler canvas): labels about every
+    /// 115 px at 2/5/10 steps, showing the merged file's timecode, or relative time when
+    /// each clip is saved as its own file. Click or drag it to scrub.
+    fn render_timeline_ruler(
+        &self,
+        total: f64,
+        fps: f64,
+        min_width: f32,
+        output_start_tc: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let measured = f32::from(self.timeline_bounds.get().size.width);
+        let width = if measured > 1.0 {
+            measured
+        } else if self.timeline_zoom > 1.01 {
+            min_width
+        } else {
+            760.0
+        };
+        let interval = ruler_interval(total, width as f64);
+        let count = ((total / interval).floor() as usize).min(1000);
+        let start_tc = output_start_tc.filter(|_| self.merges_clips);
+        let label = |t: f64| match start_tc {
+            Some(tc) => amc_core::offset_timecode_by_seconds(tc, t, fps).unwrap_or_else(|| format_timecode(t, fps)),
+            None => format_timecode(t, fps),
+        };
+        let bounds_down = self.timeline_bounds.clone();
+        let bounds_move = self.timeline_bounds.clone();
+        let seek_at = |bounds: Bounds<Pixels>, x: Pixels, total: f64| {
+            let w = f32::from(bounds.size.width).max(1.0);
+            ((f32::from(x - bounds.origin.x) / w).clamp(0.0, 1.0) as f64) * total
+        };
+        div()
+            .id("tl-ruler")
+            .w(if self.timeline_zoom > 1.01 {
+                px(min_width).into()
+            } else {
+                Length::Definite(relative(1.0))
+            })
+            .h(px(18.0))
+            .relative()
+            .cursor_pointer()
+            .border_b(design::HAIRLINE)
+            .border_color(design::ring::SUBTLE)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    let total = StitchingTimeline::total_duration(&this.clips);
+                    this.scrub_dragging = true;
+                    this.seek_sequence(seek_at(bounds_down.get(), ev.position.x, total), this.is_playing, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if !this.scrub_dragging {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.scrub_dragging = false;
+                    cx.notify();
+                    return;
+                }
+                let total = StitchingTimeline::total_duration(&this.clips);
+                this.seek_sequence(seek_at(bounds_move.get(), ev.position.x, total), false, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if std::mem::take(&mut this.scrub_dragging) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .children((0..=count).map(|i| {
+                let t = i as f64 * interval;
+                let frac = (t / total.max(0.01)).clamp(0.0, 1.0) as f32;
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(frac))
+                    .flex()
+                    .items_end()
+                    .child(div().w(px(1.0)).h(px(6.0)).bg(rgba(0xffffff55)))
+                    .child(
+                        div()
+                            .pl(px(3.0))
+                            .pb(px(3.0))
+                            .text_size(px(10.0))
+                            .text_color(rgba(0xffffff99))
+                            .whitespace_nowrap()
+                            .child(label(t)),
+                    )
+            }))
     }
 
     /// A grip on a clip's left or right edge that trims it by dragging.
@@ -3907,6 +4020,17 @@ impl Render for MergeView {
                                             .border(design::HAIRLINE)
                                             .border_color(design::ring::SUBTLE)
                                             .shadow(design::shadow::well_inset())
+                                            .flex()
+                                            .flex_col()
+                                            .when(!self.clips.is_empty(), |el| {
+                                                el.child(self.render_timeline_ruler(
+                                                    raw_sum,
+                                                    seq_fps,
+                                                    timeline_min_width,
+                                                    output_start_tc.as_deref(),
+                                                    cx,
+                                                ))
+                                            })
                                             .child({
                                                 let bounds_for_move = bounds_for_click.clone();
                                                 div()
@@ -5590,6 +5714,18 @@ mod tests {
         assert!(base.differs_from(&clips[..1], &markers, "Show"));
         assert!(base.differs_from(&clips, &[], "Show"));
         assert!(base.differs_from(&clips, &markers, "Show 2"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn ruler_labels_land_about_115_px_apart_on_round_steps() {
+        // 60 s over 760 px: 9 s per label → 10 s steps.
+        assert_eq!(ruler_interval(60.0, 760.0), 10.0);
+        // 10 min over 760 px: 91 s per label → 100 s steps.
+        assert_eq!(ruler_interval(600.0, 760.0), 100.0);
+        // 5 s over 1000 px: 0.58 s per label → 2 s steps (Swift's floor of one second).
+        assert_eq!(ruler_interval(5.0, 1000.0), 2.0);
+        // 2 h over 760 px: 1089 s per label → 2000 s steps.
+        assert_eq!(ruler_interval(7200.0, 760.0), 2000.0);
     }
 
     #[::core::prelude::v1::test]
