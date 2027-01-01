@@ -2040,6 +2040,7 @@ impl ConverterAppView {
             selected_preset,
             items: Vec::new(),
             groups: Vec::new(),
+            queue_order: Vec::new(),
             queue_undo_stack: Vec::new(),
             queue_redo_stack: Vec::new(),
             copied_clip_settings: None,

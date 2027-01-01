@@ -1785,33 +1785,7 @@ impl ConverterAppView {
                                             .label("Ungroup Instead")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.confirm_action = None;
-                                                if let Some(pos) =
-                                                    this.groups.iter().position(|g| g.id == gid)
-                                                {
-                                                    if this.groups[pos].effective_status()
-                                                        == ConversionStatus::Converting
-                                                    {
-                                                        this.status_notice = Some(
-                                                            "Cannot ungroup while encoding is active."
-                                                                .into(),
-                                                        );
-                                                        cx.notify();
-                                                        return;
-                                                    }
-                                                    this.push_queue_undo_snapshot();
-                                                    let grp = this.groups.remove(pos);
-                                                    let was_seq = grp.sequential_naming_enabled;
-                                                    if this.selected_group_id == Some(gid) {
-                                                        this.selected_group_id = None;
-                                                    }
-                                                    for mut item in grp.items {
-                                                        if was_seq {
-                                                            item.custom_output_stem = None;
-                                                        }
-                                                        this.items.push(item);
-                                                    }
-                                                    this.persist_last_session();
-                                                }
+                                                this.ungroup_in_place(gid, cx);
                                                 cx.notify();
                                             })),
                                     )

@@ -1713,18 +1713,18 @@ impl HistoryView {
             .collect();
 
         // Build filtered snapshot honoring per-item & per-group selection + relinked paths
-        let selected_items: Vec<SavedQueueItem> = snap
+        let (kept_items, selected_items): (Vec<usize>, Vec<SavedQueueItem>) = snap
             .items
             .iter()
             .enumerate()
             .filter(|(i, _)| !self.session_deselected_items.contains(i))
-            .filter_map(|(_, item)| {
+            .filter_map(|(i, item)| {
                 let mut cloned = item.clone();
                 cloned.source_path = self.resolve_path(&cloned.source_path);
-                crate::cached_path_exists(&cloned.source_path).then_some(cloned)
+                crate::cached_path_exists(&cloned.source_path).then_some((i, cloned))
             })
-            .collect();
-        let selected_groups: Vec<SavedEncodingGroup> = snap
+            .unzip();
+        let (kept_groups, selected_groups): (Vec<usize>, Vec<SavedEncodingGroup>) = snap
             .groups
             .iter()
             .enumerate()
@@ -1744,13 +1744,16 @@ impl HistoryView {
                 if items.is_empty() {
                     None
                 } else {
-                    Some(SavedEncodingGroup {
-                        items,
-                        ..g.clone()
-                    })
+                    Some((
+                        gi,
+                        SavedEncodingGroup {
+                            items,
+                            ..g.clone()
+                        },
+                    ))
                 }
             })
-            .collect();
+            .unzip();
 
         let total_clips = snap.total_clip_count();
         let selected_clip_count = selected_items.len()
@@ -1760,6 +1763,11 @@ impl HistoryView {
             selected_preset: snap.selected_preset,
             items: selected_items,
             groups: selected_groups,
+            order: amc_core::queue_order::remap_saved_queue_slots(
+                &snap.order,
+                &kept_items,
+                &kept_groups,
+            ),
         };
         let item_count = snap.items.len();
         let group_count = snap.groups.len();

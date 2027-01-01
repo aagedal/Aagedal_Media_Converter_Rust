@@ -334,7 +334,7 @@ impl ConverterAppView {
             })
             .unwrap_or_default();
         let source_tc_fs = item.metadata.as_ref().and_then(|m| m.timecode.clone());
-        let playlist_fs: Vec<FullscreenPlaylistItem> = self
+        let mut playlist_fs: Vec<FullscreenPlaylistItem> = self
             .items
             .iter()
             .chain(self.groups.iter().flat_map(|g| g.items.iter()))
@@ -438,6 +438,14 @@ impl ConverterAppView {
                 loop_playback: q.loop_playback,
             })
             .collect();
+        // Next and previous follow the queue as shown.
+        let clip_order = self.clip_ids_in_queue_order();
+        playlist_fs.sort_by_cached_key(|p| {
+            clip_order
+                .iter()
+                .position(|id| *id == p.item_id)
+                .unwrap_or(usize::MAX)
+        });
         let playlist_idx_fs = playlist_fs
             .iter()
             .position(|e| e.item_id == item_id)

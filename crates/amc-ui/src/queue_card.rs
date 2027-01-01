@@ -22,6 +22,9 @@ pub type QueueCardContextMenuAction =
     Box<dyn Fn(QueueItemId, Point<Pixels>, &mut Window, &mut App)>;
 pub type QueueCardAltAction = Box<dyn Fn(QueueItemId, bool, &mut Window, &mut App)>;
 pub type QueueReorderAction = Box<dyn Fn(QueueItemId, QueueItemId, &mut Window, &mut App)>;
+/// An encoding group dropped on a clip's row: moves the group next to that clip.
+pub type QueueDropGroupAction =
+    Box<dyn Fn(amc_core::EncodingGroupId, QueueItemId, &mut Window, &mut App)>;
 /// Download-row buttons (Swift `VideoFileCellView` stop / retry / redownload / auto-encode).
 /// Cancel keeps using `on_cancel_item` (it discards the download).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +246,7 @@ pub struct QueueCardCallbacks {
     pub on_reveal: QueueCardAction,
     pub on_copy_path: QueueCardAction,
     pub on_reorder: QueueReorderAction,
+    pub on_drop_group: QueueDropGroupAction,
     pub on_toggle_date_tag: QueueCardAction,
     pub on_cancel_item: QueueCardAction,
     pub on_cancel_subtitle: QueueCardAction,
@@ -677,6 +681,7 @@ pub fn render_queue_card(
     let on_reveal = callbacks.on_reveal;
     let on_copy_path = callbacks.on_copy_path;
     let on_reorder = callbacks.on_reorder;
+    let on_drop_group = callbacks.on_drop_group;
     let on_toggle_date_tag = callbacks.on_toggle_date_tag;
     let on_cancel_item = Rc::new(callbacks.on_cancel_item);
     let on_cancel_download = on_cancel_item.clone();
@@ -912,6 +917,14 @@ pub fn render_queue_card(
                 if drag.id != id {
                     on_reorder(drag.id, id, window, cx);
                 }
+            })
+            .drag_over::<crate::group_card::DraggedGroupCard>(|style, _, _, _| {
+                style
+                    .border_color(design::ring::DRAG_OVER)
+                    .bg(design::surface::CARD_DRAG_OVER)
+            })
+            .on_drop(move |drag: &crate::group_card::DraggedGroupCard, window, cx| {
+                on_drop_group(drag.id, id, window, cx);
             })
             .flex()
             .items_center()
@@ -1331,6 +1344,14 @@ pub fn render_queue_card(
             if drag.id != id {
                 on_reorder(drag.id, id, window, cx);
             }
+        })
+        .drag_over::<crate::group_card::DraggedGroupCard>(|style, _, _, _| {
+            style
+                .border_color(design::ring::DRAG_OVER)
+                .bg(design::surface::CARD_DRAG_OVER)
+        })
+        .on_drop(move |drag: &crate::group_card::DraggedGroupCard, window, cx| {
+            on_drop_group(drag.id, id, window, cx);
         })
         .flex()
         .items_center()

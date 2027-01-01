@@ -1233,23 +1233,7 @@ impl ConverterAppView {
                             "gctx-ungroup",
                             "Ungroup Clips".into(),
                             false,
-                            Box::new(move |this, _, cx| {
-                                if let Some(pos) = this.groups.iter().position(|g| g.id == gid) {
-                                    let grp = this.groups.remove(pos);
-                                    let was_seq = grp.sequential_naming_enabled;
-                                    if this.selected_group_id == Some(gid) {
-                                        this.selected_group_id = None;
-                                    }
-                                    for mut item in grp.items {
-                                        if was_seq {
-                                            item.custom_output_stem = None;
-                                        }
-                                        this.items.push(item);
-                                    }
-                                    this.persist_last_session();
-                                    cx.notify();
-                                }
-                            }),
+                            Box::new(move |this, _, cx| this.ungroup_in_place(gid, cx)),
                         ));
                         rows.push(menu_row(
                             "gctx-delete",

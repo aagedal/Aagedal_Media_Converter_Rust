@@ -151,9 +151,14 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   **S**
 - [x] **D10 Recursive encoding can't take an exact number** (Swift: 2–100 dialog, row button; `VideoFileCellView.swift:1745`). **S**
-- [~] **D11 Groups and single clips can't share one interleaved queue order.** Arrow navigation order is also reversed relative to the display (`VideoQueueTableView.swift:209, 727-762`). **L**
+- [x] **D11 Groups and single clips can't share one interleaved queue order.** Arrow navigation order is also reversed relative to the display (`VideoQueueTableView.swift:209, 727-762`). **L**
 
-  Status: Arrow navigation now follows the displayed order. **Left:** one interleaved order for groups and single clips.
+  Status: Done. The queue keeps one order for single clips and groups (Swift `queueOrder`). New clips and groups go to the end. A group can be dragged onto a clip, onto another group, or onto the end zone. Clips dragged between rows land next to the target, even past groups. Cmd+↑/↓ moves the selected clips past single clips and whole groups alike. The order is used by:
+  - arrow keys, Shift-click ranges, scroll-to-row and the fullscreen playlist;
+  - undo and redo;
+  - the saved last session. Older snapshots without an order restore with groups first, as before.
+
+  Start works through the queue in that order: each merge group, per-clip group or single clip runs where it sits, instead of all groups before all single clips. Merge Clips puts its `_merge` group where the first merged clip was. Rust-specific: Ungroup (menu, group card or Delete Group's "Ungroup Instead") puts the clips where the group was, can be undone, and is refused while the group is encoding; Swift has no Ungroup action.
 - [x] **D12 Queue drag & drop:** should carry the whole selection, let a grouped clip be dragged out, and clear the clip's preset when it's dropped into a group (`VideoQueueTableView.swift:639-762`). **M**
 - [x] **D13 No queue-level Merge Clips toggle (⌥M)** with a compatibility reason tooltip; Rust opens the Merge page instead. Decided 2027-01-01: build Swift's toolbar toggle and match its look and behaviour; ⌥M toggles it. The Merge page stays reachable from the Tools menu. **M–L**
 

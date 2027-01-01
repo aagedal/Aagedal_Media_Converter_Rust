@@ -31,6 +31,7 @@ pub mod mxf_broadcast;
 pub mod preset;
 pub mod progress;
 pub mod queue;
+pub mod queue_order;
 pub mod scene_encode;
 pub mod screenshot;
 pub mod settings;

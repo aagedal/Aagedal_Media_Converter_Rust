@@ -290,6 +290,8 @@ impl ConverterAppView {
     /// Moves the clips to merge into a concat Encoding Group named like Swift's
     /// merge output, so the group merge step encodes them into one file.
     pub(super) fn bundle_merge_clips(&mut self, ids: &[QueueItemId], cx: &mut Context<Self>) {
+        // The merge group takes the place of the first merged clip in the queue order.
+        let order_before = self.queue_entries();
         let mut moved = Vec::new();
         let mut remaining = Vec::new();
         for item in std::mem::take(&mut self.items) {
@@ -304,6 +306,7 @@ impl ConverterAppView {
         let Some(first) = moved.first() else {
             return;
         };
+        let first_id = first.id;
         // Merged clips all use the queue preset (Swift `effectivePreset`).
         let mut probe = first.clone();
         probe.preset_override = None;
@@ -334,7 +337,19 @@ impl ConverterAppView {
         grp.upload_enabled = grp.items.iter().any(|i| i.auto_upload);
         grp.transcription_enabled = grp.items.iter().any(|i| i.auto_transcribe);
         grp.analytics_enabled = grp.items.iter().any(|i| i.auto_analytics);
+        let group_entry = amc_core::queue_order::QueueEntry::Group(grp.id);
         self.groups.push(grp);
+        let order = order_before
+            .into_iter()
+            .map(|entry| {
+                if entry == amc_core::queue_order::QueueEntry::Item(first_id) {
+                    group_entry
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        self.apply_queue_order(order);
         self.selected_item_ids.clear();
         self.persist_last_session();
         cx.notify();

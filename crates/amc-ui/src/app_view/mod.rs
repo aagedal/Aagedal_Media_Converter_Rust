@@ -6,6 +6,7 @@ mod merge_clips;
 mod popovers;
 mod preview;
 mod queue;
+mod queue_order;
 mod render;
 mod routing_sheets;
 mod sheets;
@@ -346,8 +347,10 @@ pub struct ConverterAppView {
     selected_preset: ExportPreset,
     items: Vec<QueueItem>,
     groups: Vec<EncodingGroup>,
-    queue_undo_stack: Vec<(Vec<QueueItem>, Vec<EncodingGroup>)>,
-    queue_redo_stack: Vec<(Vec<QueueItem>, Vec<EncodingGroup>)>,
+    /// Where the single clips and groups sit relative to each other (Swift `queueOrder`).
+    queue_order: Vec<amc_core::queue_order::QueueEntry>,
+    queue_undo_stack: Vec<QueueUndoState>,
+    queue_redo_stack: Vec<QueueUndoState>,
     copied_clip_settings: Option<CopiedClipSettings>,
     queue_filter: QueueFilter,
     queue_sort: QueueSortMode,
@@ -693,6 +696,7 @@ impl ConverterAppView {
         if !self.settings.post_conversion.auto_save_session {
             return;
         }
+        let order = self.queue_entries();
         let persistable_items: Vec<QueueItem> = self
             .items
             .iter()
@@ -708,7 +712,8 @@ impl ConverterAppView {
             self.selected_preset,
             &persistable_items,
             &self.groups,
-        );
+        )
+        .with_order(&order, &persistable_items, &self.groups);
         let _ = snap.save();
         self.last_session = Some(snap);
     }
@@ -728,19 +733,28 @@ impl ConverterAppView {
         if let Some(p) = snap.selected_preset {
             self.selected_preset = p;
         }
-        let existing = snap.existing_items();
+        let order_before = self.queue_entries();
+        // Saved row index -> restored clip or group, to rebuild the saved order.
+        let mut restored_items: Vec<(usize, QueueItemId)> = Vec::new();
+        let mut restored_group_ids: Vec<(usize, EncodingGroupId)> = Vec::new();
         let mut added_ids = Vec::new();
-        for saved in existing {
-            if self.items.iter().any(|i| i.source_path == saved.source_path) {
+        for (index, saved) in snap.items.iter().enumerate() {
+            if !saved.source_path.exists()
+                || self.items.iter().any(|i| i.source_path == saved.source_path)
+            {
                 continue;
             }
-            let item = saved.into_queue_item();
+            let item = saved.clone().into_queue_item();
             let id = item.id;
             self.items.push(item);
             added_ids.push(id);
+            restored_items.push((index, id));
         }
         let mut restored_groups = 0usize;
-        for saved_grp in snap.existing_groups() {
+        for (index, saved_grp) in snap.groups.iter().enumerate() {
+            let Some(saved_grp) = saved_grp.with_existing_items() else {
+                continue;
+            };
             let grp_paths: Vec<&PathBuf> = saved_grp.items.iter().map(|i| &i.source_path).collect();
             let already_exists = self.groups.iter().any(|existing_grp| {
                 existing_grp.name == saved_grp.name
@@ -758,9 +772,16 @@ impl ConverterAppView {
             for child in &grp.items {
                 added_ids.push(child.id);
             }
+            restored_group_ids.push((index, grp.id));
             self.groups.push(grp);
             restored_groups += 1;
         }
+        self.apply_queue_order(restored_queue_order(
+            order_before,
+            &snap.order,
+            &restored_items,
+            &restored_group_ids,
+        ));
         if self.selected_item_id.is_none() {
             self.selected_item_id = self.items.first().map(|i| i.id);
         }
@@ -950,3 +971,46 @@ fn redact_diagnostic_text(raw: &str) -> String {
     redacted
 }
 
+
+/// A queue state kept for undo and redo.
+type QueueUndoState = (
+    Vec<QueueItem>,
+    Vec<EncodingGroup>,
+    Vec<amc_core::queue_order::QueueEntry>,
+);
+
+/// The queue order after restoring a saved session: the rows already in the queue, then the
+/// restored clips and groups in their saved order. Snapshots without an order put the groups
+/// first, as the queue used to show them.
+fn restored_queue_order(
+    mut order: Vec<amc_core::queue_order::QueueEntry>,
+    saved: &[amc_core::queue_order::SavedQueueSlot],
+    items: &[(usize, QueueItemId)],
+    groups: &[(usize, EncodingGroupId)],
+) -> Vec<amc_core::queue_order::QueueEntry> {
+    use amc_core::queue_order::{QueueEntry, SavedQueueSlot};
+    let item_entry = |index: usize| {
+        items
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, id)| QueueEntry::Item(*id))
+    };
+    let group_entry = |index: usize| {
+        groups
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, id)| QueueEntry::Group(*id))
+    };
+    order.extend(saved.iter().filter_map(|slot| match slot {
+        SavedQueueSlot::Item(i) => item_entry(*i),
+        SavedQueueSlot::Group(g) => group_entry(*g),
+    }));
+    let missing: Vec<QueueEntry> = groups
+        .iter()
+        .map(|(_, id)| QueueEntry::Group(*id))
+        .chain(items.iter().map(|(_, id)| QueueEntry::Item(*id)))
+        .filter(|entry| !order.contains(entry))
+        .collect();
+    order.extend(missing);
+    order
+}
