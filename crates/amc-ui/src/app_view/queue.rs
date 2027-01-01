@@ -834,9 +834,20 @@ impl ConverterAppView {
         opts: crate::CliLaunchOptions,
         cx: &mut Context<Self>,
     ) {
-        if let Some(preset) = opts.preset_override {
-            self.select_preset(preset, cx);
-        }
+        let had_new_files = !opts.initial_files.is_empty();
+        let preset_for_new_items = match forwarded_preset_target(
+            opts.preset_override,
+            self.selected_preset,
+            self.is_converting,
+            had_new_files,
+        ) {
+            ForwardedPreset::Queue(preset) => {
+                self.select_preset(preset, cx);
+                None
+            }
+            ForwardedPreset::NewItems(preset) => Some(preset),
+            ForwardedPreset::Unchanged => None,
+        };
         let mut settings_changed = false;
         if let Some(out_dir) = opts.output_dir_override {
             if self.persisted_output_dir_before_cli.is_none() {
@@ -858,9 +869,29 @@ impl ConverterAppView {
         if opts.quit_on_complete {
             self.quit_on_complete = true;
         }
-        let had_new_files = !opts.initial_files.is_empty();
         if had_new_files {
+            let existing_len = self.items.len();
             self.enqueue_paths(opts.initial_files, cx);
+            if let Some(preset) = preset_for_new_items
+                && self.items.len() == existing_len
+            {
+                // Nothing was added right away (already queued, or P2 clips still being
+                // prepared): say that the queue preset is locked instead of dropping it silently.
+                self.select_preset(preset, cx);
+            } else if let Some(preset) = preset_for_new_items {
+                let global_preset = self.selected_preset;
+                let mute_default = self.settings.videoloop_mute_by_default;
+                for item in self.items.iter_mut().skip(existing_len) {
+                    item.preset_override = Some(preset);
+                    Self::apply_videoloop_auto_mute_transition(
+                        item,
+                        global_preset,
+                        preset,
+                        mute_default,
+                    );
+                }
+                self.persist_last_session();
+            }
         }
         if opts.auto_start {
             if self.is_converting {
@@ -2818,4 +2849,33 @@ pub(super) fn random_tip_index(current: usize, len: usize, seed: u64) -> usize {
     }
     let offset = 1 + (seed % (len as u64 - 1)) as usize;
     (current % len + offset) % len
+}
+
+/// Where a `--preset` forwarded from a second launch goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForwardedPreset {
+    /// Becomes the queue preset.
+    Queue(ExportPreset),
+    /// Becomes a preset override on the clips that launch adds, because the queue
+    /// preset is locked while encoding (Swift `.disabled(isConverting)`).
+    NewItems(ExportPreset),
+    /// Nothing to change.
+    Unchanged,
+}
+
+/// Decides where a forwarded `--preset` applies. While encoding, it goes to the clips
+/// the same launch adds; with no clips added, it goes through `select_preset`, which
+/// keeps the queue preset and says why.
+pub(super) fn forwarded_preset_target(
+    preset: Option<ExportPreset>,
+    queue_preset: ExportPreset,
+    is_converting: bool,
+    adds_files: bool,
+) -> ForwardedPreset {
+    match preset {
+        None => ForwardedPreset::Unchanged,
+        Some(p) if !is_converting || !adds_files => ForwardedPreset::Queue(p),
+        Some(p) if p == queue_preset => ForwardedPreset::Unchanged,
+        Some(p) => ForwardedPreset::NewItems(p),
+    }
 }

@@ -181,3 +181,17 @@ fn dragging_clips_out_of_groups_and_into_other_groups() {
     assert_eq!(moved[0].output_name_index, None);
     assert_eq!(groups[0].items.len(), 1);
 }
+
+#[::core::prelude::v1::test]
+fn forwarded_preset_overrides_new_clips_while_encoding() {
+    use super::queue::{ForwardedPreset, forwarded_preset_target};
+    use ExportPreset::{H264, ProRes};
+    assert_eq!(forwarded_preset_target(None, H264, true, true), ForwardedPreset::Unchanged);
+    // Idle: the forwarded preset becomes the queue preset, as before.
+    assert_eq!(forwarded_preset_target(Some(ProRes), H264, false, true), ForwardedPreset::Queue(ProRes));
+    // Encoding: the queue preset stays and the clips this launch adds use the forwarded one.
+    assert_eq!(forwarded_preset_target(Some(ProRes), H264, true, true), ForwardedPreset::NewItems(ProRes));
+    assert_eq!(forwarded_preset_target(Some(H264), H264, true, true), ForwardedPreset::Unchanged);
+    // Encoding with no clips added: `select_preset` refuses and explains.
+    assert_eq!(forwarded_preset_target(Some(ProRes), H264, true, false), ForwardedPreset::Queue(ProRes));
+}
