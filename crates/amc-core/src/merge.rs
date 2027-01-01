@@ -1436,6 +1436,25 @@ impl StitchingTimeline {
         true
     }
 
+    /// Moves the clips in `selection`, keeping their timeline order, into the gap before
+    /// `boundary` (0..=len, counted in the current order), like Swift's
+    /// `StitchingTimeline.move(selection:to:)`. Returns whether the order changed.
+    pub fn move_selection(clips: &mut Vec<MergeClip>, selection: &[QueueItemId], boundary: usize) -> bool {
+        let boundary = boundary.min(clips.len());
+        let before: Vec<QueueItemId> = clips.iter().map(|c| c.id).collect();
+        let insertion = clips[..boundary]
+            .iter()
+            .filter(|c| !selection.contains(&c.id))
+            .count();
+        let (moving, mut rest): (Vec<MergeClip>, Vec<MergeClip>) =
+            std::mem::take(clips).into_iter().partition(|c| selection.contains(&c.id));
+        let tail = rest.split_off(insertion.min(rest.len()));
+        rest.extend(moving);
+        rest.extend(tail);
+        *clips = rest;
+        clips.iter().map(|c| c.id).ne(before)
+    }
+
     pub fn move_clip(clips: &mut Vec<MergeClip>, from_idx: usize, to_idx: usize) -> bool {
         if from_idx >= clips.len() || to_idx >= clips.len() || from_idx == to_idx {
             return false;
@@ -2623,6 +2642,27 @@ mod tests {
                 ("Note".to_string(), 7.0, 0.0),
             ]
         );
+    }
+
+    #[test]
+    fn moving_a_selection_keeps_its_order_and_lands_at_the_boundary() {
+        let mut clips: Vec<MergeClip> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| sample_clip(n, 5.0))
+            .collect();
+        let name = |clips: &[MergeClip]| -> String {
+            clips.iter().map(|c| c.path.to_string_lossy().into_owned()).collect()
+        };
+        let ids: Vec<QueueItemId> = clips.iter().map(|c| c.id).collect();
+        // Move b and d to the end.
+        assert!(StitchingTimeline::move_selection(&mut clips, &[ids[3], ids[1]], 5));
+        assert_eq!(name(&clips), "acebd");
+        // Move b and d back before c (boundary 1 in "acebd").
+        assert!(StitchingTimeline::move_selection(&mut clips, &[ids[1], ids[3]], 1));
+        assert_eq!(name(&clips), "abdce");
+        // Dropping next to itself changes nothing.
+        assert!(!StitchingTimeline::move_selection(&mut clips, &[ids[1], ids[3]], 3));
+        assert!(!StitchingTimeline::move_selection(&mut clips, &[], 0));
     }
 
     #[test]

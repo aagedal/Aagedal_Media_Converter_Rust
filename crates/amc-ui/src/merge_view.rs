@@ -113,7 +113,8 @@ struct TrimDrag {
 
 #[derive(Clone)]
 struct DraggedTimelineClip {
-    index: usize,
+    /// The dragged clips in timeline order: the selection when the clip is part of it.
+    ids: Vec<QueueItemId>,
     label: String,
 }
 
@@ -295,6 +296,8 @@ pub struct MergeView {
     /// Set when the prompt saves and then continues, so the app stays on the editor.
     save_continues: bool,
     trim_drag: Option<TrimDrag>,
+    /// Where dragged clips would land: the gap index and its x position in the window.
+    clip_drop_target: Option<(usize, Pixels, usize)>,
     /// The clip path whose keyframes Stream Copy is scanning; one scan runs at a time.
     keyframe_scan_in_flight: Option<PathBuf>,
     /// Whether stored trims were aligned to keyframes since Stream Copy was chosen.
@@ -425,6 +428,7 @@ impl MergeView {
             pending_load: None,
             save_continues: false,
             trim_drag: None,
+            clip_drop_target: None,
             keyframe_scan_in_flight: None,
             stream_copy_trims_aligned: false,
             _subscriptions: vec![stem_sub, marker_sub],
@@ -1687,6 +1691,27 @@ impl MergeView {
         }
     }
 
+    /// Moves dragged clips into the gap before `boundary` as one undo step.
+    fn move_clips_to(&mut self, ids: &[QueueItemId], boundary: usize, cx: &mut Context<Self>) {
+        self.clip_drop_target = None;
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let before_clips = self.clips.clone();
+        let before_markers = self.markers.clone();
+        if StitchingTimeline::move_selection(&mut self.clips, ids, boundary) {
+            self.history
+                .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.resync_markers_to_clips();
+            self.loaded_clip_index = None;
+            let first = self.clips.iter().position(|c| ids.contains(&c.id)).unwrap_or(0);
+            let new_offset = StitchingTimeline::clip_offset(&self.clips, first);
+            self.seek_sequence(new_offset, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
         if self.trim_drag.is_some() || self.reject_locked_edit(cx) {
             return;
@@ -2745,8 +2770,32 @@ impl Render for MergeView {
                     this.finish_trim_drag(cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_trim_drag(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_trim_drag(cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_trim_drag(cx);
+                    if this.clip_drop_target.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_trim_drag(cx);
+                    if this.clip_drop_target.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            // A clip drag that leaves the timeline drops nowhere.
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DraggedTimelineClip>, _, cx| {
+                if !this.timeline_bounds.get().contains(&ev.event.position)
+                    && this.clip_drop_target.take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
             .flex()
             .flex_col()
             .bg(design::surface::CANVAS)
@@ -3898,6 +3947,12 @@ impl Render for MergeView {
                                                             }
                                                         }),
                                                     )
+                                                    // Drops between clips use the last gap the drag showed.
+                                                    .on_drop(cx.listener(|this, drag: &DraggedTimelineClip, _, cx| {
+                                                        if let Some((boundary, _, _)) = this.clip_drop_target {
+                                                            this.move_clips_to(&drag.ids, boundary, cx);
+                                                        }
+                                                    }))
                                                     // Bounds observer canvas
                                                     .child(
                                                         canvas(
@@ -3909,6 +3964,40 @@ impl Render for MergeView {
                                                         .absolute()
                                                         .inset_0(),
                                                     )
+                                                    // "Move N clips here" insertion marker (Swift insertionBoundary overlay)
+                                                    .when_some(self.clip_drop_target, |el, (_, x, count)| {
+                                                        let origin = self.timeline_bounds.get();
+                                                        let rel = f32::from(x - origin.origin.x);
+                                                        let width = f32::from(origin.size.width);
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .left(px(rel - 1.5))
+                                                                .w(px(3.0))
+                                                                .bg(rgb(0xfde047)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(2.0))
+                                                                .left(px((rel - 60.0).min(width - 130.0).max(0.0)))
+                                                                .px_1p5()
+                                                                .rounded(design::radius::XS)
+                                                                .bg(design::surface::POPOVER)
+                                                                .border(design::HAIRLINE)
+                                                                .border_color(rgb(0xfde047))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0xffffff))
+                                                                .child(if count == 1 {
+                                                                    "Move clip here".to_string()
+                                                                } else {
+                                                                    format!("Move {count} clips here")
+                                                                }),
+                                                        )
+                                                    })
                                                     .when(self.clips.is_empty(), |el| {
                                                         el.justify_center().child(
                                                             div()
@@ -3944,9 +4033,25 @@ impl Render for MergeView {
                                                             .then(|| self.clip_waveforms.get(&clip.path).cloned())
                                                             .flatten();
                                                         let has_visual_bg = strip_img.is_some() || wave_img.is_some();
-                                                        let drag_payload = DraggedTimelineClip {
-                                                            index: idx,
-                                                            label: format!("#{} {}", idx + 1, clip.file_name()),
+                                                        // Dragging a clip of a multi-selection moves the whole selection.
+                                                        let drag_payload = if self.selected_clip_ids.len() > 1
+                                                            && self.selected_clip_ids.contains(&clip.id)
+                                                        {
+                                                            let ids: Vec<QueueItemId> = self
+                                                                .clips
+                                                                .iter()
+                                                                .filter(|c| self.selected_clip_ids.contains(&c.id))
+                                                                .map(|c| c.id)
+                                                                .collect();
+                                                            DraggedTimelineClip {
+                                                                label: format!("{} clips", ids.len()),
+                                                                ids,
+                                                            }
+                                                        } else {
+                                                            DraggedTimelineClip {
+                                                                ids: vec![clip.id],
+                                                                label: format!("#{} {}", idx + 1, clip.file_name()),
+                                                            }
                                                         };
                                                         let clip_id_click = clip.id;
                                                         let is_multi_sel =
@@ -4018,10 +4123,31 @@ impl Render for MergeView {
                                                             .drag_over::<DraggedTimelineClip>(|s, _, _, _| {
                                                                 s.border_color(rgb(0xfde047))
                                                             })
+                                                            .on_drag_move(cx.listener(
+                                                                move |this, ev: &DragMoveEvent<DraggedTimelineClip>, _, cx| {
+                                                                    let (b, pos) = (ev.bounds, ev.event.position);
+                                                                    if !b.contains(&pos) {
+                                                                        return;
+                                                                    }
+                                                                    // The nearer edge of the hovered clip is the gap.
+                                                                    let after = pos.x > b.center().x;
+                                                                    let target = (
+                                                                        if after { idx + 1 } else { idx },
+                                                                        if after { b.right() } else { b.left() },
+                                                                        ev.drag(cx).ids.len(),
+                                                                    );
+                                                                    if this.clip_drop_target != Some(target) {
+                                                                        this.clip_drop_target = Some(target);
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
                                                             .on_drop(cx.listener(move |this, drag: &DraggedTimelineClip, _, cx| {
-                                                                if drag.index != idx {
-                                                                    this.move_clip(drag.index, idx, cx);
-                                                                }
+                                                                let boundary = this
+                                                                    .clip_drop_target
+                                                                    .map(|(b, _, _)| b)
+                                                                    .unwrap_or(idx);
+                                                                this.move_clips_to(&drag.ids, boundary, cx);
                                                             }))
                                                             .when_some(strip_img, |el, strip| {
                                                                 el.child(
