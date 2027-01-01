@@ -1121,24 +1121,6 @@ impl SettingsView {
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    Button::new("export-settings-snap")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Export Settings…")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_settings_snapshot_dialog(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("import-settings-snap")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Import Settings…")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.import_settings_snapshot_dialog(cx);
-                                        })),
-                                )
-                                .child(
                                     Button::new("copy-diag-report")
                                         .outline()
                                         .xsmall()

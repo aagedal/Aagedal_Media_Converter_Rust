@@ -2337,18 +2337,6 @@ impl SettingsView {
                                             })),
                                     )
                                 })
-                                .child(
-                                    Button::new("s-sync-backups")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Reveal Backups")
-                                        .on_click(|_, _, _| {
-                                            if let Some(backup_dir) = AppSettings::backups_dir() {
-                                                let _ = std::fs::create_dir_all(&backup_dir);
-                                                crate::reveal_path_on_disk(&backup_dir);
-                                            }
-                                        }),
-                                ),
                         ),
                 )
                 .when_some(self.settings.settings_last_synced_utc, |el, ts| {
@@ -2524,6 +2512,62 @@ impl SettingsView {
             cx,
         );
 
+        // Swift parity: Manual Backup section of the Sync pane (SyncSettingsView.swift:122-145).
+        let backup_card = self.section_box(
+            "Manual Backup",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(
+                            Button::new("export-settings-snap")
+                                .outline()
+                                .xsmall()
+                                .label("Export Settings…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_settings_snapshot_dialog(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("import-settings-snap")
+                                .outline()
+                                .xsmall()
+                                .label("Import Settings…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_settings_snapshot_dialog(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("s-sync-backups")
+                                .ghost()
+                                .xsmall()
+                                .label(if cfg!(target_os = "macos") {
+                                    "Reveal Backups in Finder"
+                                } else {
+                                    "Show Backups in File Manager"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(backup_dir) = AppSettings::backups_dir() {
+                                        this.reveal_folder(&backup_dir, cx);
+                                    }
+                                })),
+                        ),
+                )
+                .child(div().text_xs().text_color(muted).child(
+                    "Export a settings file you can keep as a backup or import on another computer. \
+                     The app also keeps automatic local backups before applying any incoming settings; \
+                     open the backups folder and use Import Settings… to roll back.",
+                ))
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -2543,6 +2587,7 @@ impl SettingsView {
                 )
             })
             .child(sync_card)
+            .child(backup_card)
             .into_any_element()
     }
 

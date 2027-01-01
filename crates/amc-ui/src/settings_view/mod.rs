@@ -405,6 +405,7 @@ impl SettingsTab {
                 "export settings",
                 "import settings",
                 "history sync",
+                "backup",
             ],
             Self::Updates => &[
                 "updates",
