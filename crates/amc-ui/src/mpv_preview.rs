@@ -672,6 +672,9 @@ pub struct MpvPreviewView {
     init_error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
     filmstrip: Option<Arc<RenderImage>>,
+    /// True while the filmstrip or the waveform for the loaded clip is still being extracted.
+    filmstrip_pending: bool,
+    waveform_pending: bool,
     waveform: Option<Arc<RenderImage>>,
     audio_meter: Option<AudioMeterTrack>,
     audio_spectrum: Option<AudioSpectrumTrack>,
@@ -825,6 +828,8 @@ impl MpvPreviewView {
             init_error,
             current_frame: None,
             filmstrip: None,
+            filmstrip_pending: false,
+            waveform_pending: false,
             waveform: None,
             audio_meter: None,
             audio_spectrum: None,
@@ -1132,6 +1137,7 @@ impl MpvPreviewView {
         let Some((audio_stream_index, channels)) = self.active_audio_stream_and_channels() else {
             self.waveform_generation = self.waveform_generation.wrapping_add(1);
             self.waveform = None;
+            self.waveform_pending = false;
             cx.notify();
             return;
         };
@@ -1139,6 +1145,7 @@ impl MpvPreviewView {
         let gain_scale = self.waveform_gain_scale();
         self.waveform_generation = self.waveform_generation.wrapping_add(1);
         let expected_wave_gen = self.waveform_generation;
+        self.waveform_pending = true;
         let wave_h = if channels <= 2 {
             48
         } else if channels <= 4 {
@@ -1164,16 +1171,17 @@ impl MpvPreviewView {
                     .and_then(|png| png_bytes_to_render_image(&png))
                 })
                 .await;
-            if let Some(img) = wave {
-                let _ = this.update(cx, |view, cx| {
-                    if view.active_item_id == Some(item_id)
-                        && view.waveform_generation == expected_wave_gen
-                    {
-                        view.waveform = Some(img);
-                        cx.notify();
+            let _ = this.update(cx, |view, cx| {
+                if view.active_item_id == Some(item_id)
+                    && view.waveform_generation == expected_wave_gen
+                {
+                    if wave.is_some() {
+                        view.waveform = wave;
                     }
-                });
-            }
+                    view.waveform_pending = false;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1541,6 +1549,8 @@ impl MpvPreviewView {
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
+        self.filmstrip_pending = false;
+        self.waveform_pending = false;
         self.audio_meter = None;
         self.audio_spectrum = None;
         self.session_lufs = None;
@@ -1585,6 +1595,8 @@ impl MpvPreviewView {
             let clip_path = path.to_path_buf();
             let ff_strip = ffmpeg.clone();
             let has_video = self.has_video;
+            self.filmstrip_pending = has_video;
+            self.waveform_pending = true;
             cx.spawn(async move |this, cx| {
                 if !has_video {
                     return;
@@ -1598,14 +1610,13 @@ impl MpvPreviewView {
                     })
                     .await;
 
-                if let Some(img) = strip {
-                    let _ = this.update(cx, |view, cx| {
-                        if view.load_generation == generation && view.active_item_id == Some(item_id) {
-                            view.filmstrip = Some(img);
-                            cx.notify();
-                        }
-                    });
-                }
+                let _ = this.update(cx, |view, cx| {
+                    if view.load_generation == generation && view.active_item_id == Some(item_id) {
+                        view.filmstrip = strip;
+                        view.filmstrip_pending = false;
+                        cx.notify();
+                    }
+                });
             })
             .detach();
 
@@ -1646,14 +1657,15 @@ impl MpvPreviewView {
                     })
                     .await;
 
-                if let Some(img) = wave {
-                    let _ = this.update(cx, |view, cx| {
-                        if view.load_generation == generation && view.active_item_id == Some(item_id) {
-                            view.waveform = Some(img);
-                            cx.notify();
+                let _ = this.update(cx, |view, cx| {
+                    if view.load_generation == generation && view.active_item_id == Some(item_id) {
+                        if wave.is_some() {
+                            view.waveform = wave;
                         }
-                    });
-                }
+                        view.waveform_pending = false;
+                        cx.notify();
+                    }
+                });
             })
             .detach();
 
@@ -2139,6 +2151,8 @@ impl MpvPreviewView {
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
+        self.filmstrip_pending = false;
+        self.waveform_pending = false;
         self.keyframes = KeyframeIndex::default();
         self.audio_meter = None;
         self.audio_spectrum = None;
@@ -3213,28 +3227,26 @@ impl Render for MpvPreviewView {
         let timeline_bounds_paint = self.timeline_bounds.clone();
         let timeline_bounds_click = self.timeline_bounds.clone();
 
-        let trim_summary = if has_trim {
-            let s = self.trim.start.unwrap_or(0.0);
-            let e = self.trim.end.unwrap_or(dur);
-            let eff = (e - s).max(0.0);
-            format!(
-                "In {} → Out {} ({})",
-                format_duration(s),
-                format_duration(e),
-                format_duration(eff)
-            )
-        } else {
-            let k = |cmd: ShortcutCommand| self.shortcuts.binding_for(cmd).display_label();
-            format!(
-                "Keys: {} · J/K/L · {}/{} · {} loop · {} TC · {} still · ←/→",
-                k(ShortcutCommand::PreviewPlayPause),
-                k(ShortcutCommand::PreviewSetIn),
-                k(ShortcutCommand::PreviewSetOut),
-                k(ShortcutCommand::PreviewToggleLoop),
-                k(ShortcutCommand::PreviewCycleTimecode),
-                k(ShortcutCommand::PreviewScreenshot),
+        // In / Out jump buttons show the trim points in the current timecode mode (Swift
+        // `PreviewTrimControls.controlButtons`).
+        let trim_in_secs = self.trim.start.unwrap_or(0.0);
+        let trim_out_secs = self.trim.end.unwrap_or(dur);
+        let format_tc = |secs: f64| {
+            self.timecode_mode.format_position_with_source(
+                secs,
+                self.source_fps,
+                self.source_timecode.as_deref(),
             )
         };
+        let trim_in_tc = format_tc(trim_in_secs);
+        let trim_out_tc = format_tc(trim_out_secs);
+        let trim_length = has_trim.then(|| format_duration((trim_out_secs - trim_in_secs).max(0.0)));
+        let tc_jump_tip = format!(
+            "Jump to timecode ({}) — e.g. 5.1, +10, ..15, 01:00:05:00",
+            self.shortcuts
+                .binding_for(ShortcutCommand::PreviewJumpTimecode)
+                .display_label()
+        );
 
         let has_spectrum = self.audio_spectrum.is_some();
         let show_spectrum = self.show_spectrum && has_spectrum;
@@ -3815,7 +3827,7 @@ impl Render for MpvPreviewView {
                                         .gap_1()
                                         .when(self.tc_jump_active, |row| {
                                             let buf = if self.tc_jump_buffer.is_empty() {
-                                                "Type TC / +10 / f120 (Enter)".to_string()
+                                                "5.1, +10, or ..15 (Enter)".to_string()
                                             } else {
                                                 format!("Jump: {}", self.tc_jump_buffer)
                                             };
@@ -3859,7 +3871,7 @@ impl Render for MpvPreviewView {
                                                     cx.notify();
                                                 }))
                                                 .tooltip(design::tooltip(
-                                                    "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
+                                                    tc_jump_tip.clone(),
                                                 ))
                                                 .child("Go"),
                                         )
@@ -4053,7 +4065,7 @@ impl Render for MpvPreviewView {
                                     .gap_1p5()
                                     .when(self.tc_jump_active, |row| {
                                         let buf = if self.tc_jump_buffer.is_empty() {
-                                            "Type TC / +10 / f120 (Enter)".to_string()
+                                            "5.1, +10, or ..15 (Enter)".to_string()
                                         } else {
                                             format!("Jump: {}", self.tc_jump_buffer)
                                         };
@@ -4110,7 +4122,7 @@ impl Render for MpvPreviewView {
                                                 cx.notify();
                                             }))
                                             .tooltip(design::tooltip(
-                                                "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
+                                                tc_jump_tip.clone(),
                                             ))
                                             .child(icon(
                                                 AmcIcon::Clock,
@@ -4357,6 +4369,42 @@ impl Render for MpvPreviewView {
                             })
                         },
                     )
+                    // Placeholders while the timeline assets are missing (Swift
+                    // `TrimTimelineView.placeholderSection`).
+                    .child({
+                        let wave_layer = matches!(
+                            self.timeline_layer,
+                            TimelineLayer::Both | TimelineLayer::Waveform
+                        );
+                        let strip_layer = matches!(
+                            self.timeline_layer,
+                            TimelineLayer::Both | TimelineLayer::Filmstrip
+                        );
+                        let audio_on =
+                            self.audio_track_count > 0 && self.selected_audio_track != Some(0);
+                        let wave_text = (wave_layer && audio_on && self.waveform.is_none())
+                            .then_some(if self.waveform_pending {
+                                "Generating waveform…"
+                            } else {
+                                "Waveform unavailable"
+                            });
+                        let strip_text = (strip_layer
+                            && self.has_video
+                            && self.filmstrip.is_none()
+                            && !self.filmstrip_pending)
+                            .then_some("No thumbnails");
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(theme_muted)
+                            .when_some(strip_text, |d, text| d.child(text))
+                            .when_some(wave_text, |d, text| d.child(text))
+                    })
                     // Bounds recorder canvas (transparent)
                     .child(
                         canvas(
@@ -4714,13 +4762,53 @@ impl Render for MpvPreviewView {
                                     }))
                                     .child(icon(AmcIcon::Close, 13.0, rgb(0xa1a1aa))),
                                 )
-                                .child(
+                            })
+                            .child(
+                                div()
+                                    .id("trim-jump-in")
+                                    .ml_1()
+                                    .px_1()
+                                    .rounded(design::radius::XS)
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_family(theme_mono.clone())
+                                    .text_color(rgb(0x38bdf8))
+                                    .tooltip(design::tooltip(format!(
+                                        "Jump to trim start ({})",
+                                        key_hint(ShortcutCommand::PreviewJumpToIn)
+                                    )))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.seek_absolute(trim_in_secs, cx);
+                                    }))
+                                    .child(format!("⇤ {trim_in_tc}")),
+                            )
+                            .child(
+                                div()
+                                    .id("trim-jump-out")
+                                    .px_1()
+                                    .rounded(design::radius::XS)
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_family(theme_mono.clone())
+                                    .text_color(rgb(0x38bdf8))
+                                    .tooltip(design::tooltip(format!(
+                                        "Jump to trim end ({})",
+                                        key_hint(ShortcutCommand::PreviewJumpToOut)
+                                    )))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.seek_absolute(trim_out_secs, cx);
+                                    }))
+                                    .child(format!("{trim_out_tc} ⇥")),
+                            )
+                            .when_some(trim_length, |el, length| {
+                                el.child(
                                     div()
-                                        .ml_1()
                                         .text_xs()
                                         .font_family(theme_mono.clone())
                                         .text_color(rgb(0xfbbf24))
-                                        .child(trim_summary.clone()),
+                                        .child(format!("({length})")),
                                 )
                             }),
                     )
