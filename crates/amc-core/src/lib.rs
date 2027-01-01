@@ -216,7 +216,7 @@ pub use preset::{
     Vp9Container, Vp9Speed, WavBitDepth, WaveformColor, WaveformResolution, WaveformStyle,
     XdcamAudioChannels, XdcamFormat, parse_hex_rgb, parse_preset_name, parse_shell_args,
 };
-pub use preset::{AudioOnlyMp4Codec, WebCodecSettings};
+pub use preset::{AudioOnlyMp4Codec, WAVEFORM_SHORT_EDGES, WaveformAspectRatio, WebCodecSettings};
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{
     ConversionStatus, FollowUpStatus, QueueDownloadState, QueueItem, QueueItemId,

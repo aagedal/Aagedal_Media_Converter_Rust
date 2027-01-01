@@ -1048,7 +1048,7 @@ impl FfmpegCommandBuilder {
                 }
             }
             ExportPreset::WaveformVideo => {
-                let (w, h) = options.waveform_resolution.dimensions();
+                let (w, h) = options.waveform_dimensions();
                 let mode = options.waveform_style.ffmpeg_mode();
                 let fps = options.waveform_fps.clamp(15, 60);
                 let fg_hex = options

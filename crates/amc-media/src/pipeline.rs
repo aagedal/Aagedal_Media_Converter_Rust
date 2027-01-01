@@ -76,7 +76,7 @@ pub fn preset_supports_two_pass_loudness(preset: ExportPreset, mute_all: bool) -
 /// Builds a [`NativeWaveformRenderConfig`] from [`PresetOptions`], shared across UI, headless CLI,
 /// and MCP so native waveform video parameters never drift between surfaces.
 pub fn native_waveform_config_from_options(options: &PresetOptions) -> NativeWaveformRenderConfig {
-    let (w, h) = options.waveform_resolution.dimensions();
+    let (w, h) = options.waveform_dimensions();
     let (fr, fg, fb) = options.effective_waveform_fg_rgb();
     let (br, bg, bb) = options.effective_waveform_bg_rgb();
     NativeWaveformRenderConfig {

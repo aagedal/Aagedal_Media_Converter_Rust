@@ -1444,6 +1444,82 @@ impl WaveformResolution {
     }
 }
 
+/// Aspect ratio for a custom waveform video size (Swift `AspectRatio`, without Free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveformAspectRatio {
+    R21x9,
+    #[default]
+    R16x9,
+    R3x2,
+    R4x3,
+    R1x1,
+    R3x4,
+    R2x3,
+    R9x16,
+}
+
+impl WaveformAspectRatio {
+    pub const ALL: &'static [Self] = &[
+        Self::R21x9,
+        Self::R16x9,
+        Self::R3x2,
+        Self::R4x3,
+        Self::R1x1,
+        Self::R3x4,
+        Self::R2x3,
+        Self::R9x16,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::R21x9 => "21:9",
+            Self::R16x9 => "16:9",
+            Self::R3x2 => "3:2",
+            Self::R4x3 => "4:3",
+            Self::R1x1 => "1:1 (Square)",
+            Self::R3x4 => "3:4",
+            Self::R2x3 => "2:3",
+            Self::R9x16 => "9:16 (Vertical)",
+        }
+    }
+
+    /// Width and height terms of the ratio.
+    pub fn ratio(self) -> (u32, u32) {
+        match self {
+            Self::R21x9 => (21, 9),
+            Self::R16x9 => (16, 9),
+            Self::R3x2 => (3, 2),
+            Self::R4x3 => (4, 3),
+            Self::R1x1 => (1, 1),
+            Self::R3x4 => (3, 4),
+            Self::R2x3 => (2, 3),
+            Self::R9x16 => (9, 16),
+        }
+    }
+
+    /// Frame size for a short edge (Swift `AudioWaveformPreferences.computeResolution`):
+    /// the short edge is the height for landscape/square and the width for portrait, and
+    /// both sides are rounded down to even numbers for the video encoder.
+    pub fn size_for_short_edge(self, short_edge: u32) -> (u32, u32) {
+        let (w, h) = self.ratio();
+        let short = u64::from(short_edge.max(2));
+        let even = |v: u64| ((v / 2) * 2) as u32;
+        let scaled = |num: u32, den: u32| (short * u64::from(num) + u64::from(den) / 2) / u64::from(den);
+        if w >= h {
+            (even(scaled(w, h)), even(short))
+        } else {
+            (even(short), even(scaled(h, w)))
+        }
+    }
+}
+
+/// Short-edge choices for a custom waveform video size (Swift `ShortEdgeResolution`).
+pub const WAVEFORM_SHORT_EDGES: [u32; 4] = [2160, 1080, 720, 480];
+
+fn default_waveform_short_edge() -> u32 {
+    1080
+}
+
 fn default_slot_active() -> bool {
     true
 }
@@ -2168,6 +2244,14 @@ pub struct PresetOptions {
     /// Fit or Fill when `imf_resolution` changes the raster.
     #[serde(default)]
     pub imf_scaling_mode: DcpScalingMode,
+    /// Size the waveform video from an aspect ratio and short edge instead of
+    /// `waveform_resolution` (Swift's Output › Aspect ratio × Short edge).
+    #[serde(default)]
+    pub waveform_custom_size: bool,
+    #[serde(default)]
+    pub waveform_aspect_ratio: WaveformAspectRatio,
+    #[serde(default = "default_waveform_short_edge")]
+    pub waveform_short_edge: u32,
 }
 
 fn default_imf_j2k_bitrate_mbps() -> u32 {
@@ -2211,6 +2295,17 @@ impl PresetOptions {
     }
 
     /// Resolved optional foreground gradient end RGB color for Waveform Video.
+    /// Waveform video frame size: the custom aspect ratio × short edge when enabled,
+    /// otherwise the fixed `waveform_resolution` preset.
+    pub fn waveform_dimensions(&self) -> (u32, u32) {
+        if self.waveform_custom_size {
+            self.waveform_aspect_ratio
+                .size_for_short_edge(self.waveform_short_edge)
+        } else {
+            self.waveform_resolution.dimensions()
+        }
+    }
+
     pub fn effective_waveform_fg_gradient_rgb(&self) -> Option<(u8, u8, u8)> {
         self.waveform_custom_fg_gradient_hex
             .as_deref()
@@ -2387,7 +2482,7 @@ impl PresetOptions {
                 .map(|(_, h)| format!("{h}p")),
             ExportPreset::XdcamHd422 => Some(self.xdcam_format.label().to_string()),
             ExportPreset::WaveformVideo => {
-                let (_, h) = self.waveform_resolution.dimensions();
+                let (_, h) = self.waveform_dimensions();
                 Some(format!("{h}p"))
             }
             ExportPreset::Dcp => Some(self.dcp_resolution.label().to_string()),
@@ -2521,6 +2616,9 @@ impl Default for PresetOptions {
             imf_color: ImfColorEncoding::Source,
             imf_j2k_bitrate_mbps: default_imf_j2k_bitrate_mbps(),
             imf_scaling_mode: DcpScalingMode::Fit,
+            waveform_custom_size: false,
+            waveform_aspect_ratio: WaveformAspectRatio::R16x9,
+            waveform_short_edge: default_waveform_short_edge(),
         }
     }
 }
@@ -2551,6 +2649,32 @@ mod tests {
     use crate::settings::AppSettings;
 
     const WEB_CODECS: [ExportPreset; 3] = [ExportPreset::H264, ExportPreset::H265, ExportPreset::Av1];
+
+    #[test]
+    fn custom_waveform_size_follows_swift_short_edge_rules() {
+        let opts = PresetOptions::default();
+        assert!(!opts.waveform_custom_size);
+        assert_eq!(opts.waveform_dimensions(), WaveformResolution::Fhd1080p.dimensions());
+        let cases = [
+            (WaveformAspectRatio::R16x9, 1080, (1920, 1080)),
+            (WaveformAspectRatio::R9x16, 1080, (1080, 1920)),
+            (WaveformAspectRatio::R21x9, 1080, (2520, 1080)),
+            (WaveformAspectRatio::R4x3, 480, (640, 480)),
+            (WaveformAspectRatio::R2x3, 720, (720, 1080)),
+            (WaveformAspectRatio::R1x1, 2160, (2160, 2160)),
+            (WaveformAspectRatio::R16x9, 480, (852, 480)),
+        ];
+        for (aspect, edge, expected) in cases {
+            assert_eq!(aspect.size_for_short_edge(edge), expected, "{aspect:?} @ {edge}");
+        }
+        let custom = PresetOptions {
+            waveform_custom_size: true,
+            waveform_aspect_ratio: WaveformAspectRatio::R9x16,
+            waveform_short_edge: 720,
+            ..Default::default()
+        };
+        assert_eq!(custom.waveform_dimensions(), (720, 1280));
+    }
 
     #[test]
     fn legacy_shared_codec_settings_seed_every_codec_on_load() {

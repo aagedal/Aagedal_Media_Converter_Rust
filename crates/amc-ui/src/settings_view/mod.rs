@@ -878,6 +878,8 @@ pub struct SettingsView {
     page_visible: bool,
     wf_fg_hex_input: Entity<InputState>,
     wf_grad_hex_input: Entity<InputState>,
+    /// Custom hex for the foreground gradient end (`waveform_custom_fg_gradient_hex`).
+    wf_fg_grad_hex_input: Entity<InputState>,
     wf_bg_hex_input: Entity<InputState>,
     default_tc_input: Entity<InputState>,
     _waveform_timer_task: Option<Task<()>>,
@@ -1600,6 +1602,19 @@ impl SettingsView {
             );
             s
         });
+        let wf_fg_grad_hex_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("#A78BFA (optional)");
+            s.set_value(
+                settings
+                    .preset_options
+                    .waveform_custom_fg_gradient_hex
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+            s
+        });
         let wf_grad_hex_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("#818CF8 (optional)");
             s.set_value(
@@ -1674,6 +1689,7 @@ impl SettingsView {
             page_visible: false,
             wf_fg_hex_input,
             wf_grad_hex_input,
+            wf_fg_grad_hex_input,
             wf_bg_hex_input,
             default_tc_input,
             _waveform_timer_task: None,
@@ -2132,6 +2148,14 @@ impl SettingsView {
             .unwrap_or_default();
         self.wf_grad_hex_input
             .update(cx, |i, cx| i.set_value(wf_grad, window, cx));
+        let wf_fg_grad = self
+            .settings
+            .preset_options
+            .waveform_custom_fg_gradient_hex
+            .clone()
+            .unwrap_or_default();
+        self.wf_fg_grad_hex_input
+            .update(cx, |i, cx| i.set_value(wf_fg_grad, window, cx));
         let wf_bg = self
             .settings
             .preset_options
