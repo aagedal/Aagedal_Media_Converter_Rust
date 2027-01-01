@@ -240,7 +240,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **F14 Scheduled recordings can't be edited;** there's no "Stops at HH:MM" and no suggested start after the last entry (`CaptureControlPanelView.swift:1051-1136`, `ScheduledCaptureQueue.swift:115-121`). **M**
 - [x] **F15 No recording status or controls outside the Capture page** (title-bar pill with elapsed time, Stop, Extend; Swift menu-bar item). **M**
 - [x] **F16 No region aspect-ratio lock** (16:9, 9:16, 1:1, 3:2, 2:3, 4:3, 3:4) (`CaptureControlPanelView.swift:829-873`). **M**
-- [ ] **F17 No system-audio or microphone level meters in capture** (`CaptureModeView.swift:285-302`). **M**
+- [x] **F17 No system-audio or microphone level meters in capture** (`CaptureModeView.swift:285-302`). **M**
+
+  Status: Done. The Capture page shows L/R sample-peak meters for System Audio and Microphone, using Swift's -50…0 dB scale and green, yellow and red gradient. The levels come from a `parec` recorder, or from FFmpeg's PulseAudio input when `parec` is missing, at 50 ms readings. A source is metered only while it's enabled, so the microphone isn't opened unless it will be recorded, and a source that's off is dimmed. The meters stop when the page isn't shown. The meters are horizontal, to fit the Rust form layout; Swift's sit as two tall bars beside the preview.
 - [ ] **F18 No multi-display recording.** Platform-equivalent. **L**
 - [ ] **F19 No per-app audio exclusion.** Platform-equivalent: gpu-screen-recorder `app-inverse:`. **M**
 

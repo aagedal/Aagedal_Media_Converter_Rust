@@ -34,14 +34,22 @@ pub struct CaptureCapabilities {
     pub grim: Option<PathBuf>,
     pub hyprctl: Option<PathBuf>,
     pub pactl: Option<PathBuf>,
+    /// PulseAudio/PipeWire recorder used for the capture level meters.
+    pub parec: Option<PathBuf>,
     pub xrandr: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
     pub ffmpeg_x11grab: bool,
+    /// FFmpeg can read PulseAudio sources (meter fallback without `parec`).
+    pub ffmpeg_pulse: bool,
     pub is_wayland: bool,
     pub x11_display: Option<String>,
 }
 
 fn probe_ffmpeg_x11grab(ffmpeg_path: Option<&Path>) -> bool {
+    probe_ffmpeg_input_device(ffmpeg_path, "x11grab")
+}
+
+fn probe_ffmpeg_input_device(ffmpeg_path: Option<&Path>, device: &str) -> bool {
     let Some(ffmpeg) = ffmpeg_path else {
         return false;
     };
@@ -60,7 +68,7 @@ fn probe_ffmpeg_x11grab(ffmpeg_path: Option<&Path>) -> bool {
         let mut parts = line.split_whitespace();
         let flags = parts.next().unwrap_or("");
         let name = parts.next().unwrap_or("");
-        flags.contains('D') && name == "x11grab"
+        flags.contains('D') && name == device
     })
 }
 
@@ -69,6 +77,10 @@ impl CaptureCapabilities {
         let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
         let x11_display = std::env::var("DISPLAY").ok().filter(|d| !d.trim().is_empty());
         let ffmpeg_x11grab = x11_display.is_some() && probe_ffmpeg_x11grab(binaries.ffmpeg.as_deref());
+        let parec = which::which("parec").ok();
+        let ffmpeg_pulse = cfg!(target_os = "linux")
+            && parec.is_none()
+            && probe_ffmpeg_input_device(binaries.ffmpeg.as_deref(), "pulse");
 
         Self {
             gpu_screen_recorder: which::which("gpu-screen-recorder").ok(),
@@ -78,9 +90,11 @@ impl CaptureCapabilities {
             grim: which::which("grim").ok(),
             hyprctl: which::which("hyprctl").ok(),
             pactl: which::which("pactl").ok(),
+            parec,
             xrandr: which::which("xrandr").ok(),
             ffmpeg: binaries.ffmpeg.clone(),
             ffmpeg_x11grab,
+            ffmpeg_pulse,
             is_wayland,
             x11_display,
         }
@@ -259,6 +273,168 @@ pub fn parse_gsr_monitors(raw: &str) -> Vec<CaptureDisplay> {
         });
     }
     displays
+}
+
+/// Floor of the capture level meters, as Swift's `ScreenCaptureManager.audioLevels`.
+pub const CAPTURE_METER_FLOOR_DB: f32 = -60.0;
+const CAPTURE_METER_RATE: usize = 48_000;
+/// One reading per 50 ms, as Swift throttles its sample buffers.
+const CAPTURE_METER_WINDOW_FRAMES: usize = CAPTURE_METER_RATE / 20;
+/// Readings older than this show silence, e.g. after the source stops delivering audio.
+const CAPTURE_METER_STALE: Duration = Duration::from_millis(500);
+
+/// Sample peaks of one capture audio source, in dBFS (Swift `AudioLevels`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureAudioLevels {
+    pub left_db: f32,
+    pub right_db: f32,
+}
+
+impl CaptureAudioLevels {
+    pub const SILENCE: Self = Self {
+        left_db: CAPTURE_METER_FLOOR_DB,
+        right_db: CAPTURE_METER_FLOOR_DB,
+    };
+
+    /// Peaks of interleaved stereo `f32le` PCM, floored at -60 dBFS.
+    pub fn from_stereo_f32le(bytes: &[u8]) -> Self {
+        let mut peaks = [0f32; 2];
+        for (index, sample) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let value = f32::from_le_bytes(*sample);
+            if value.is_finite() {
+                let peak = &mut peaks[index % 2];
+                *peak = peak.max(value.abs());
+            }
+        }
+        let db = |amplitude: f32| {
+            if amplitude > 0.0 {
+                (20.0 * amplitude.log10()).max(CAPTURE_METER_FLOOR_DB)
+            } else {
+                CAPTURE_METER_FLOOR_DB
+            }
+        };
+        Self {
+            left_db: db(peaks[0]),
+            right_db: db(peaks[1]),
+        }
+    }
+}
+
+/// Which capture input a level meter follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMeterSource {
+    SystemAudio,
+    Microphone,
+}
+
+/// The recorder command for a level meter: `parec`, or FFmpeg's PulseAudio input. A `None`
+/// device follows the default output's monitor or the default input.
+pub fn capture_meter_command(
+    caps: &CaptureCapabilities,
+    source: CaptureMeterSource,
+    device: Option<&str>,
+) -> Option<(PathBuf, Vec<String>)> {
+    let device = device.map(str::to_string).unwrap_or_else(|| {
+        match source {
+            CaptureMeterSource::SystemAudio => "@DEFAULT_MONITOR@",
+            CaptureMeterSource::Microphone => "@DEFAULT_SOURCE@",
+        }
+        .to_string()
+    });
+    let rate = CAPTURE_METER_RATE.to_string();
+    if let Some(parec) = &caps.parec {
+        let args = vec![
+            "--raw".to_string(),
+            "--format=float32le".to_string(),
+            "--channels=2".to_string(),
+            format!("--rate={rate}"),
+            "--latency-msec=50".to_string(),
+            format!("--device={device}"),
+            "--client-name=Aagedal Media Converter".to_string(),
+            "--stream-name=Capture level meter".to_string(),
+        ];
+        return Some((parec.clone(), args));
+    }
+    if caps.ffmpeg_pulse
+        && let Some(ffmpeg) = &caps.ffmpeg
+    {
+        let args = [
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "pulse", "-fragment_size",
+            "3840", "-i", &device, "-ac", "2", "-ar", &rate, "-f", "f32le", "pipe:1",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        return Some((ffmpeg.clone(), args));
+    }
+    None
+}
+
+/// Live sample peaks of one capture input, read from a recorder process that runs until this
+/// is dropped (Swift meters the ScreenCaptureKit audio it captures).
+pub struct CaptureLevelMonitor {
+    child: Child,
+    latest: std::sync::Arc<std::sync::Mutex<(CaptureAudioLevels, Instant)>>,
+}
+
+impl CaptureLevelMonitor {
+    pub fn start(
+        caps: &CaptureCapabilities,
+        source: CaptureMeterSource,
+        device: Option<&str>,
+    ) -> Result<Self, CaptureError> {
+        let (program, args) =
+            capture_meter_command(caps, source, device).ok_or(CaptureError::NoBackendAvailable)?;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            CaptureError::ProcessFailed("level meter has no output".to_string())
+        })?;
+        let latest = std::sync::Arc::new(std::sync::Mutex::new((
+            CaptureAudioLevels::SILENCE,
+            Instant::now(),
+        )));
+        let writer = latest.clone();
+        std::thread::spawn(move || {
+            let window = CAPTURE_METER_WINDOW_FRAMES * 8;
+            let mut pending = Vec::with_capacity(window * 2);
+            let mut buffer = vec![0u8; window];
+            while let Ok(read) = stdout.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                pending.extend_from_slice(&buffer[..read]);
+                while pending.len() >= window {
+                    let levels = CaptureAudioLevels::from_stereo_f32le(&pending[..window]);
+                    pending.drain(..window);
+                    if let Ok(mut slot) = writer.lock() {
+                        *slot = (levels, Instant::now());
+                    }
+                }
+            }
+        });
+        Ok(Self { child, latest })
+    }
+
+    /// The latest reading, or silence once readings stop arriving.
+    pub fn levels(&self) -> CaptureAudioLevels {
+        self.latest
+            .lock()
+            .ok()
+            .filter(|slot| slot.1.elapsed() < CAPTURE_METER_STALE)
+            .map_or(CaptureAudioLevels::SILENCE, |slot| slot.0)
+    }
+}
+
+impl Drop for CaptureLevelMonitor {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Parses `pactl list short sources` output into `CaptureAudioDevice` entries.
@@ -1261,6 +1437,41 @@ impl Drop for ScreenCaptureSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_meter_reads_stereo_peaks_and_picks_a_recorder() {
+        let pcm: Vec<u8> = [0.5f32, -0.1, -1.0, 0.05, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let levels = CaptureAudioLevels::from_stereo_f32le(&pcm);
+        assert!(levels.left_db.abs() < 1e-4, "{levels:?}");
+        assert!((levels.right_db - -20.0).abs() < 1e-3, "{levels:?}");
+        assert_eq!(CaptureAudioLevels::from_stereo_f32le(&[]), CaptureAudioLevels::SILENCE);
+
+        let mut caps = CaptureCapabilities::default();
+        assert!(capture_meter_command(&caps, CaptureMeterSource::Microphone, None).is_none());
+        caps.parec = Some(PathBuf::from("/usr/bin/parec"));
+        let (program, args) =
+            capture_meter_command(&caps, CaptureMeterSource::SystemAudio, None).unwrap();
+        assert_eq!(program, PathBuf::from("/usr/bin/parec"));
+        assert!(args.contains(&"--device=@DEFAULT_MONITOR@".to_string()));
+        assert!(args.contains(&"--format=float32le".to_string()));
+        let (_, args) =
+            capture_meter_command(&caps, CaptureMeterSource::Microphone, Some("alsa_input.usb"))
+                .unwrap();
+        assert!(args.contains(&"--device=alsa_input.usb".to_string()));
+
+        // FFmpeg's PulseAudio input stands in without parec.
+        caps.parec = None;
+        caps.ffmpeg = Some(PathBuf::from("/usr/bin/ffmpeg"));
+        caps.ffmpeg_pulse = true;
+        let (program, args) =
+            capture_meter_command(&caps, CaptureMeterSource::Microphone, None).unwrap();
+        assert_eq!(program, PathBuf::from("/usr/bin/ffmpeg"));
+        let input = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[input + 1], "@DEFAULT_SOURCE@");
+    }
 
     #[test]
     fn parses_hyprctl_monitors_gsr_pactl_and_slurp() {

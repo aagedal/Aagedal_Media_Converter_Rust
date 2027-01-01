@@ -57,7 +57,9 @@ pub use camera_card::{
     detect_mounted_cards_in_roots, prepare_p2_shot, probe_card_entries, scan_camera_card,
 };
 pub use capture::{
-    CaptureCapabilities, CaptureCompleted, CaptureError, ScreenCaptureSession, capture_preview_png,
+    CAPTURE_METER_FLOOR_DB, CaptureAudioLevels, CaptureCapabilities, CaptureCompleted,
+    CaptureError, CaptureLevelMonitor, CaptureMeterSource, ScreenCaptureSession,
+    capture_meter_command, capture_preview_png,
     discover_audio_devices, discover_capture_displays, parse_gsr_monitors,
     parse_hyprctl_monitors_json, parse_pactl_sources, parse_slurp_region, parse_xrandr_monitors,
     pick_region_interactive, take_screenshot_to_file,

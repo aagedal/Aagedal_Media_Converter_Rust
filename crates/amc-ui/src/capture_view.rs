@@ -10,7 +10,9 @@ use amc_core::{
     minute_start, parse_wall_clock_hhmm_to_delay_secs,
 };
 use amc_media::{
-    CaptureCapabilities, MediaBinaries, ScreenCaptureSession, capture_preview_png,
+    CAPTURE_METER_FLOOR_DB, CaptureAudioLevels, CaptureCapabilities, CaptureLevelMonitor,
+    CaptureMeterSource, MediaBinaries, ScreenCaptureSession, capture_meter_command,
+    capture_preview_png,
     discover_audio_devices, discover_capture_displays, pick_region_interactive,
     take_screenshot_to_file,
 };
@@ -19,9 +21,11 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -127,6 +131,23 @@ pub struct CaptureView {
     recent_captures: Vec<CompletedCaptureItem>,
     notice: Option<String>,
     _tick_task: Option<Task<()>>,
+
+    // Level meters (Swift `CaptureModeView` System Audio / Microphone meters)
+    meters: Option<CaptureMeters>,
+    meter_generation: u64,
+    system_levels: CaptureAudioLevels,
+    mic_levels: CaptureAudioLevels,
+    /// When the page last rendered; the meters stop once it's no longer shown.
+    last_render: Rc<Cell<Instant>>,
+}
+
+/// The inputs the level meters follow: each enabled source and its device.
+type MeterKey = (Option<Option<String>>, Option<Option<String>>);
+
+struct CaptureMeters {
+    key: MeterKey,
+    system: Option<CaptureLevelMonitor>,
+    mic: Option<CaptureLevelMonitor>,
 }
 
 impl Drop for CaptureView {
@@ -221,6 +242,11 @@ impl CaptureView {
             recent_captures: Vec::new(),
             notice: None,
             _tick_task: None,
+            meters: None,
+            meter_generation: 0,
+            system_levels: CaptureAudioLevels::SILENCE,
+            mic_levels: CaptureAudioLevels::SILENCE,
+            last_render: Rc::new(Cell::new(Instant::now())),
         };
 
         // Probe capture backends, monitors, and audio sources off the UI thread at launch.
@@ -543,6 +569,86 @@ impl CaptureView {
             });
         })
         .detach();
+    }
+
+    /// Starts, restarts or stops the level meters to follow the enabled audio sources. Only
+    /// enabled sources are metered, so the microphone isn't opened unless it will be recorded.
+    fn ensure_meters(&mut self, cx: &mut Context<Self>) {
+        let key: MeterKey = (
+            self.settings
+                .include_system_audio
+                .then(|| self.settings.system_audio_device_id.clone()),
+            self.settings
+                .include_microphone
+                .then(|| self.settings.microphone_device_id.clone()),
+        );
+        if self.meters.as_ref().is_some_and(|meters| meters.key == key) {
+            return;
+        }
+        self.meters = None;
+        self.meter_generation = self.meter_generation.wrapping_add(1);
+        self.system_levels = CaptureAudioLevels::SILENCE;
+        self.mic_levels = CaptureAudioLevels::SILENCE;
+        if key == (None, None) || !self.meters_available() {
+            return;
+        }
+        let start = |source, device: &Option<Option<String>>| {
+            device.as_ref().and_then(|device| {
+                CaptureLevelMonitor::start(&self.caps, source, device.as_deref())
+                    .map_err(|err| tracing::debug!("capture level meter: {err}"))
+                    .ok()
+            })
+        };
+        let system = start(CaptureMeterSource::SystemAudio, &key.0);
+        let mic = start(CaptureMeterSource::Microphone, &key.1);
+        self.meters = Some(CaptureMeters { key, system, mic });
+
+        let generation = self.meter_generation;
+        let last_render = self.last_render.clone();
+        cx.spawn(async move |this, cx| {
+            let mut last_notify = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let keep = this
+                    .update(cx, |view, cx| {
+                        if view.meter_generation != generation {
+                            return false;
+                        }
+                        // A redraw asked for over a second ago never came: the page is hidden.
+                        if last_notify.saturating_duration_since(last_render.get())
+                            > Duration::from_secs(1)
+                        {
+                            view.meters = None;
+                            view.meter_generation = view.meter_generation.wrapping_add(1);
+                            return false;
+                        }
+                        let Some(meters) = &view.meters else {
+                            return false;
+                        };
+                        let read = |monitor: &Option<CaptureLevelMonitor>| {
+                            monitor.as_ref().map_or(CaptureAudioLevels::SILENCE, |m| m.levels())
+                        };
+                        let (system, mic) = (read(&meters.system), read(&meters.mic));
+                        let changed = system != view.system_levels || mic != view.mic_levels;
+                        view.system_levels = system;
+                        view.mic_levels = mic;
+                        if changed || last_notify.elapsed() > Duration::from_millis(400) {
+                            last_notify = Instant::now();
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn meters_available(&self) -> bool {
+        capture_meter_command(&self.caps, CaptureMeterSource::SystemAudio, None).is_some()
     }
 
     pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
@@ -1100,6 +1206,8 @@ impl Render for CaptureView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
+        self.last_render.set(Instant::now());
+        self.ensure_meters(cx);
 
         let backends = self.caps.available_backends();
         let output_dir_str = self.resolved_output_dir().display().to_string();
@@ -1953,6 +2061,36 @@ impl Render for CaptureView {
                                         }))
                                     }),
                             )
+                            // Level meters (Swift `CaptureModeView`): sample peaks of the
+                            // enabled sources; a source that's off is dimmed.
+                            .when(self.meters_available(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .w(px(105.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("Levels:"),
+                                        )
+                                        .child(capture_level_meter(
+                                            "System Audio",
+                                            self.system_levels,
+                                            self.settings.include_system_audio,
+                                            theme_muted,
+                                        ))
+                                        .child(capture_level_meter(
+                                            "Microphone",
+                                            self.mic_levels,
+                                            self.settings.include_microphone,
+                                            theme_muted,
+                                        )),
+                                )
+                            })
                             // System audio monitor selector when enabled
                             .when(self.settings.include_system_audio && !monitors.is_empty(), |el| {
                                 el.child(
@@ -2826,9 +2964,106 @@ impl Render for CaptureView {
     }
 }
 
+/// Lowest level Swift's `AudioMeterView` shows.
+const CAPTURE_METER_DISPLAY_FLOOR_DB: f32 = -50.0;
+const CAPTURE_METER_BAR_W: f32 = 120.0;
+
+/// Fraction of a meter bar for a peak level (Swift `AudioMeterView`, -50…0 dBFS).
+fn capture_meter_fraction(db: f32) -> f32 {
+    ((db.max(CAPTURE_METER_FLOOR_DB) - CAPTURE_METER_DISPLAY_FLOOR_DB)
+        / -CAPTURE_METER_DISPLAY_FLOOR_DB)
+        .clamp(0.0, 1.0)
+}
+
+/// One labelled stereo meter: L and R bars revealing Swift's stationary green → yellow → red
+/// gradient (red from -10 dB, yellow at -20, green below -30).
+fn capture_level_meter(
+    label: &'static str,
+    levels: CaptureAudioLevels,
+    active: bool,
+    muted: Hsla,
+) -> Div {
+    let bar = |channel: &'static str, db: f32| {
+        let (green, yellow, red) = (rgb(0x22c55e), rgb(0xeab308), rgb(0xef4444));
+        let gradient = div()
+            .flex()
+            .w(px(CAPTURE_METER_BAR_W))
+            .h_full()
+            .child(div().h_full().w(relative(0.4)).bg(green))
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(0.2))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(green, 0.0),
+                        linear_color_stop(yellow, 1.0),
+                    )),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(0.2))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(yellow, 0.0),
+                        linear_color_stop(red, 1.0),
+                    )),
+            )
+            .child(div().h_full().w(relative(0.2)).bg(red));
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(8.0))
+                    .text_size(px(9.0))
+                    .text_color(muted)
+                    .child(channel),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(CAPTURE_METER_BAR_W))
+                    .h(px(5.0))
+                    .rounded(px(2.0))
+                    .bg(rgba(0xffffff1a))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .w(px(CAPTURE_METER_BAR_W * capture_meter_fraction(db)))
+                            .overflow_hidden()
+                            .child(gradient),
+                    ),
+            )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .opacity(if active { 1.0 } else { 0.45 })
+        .child(div().text_xs().text_color(muted).child(label))
+        .child(bar("L", levels.left_db))
+        .child(bar("R", levels.right_db))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn capture_meters_span_swifts_minus_50_db_range() {
+        assert_eq!(capture_meter_fraction(0.0), 1.0);
+        assert_eq!(capture_meter_fraction(-25.0), 0.5);
+        assert_eq!(capture_meter_fraction(-50.0), 0.0);
+        assert_eq!(capture_meter_fraction(CAPTURE_METER_FLOOR_DB), 0.0);
+        assert_eq!(capture_meter_fraction(3.0), 1.0);
+    }
 
     #[::core::prelude::v1::test]
     fn recording_clock_switches_to_hours() {
