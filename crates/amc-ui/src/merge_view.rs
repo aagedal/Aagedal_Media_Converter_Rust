@@ -1328,28 +1328,36 @@ impl MergeView {
         probed: &MergeClip,
         cx: &mut Context<Self>,
     ) {
+        let copy_metadata = |clip: &mut MergeClip| {
+            clip.source_duration = probed.source_duration;
+            clip.has_video = probed.has_video;
+            clip.has_audio = probed.has_audio;
+            clip.video_codec = probed.video_codec.clone();
+            clip.dimensions = probed.dimensions;
+            clip.fps = probed.fps;
+            clip.pixel_format = probed.pixel_format.clone();
+            clip.audio_codec = probed.audio_codec.clone();
+            clip.audio_sample_rate = probed.audio_sample_rate;
+            clip.audio_channels = probed.audio_channels;
+            clip.start_timecode = probed.start_timecode.clone();
+            clip.pixel_aspect_ratio = probed.pixel_aspect_ratio.clone();
+        };
         let mut updated = false;
-        for clip in &mut self.clips {
-            if clip.path == path {
-                clip.source_duration = probed.source_duration;
-                clip.has_video = probed.has_video;
-                clip.has_audio = probed.has_audio;
-                clip.video_codec = probed.video_codec.clone();
-                clip.dimensions = probed.dimensions;
-                clip.fps = probed.fps;
-                clip.pixel_format = probed.pixel_format.clone();
-                clip.audio_codec = probed.audio_codec.clone();
-                clip.audio_sample_rate = probed.audio_sample_rate;
-                clip.audio_channels = probed.audio_channels;
-                clip.start_timecode = probed.start_timecode.clone();
-                clip.pixel_aspect_ratio = probed.pixel_aspect_ratio.clone();
-                updated = true;
-            }
+        for clip in self.clips.iter_mut().filter(|c| c.path == path) {
+            copy_metadata(clip);
+            updated = true;
+        }
+        // The saved copy needs the duration too, or Stream Copy keyframe alignment would
+        // move only the timeline's trims and count as an edit.
+        if let Some(base) = self.group_baseline.as_mut() {
+            base.clips.iter_mut().filter(|c| c.path == path).for_each(copy_metadata);
         }
         if updated {
             if let Some(first_fps) = self.clips.iter().find_map(|c| c.fps) {
                 self.fps = nearest_merge_fps(first_fps);
             }
+            // Trims align to keyframes only once the clip's duration is known.
+            self.stream_copy_trims_aligned = false;
             cx.notify();
         }
     }
