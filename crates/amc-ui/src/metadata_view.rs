@@ -1215,6 +1215,12 @@ fn render_single_metadata(
                 .unwrap_or_default();
             rows.push(("Channels", format!("{ch}{layout}")));
         }
+        if let Some(label) = &a.mca_label {
+            rows.push(("Channel Label", label.clone()));
+        }
+        if let Some(group) = &a.mca_soundfield_group {
+            rows.push(("Soundfield Group", group.clone()));
+        }
         if let Some(sr) = a.sample_rate {
             rows.push(("Sample Rate", format!("{sr} Hz")));
         }

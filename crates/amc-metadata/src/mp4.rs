@@ -72,6 +72,12 @@ pub struct NativeAudioTrack {
     pub bit_depth: Option<u32>,
     pub language: Option<String>,
     pub title: Option<String>,
+    /// MXF ST 377-4 channel label(s), as `Name (Symbol)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mca_label: Option<String>,
+    /// MXF ST 377-4 soundfield group, as `Name (Symbol)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mca_soundfield_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

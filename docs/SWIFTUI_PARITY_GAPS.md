@@ -41,7 +41,7 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   Status: Loudness, Silence and Peaks export Swift's versioned JSON. **Left:** Phase, whose Rust analysis has no per-window energy sums to fill the schema.
 - [x] **A18 Phase scope (mid/side goniometer) missing** (`AudioPhaseAnalysisView.swift:300-340`). **M**
-- [~] **A19 Metadata field coverage:**
+- [x] **A19 Metadata field coverage:**
   - Source URL, FS date-modified fallback, one timecode row per source;
   - Broadcast Service, Live Photo ID, Warnings;
   - chroma subsampling and location, closed captions;
@@ -51,7 +51,7 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   Swift: `MetadataTable.swift`. **M–L**
 
-  Status: Chroma subsampling and location, closed captions, subtitle SDH and language names are done. Closed captions only show when FFmpeg reports them without `-analyze_frames`. **Left:** Source URL, date-modified fallback, one timecode row per source, Broadcast Service, Live Photo ID, Warnings, MXF channel label and soundfield group.
+  Status: All done. Closed captions only show when FFmpeg reports them without `-analyze_frames`. Timecode sources are QuickTime tmcd, XMP start/alternate, MXF material/file package (as FFmpeg reports them) and Sony NRT; QuickTime user data and RED R3D timecodes aren't read. Warnings are the lines ffprobe prints while probing. MXF channel labels are linked through the Primer Pack and each descriptor's SubDescriptors, and checked against a bmx-labelled file.
 - [ ] **A20 C2PA details are thin.** Missing: signer certificate issuer and expiry, signing time, ingredients, AI training/mining, CAWG identity, redactions, edit history, signed thumbnails (`Logic/Metadata/C2PADetails.swift:273-300`). **L**
 - [ ] **A21 Metadata is a page, not a window that follows the selection** (`MetadataWindowController.swift`). **L**
 - [ ] **A22 Statistics can't open in their own window.** Reports are HTML instead of PDF (`StatisticsSettingsView.swift`, `AnalysisReportExportView.swift`). **L**
@@ -163,7 +163,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 
   Status: Unity `LauncherEntry` over D-Bus, with `--talk-name=com.canonical.Unity` in the Flatpak manifest. macOS Dock progress isn't built.
 - [ ] **D16 Settings changed on another machine aren't picked up live,** and there's no toast. **M**
-- [ ] **D17 Dropping a URL or text onto the queue doesn't start a download.** **M**
+- [-] **D17 Dropping a URL or text onto the queue doesn't start a download.** **M**
+
+  Not a gap. Swift registers `.url`/`.plainText` drops, but `importProviders` keeps only `url.isFileURL` (`VideoFileListView.swift`), so web links are ignored there too. GPUI also discards non-file drops on Linux.
 - [x] **D18 macOS menu** lacks New Encoding Group, Validate DCP, Export/Import Settings and Show Metadata, and shows no shortcuts. **S**
 - [x] **D19 macOS: closing the main window loses the queue.** Swift hides the window instead. **S–M**
 
@@ -208,9 +210,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   Swift: `ShortcutsSettingsView.swift:108-178, 370`. **M**
 - [ ] **E15 Upload passwords are stored in plaintext in settings.toml.** Platform-equivalent fix: Secret Service via `keyring`. **M**
 - [x] **E16 FileZilla import has no per-site selection sheet** (`FileZillaImportSheet.swift`). **S–M**
-- [~] **E17 Screen Capture settings** have no Output Folder section (Reveal/Change/Reset) and no "Hide app window" (`ScreenCaptureSettingsView.swift:88-128`). **S**
+- [-] **E17 Screen Capture settings** have no Output Folder section (Reveal/Change/Reset) and no "Hide app window" (`ScreenCaptureSettingsView.swift:88-128`). **S**
 
-  Status: Output Folder section is done. **Left:** "Hide app window".
+  Status: Output Folder section is done. "Hide app window" isn't built: Swift excludes the app from ScreenCaptureKit's content filter, and none of the Linux recorders (gpu-screen-recorder, wl-screenrec, wf-recorder, x11grab) can leave one application's windows out.
 - [x] **E18 Old-encode cleanup** should live under General › Output Location with 1/3/7/14/31 days, an error label and Retry (`GeneralSettingsView.swift:159-196`). **S**
 - [x] **E19 "Show in file manager" buttons are missing** for the output folder, preview cache, screenshot folder (plus Reset) and download folder. **S**
 - [x] **E20 Settings window:** no sidebar collapse and no ⌃1…0 / ⌃A / ⌃K tab shortcuts (`SettingsView.swift:758-845`). **S**

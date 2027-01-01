@@ -206,6 +206,17 @@ pub fn enrich_with_native_metadata(meta: &mut MediaMetadata, input: &Path) {
         if is_quicktime && let Some(tc) = native.start_timecode.as_deref() {
             meta.add_timecode(TimecodeSource::TmcdTrack, tc);
         }
+        // MXF channel labels: FFmpeg lists the audio tracks in the same order.
+        if native.audio_tracks.len() == meta.audio_streams.len() {
+            for (stream, track) in meta.audio_streams.iter_mut().zip(&native.audio_tracks) {
+                if stream.mca_label.is_none() {
+                    stream.mca_label = track.mca_label.clone();
+                }
+                if stream.mca_soundfield_group.is_none() {
+                    stream.mca_soundfield_group = track.mca_soundfield_group.clone();
+                }
+            }
+        }
 
         if let Some(c2pa) = native.c2pa {
             if !c2pa.manifests.is_empty() {
@@ -369,6 +380,8 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
             channels: a.channels,
             channel_layout: a.channel_layout,
             bit_depth: a.bit_depth,
+            mca_label: a.mca_label,
+            mca_soundfield_group: a.mca_soundfield_group,
             ..Default::default()
         });
     }
@@ -682,6 +695,7 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     bit_rate: stream.bit_rate.and_then(|s| s.parse().ok()),
                     is_default: stream.disposition.map(|d| d.default != 0).unwrap_or(false),
                     tags: stream.tags.into_iter().collect::<BTreeMap<_, _>>(),
+                    ..Default::default()
                 });
             }
             Some("subtitle") => {

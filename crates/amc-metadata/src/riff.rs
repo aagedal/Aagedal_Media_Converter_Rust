@@ -147,6 +147,7 @@ pub fn read_wav_metadata(path: &Path) -> Result<WavMetadata> {
                         bit_depth: (valid_bits > 0).then_some(valid_bits),
                         language: None,
                         title: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -478,6 +479,7 @@ fn parse_avi_strl(data: &[u8], meta: &mut AviMetadata) {
                     bit_depth: (bits > 0).then_some(bits),
                     language: None,
                     title: None,
+                    ..Default::default()
                 });
             }
         }

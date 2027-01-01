@@ -207,6 +207,12 @@ pub struct AudioStream {
     pub is_default: bool,
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
+    /// MXF ST 377-4 channel label(s), as `Name (Symbol)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mca_label: Option<String>,
+    /// MXF ST 377-4 soundfield group, as `Name (Symbol)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mca_soundfield_group: Option<String>,
 }
 
 impl AudioStream {
@@ -1236,6 +1242,8 @@ impl MediaMetadata {
                 }),
             );
             push(&sec, "Channel Layout", aud(|a| a.channel_layout.clone()));
+            push(&sec, "Channel Label", aud(|a| a.mca_label.clone()));
+            push(&sec, "Soundfield Group", aud(|a| a.mca_soundfield_group.clone()));
             push(
                 &sec,
                 "Sample Rate",
