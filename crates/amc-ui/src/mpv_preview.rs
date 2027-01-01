@@ -3,12 +3,13 @@ use crate::icons::{AmcIcon, icon};
 #[cfg(target_os = "macos")]
 use crate::macos_metal::{LayerPlacement, MacMetalVideoHost};
 use crate::queue_card::render_draggable_file_chip;
+use crate::waveform_paint::{WaveformPaintCache, WaveformPaintInput, paint_waveform};
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
     KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot,
     FrequencyDistribution, QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
-    CropEditor, CropHandle, EnvelopeLayout, TrimEditor, WaveformAmplitudeScale, WaveformEnvelope,
-    crop_output_size, envelope_columns,
+    CropEditor, CropHandle, TrimEditor, WaveformAmplitudeScale, WaveformEnvelope,
+    crop_output_size,
     db_to_meter_fraction, format_duration, format_timecode, meter_channel_labels,
     offset_timecode_by_seconds, parse_timecode_jump,
 };
@@ -170,159 +171,6 @@ fn timeline_placeholder(text: &'static str, color: Hsla) -> Div {
         .text_size(px(10.0))
         .text_color(color)
         .child(text)
-}
-
-/// Swift `WaveformEnvelopeView` colours: a pink peak outline, a lighter RMS core and yellow
-/// caps where the gained audio would clip.
-const WAVE_PEAK_COLOR: u32 = 0xff2e78;
-const WAVE_RMS_COLOR: u32 = 0xff9ec2;
-const WAVE_CLIP_COLOR: u32 = 0xffd91a;
-
-/// What the trim waveform draws this frame.
-struct WaveformPaintInput {
-    envelopes: Arc<Vec<WaveformEnvelope>>,
-    /// Seconds the timeline spans.
-    duration: f64,
-    gain: f64,
-    scale: WaveformAmplitudeScale,
-    /// Marks clipping while the volume line sets the export volume.
-    marks_clipping: bool,
-}
-
-struct WaveformLanePaint {
-    peak: Option<gpui_kit::Path>,
-    rms: Option<gpui_kit::Path>,
-    clips: Vec<Bounds<Pixels>>,
-}
-
-/// Built waveform paths, reused while the envelopes, bounds, density and scale are unchanged,
-/// so playback ticks don't rebuild thousands of points per lane.
-struct WaveformPaintCache {
-    envelopes: Arc<Vec<WaveformEnvelope>>,
-    bounds: Bounds<Pixels>,
-    scale_factor: f32,
-    key: (u64, u64, WaveformAmplitudeScale, bool),
-    lanes: Vec<WaveformLanePaint>,
-}
-
-/// A closed band from the upper edge, left to right, back along the lower edge.
-fn waveform_band(upper: &[Point<Pixels>], lower: &[Point<Pixels>]) -> Option<gpui_kit::Path> {
-    if upper.len() < 2 {
-        return None;
-    }
-    let mut builder = PathBuilder::fill();
-    let outline: Vec<Point<Pixels>> = upper.iter().chain(lower.iter().rev()).copied().collect();
-    builder.add_polygon(&outline, true);
-    builder.build().ok()
-}
-
-/// Lays one envelope out per stacked lane, one column per device pixel.
-fn build_waveform_lanes(
-    input: &WaveformPaintInput,
-    bounds: Bounds<Pixels>,
-    scale_factor: f32,
-) -> Vec<WaveformLanePaint> {
-    let lanes = input.envelopes.len().max(1);
-    let width = f32::from(bounds.size.width);
-    let lane_height = f32::from(bounds.size.height) / lanes as f32;
-    let origin_x = f32::from(bounds.origin.x);
-    input
-        .envelopes
-        .iter()
-        .enumerate()
-        .map(|(lane, envelope)| {
-            let layout = EnvelopeLayout {
-                width,
-                height: lane_height,
-                pixel: 1.0 / scale_factor.max(1.0),
-                source_start: 0.0,
-                duration: input.duration,
-                gain: input.gain,
-                scale: input.scale,
-            };
-            let top = f32::from(bounds.origin.y) + lane as f32 * lane_height;
-            let columns = envelope_columns(envelope, &layout);
-            let centre = |x: f32| origin_x + x + layout.pixel / 2.0;
-            let at = |x: f32, y: f32| point(px(centre(x)), px(top + y));
-            let peak_top: Vec<_> = columns.iter().map(|c| at(c.x, c.peak_top)).collect();
-            let peak_bottom: Vec<_> = columns.iter().map(|c| at(c.x, c.peak_bottom)).collect();
-            let rms = columns
-                .iter()
-                .map(|c| c.rms.map(|(t, b)| (at(c.x, t), at(c.x, b))))
-                .collect::<Option<Vec<_>>>()
-                .and_then(|points| {
-                    let (upper, lower): (Vec<_>, Vec<_>) = points.into_iter().unzip();
-                    waveform_band(&upper, &lower)
-                });
-            let mut clips = Vec::new();
-            if input.marks_clipping {
-                let cap = layout.clip_cap();
-                let mid = lane_height / 2.0;
-                let half = layout.half_height();
-                for column in columns.iter().filter(|c| c.clipped) {
-                    let x = px(origin_x + column.x);
-                    let size = size(px(layout.pixel), px(cap));
-                    clips.push(Bounds::new(point(x, px(top + mid - half)), size));
-                    clips.push(Bounds::new(point(x, px(top + mid + half - cap)), size));
-                }
-            }
-            WaveformLanePaint {
-                peak: waveform_band(&peak_top, &peak_bottom),
-                rms,
-                clips,
-            }
-        })
-        .collect()
-}
-
-fn paint_waveform(
-    input: &WaveformPaintInput,
-    cache: &RefCell<Option<WaveformPaintCache>>,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-) {
-    let scale_factor = window.scale_factor();
-    let key = (
-        input.duration.to_bits(),
-        input.gain.to_bits(),
-        input.scale,
-        input.marks_clipping,
-    );
-    let mut cache = cache.borrow_mut();
-    let fresh = cache.as_ref().is_some_and(|cached| {
-        Arc::ptr_eq(&cached.envelopes, &input.envelopes)
-            && cached.bounds == bounds
-            && cached.scale_factor == scale_factor
-            && cached.key == key
-    });
-    if !fresh {
-        *cache = Some(WaveformPaintCache {
-            envelopes: input.envelopes.clone(),
-            bounds,
-            scale_factor,
-            key,
-            lanes: build_waveform_lanes(input, bounds, scale_factor),
-        });
-    }
-    let Some(cached) = cache.as_ref() else {
-        return;
-    };
-    let (peak, rms, clip): (Hsla, Hsla, Hsla) = (
-        rgb(WAVE_PEAK_COLOR).into(),
-        rgb(WAVE_RMS_COLOR).into(),
-        rgb(WAVE_CLIP_COLOR).into(),
-    );
-    for lane in &cached.lanes {
-        if let Some(path) = &lane.peak {
-            window.paint_path(path.clone(), peak);
-        }
-        if let Some(path) = &lane.rms {
-            window.paint_path(path.clone(), rms);
-        }
-        for cap in &lane.clips {
-            window.paint_quad(fill(*cap, clip));
-        }
-    }
 }
 
 /// Waveform lane names from the FFmpeg channel layout (Swift
@@ -3629,6 +3477,7 @@ impl Render for MpvPreviewView {
         };
         let wave_paint = self.waveform.clone().map(|envelopes| WaveformPaintInput {
             envelopes,
+            source_start: 0.0,
             duration: self.known_duration().unwrap_or(0.0),
             gain: f64::from(self.waveform_gain_scale()),
             scale: WaveformAmplitudeScale::from_log(self.waveform_log_scale),

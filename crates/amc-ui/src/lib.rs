@@ -20,6 +20,7 @@ pub mod scene_encode_view;
 pub mod settings_view;
 pub mod transcription_view;
 pub mod upload_view;
+mod waveform_paint;
 
 pub use app_view::ConverterAppView;
 
