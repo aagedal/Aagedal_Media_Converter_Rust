@@ -195,6 +195,17 @@ pub struct LoudnessTimelineSample {
     pub short_term_lufs: Option<f64>,
 }
 
+/// Unweighted sample peak and RMS of one window of the measured audio (Swift
+/// `LoudnessSample.peakDBFS`/`rmsDBFS`). `None` means silence (FFmpeg reports `-inf`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioLevelSample {
+    pub time_secs: f64,
+    #[serde(default)]
+    pub peak_dbfs: Option<f64>,
+    #[serde(default)]
+    pub rms_dbfs: Option<f64>,
+}
+
 /// Measurements produced by FFmpeg's `loudnorm=print_format=json` filter,
 /// optionally enriched with EBU R128 momentary/short-term timeline samples.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +217,24 @@ pub struct LoudnessMeasurement {
     pub target_offset: f64,
     #[serde(default)]
     pub timeline: Vec<LoudnessTimelineSample>,
+    /// Sample peak and RMS over time ("Audio levels over time"), downsampled for charts.
+    #[serde(default)]
+    pub levels: Vec<AudioLevelSample>,
+    /// Every 100 ms reading of the pass, for report exports. Not persisted.
+    #[serde(skip)]
+    pub readings: Vec<LoudnessReading>,
+}
+
+/// One 100 ms reading of the loudness pass at full resolution (Swift `LoudnessSample`).
+/// `None` means below the -70 LUFS gate, silence, or an incomplete window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoudnessReading {
+    /// Start of the 100 ms window, relative to the measured audio's start.
+    pub seconds: f64,
+    pub momentary_lufs: Option<f64>,
+    pub short_term_lufs: Option<f64>,
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
 }
 
 impl LoudnessMeasurement {
@@ -290,9 +319,83 @@ pub struct VideoQualityMetrics {
     pub ssimulacra2_frames: Option<usize>,
     #[serde(default)]
     pub frame_samples: Vec<QualityFrameSample>,
+    /// Comparison setup: source range, resolution policy, VMAF model and timing warnings.
+    #[serde(default)]
+    pub comparison: Option<crate::analytics::QualityComparison>,
 }
 
 impl VideoQualityMetrics {
+    /// Adds the metrics measured in `other` to `self` (Swift "Additional Metrics" Run / Run
+    /// All append to the existing results instead of replacing them). Values present in
+    /// `other` win; per-frame samples are merged by frame index.
+    pub fn merge_from(&mut self, other: VideoQualityMetrics) {
+        fn take<T>(dst: &mut Option<T>, src: Option<T>) {
+            if src.is_some() {
+                *dst = src;
+            }
+        }
+        let had_psnr = other.psnr_avg.is_some();
+        take(&mut self.psnr_avg, other.psnr_avg);
+        if had_psnr {
+            self.psnr_y = other.psnr_y;
+            self.psnr_u = other.psnr_u;
+            self.psnr_v = other.psnr_v;
+            self.psnr_min = other.psnr_min;
+            self.psnr_max = other.psnr_max;
+        }
+        take(&mut self.ssim_all, other.ssim_all);
+        take(&mut self.vmaf, other.vmaf);
+        take(&mut self.xpsnr, other.xpsnr);
+        if other.ssimulacra2.is_some() {
+            self.ssimulacra2 = other.ssimulacra2;
+            self.ssimulacra2_min = other.ssimulacra2_min;
+            self.ssimulacra2_p5 = other.ssimulacra2_p5;
+            self.ssimulacra2_max = other.ssimulacra2_max;
+            self.ssimulacra2_frames = other.ssimulacra2_frames;
+        }
+
+        if !other.frame_samples.is_empty() {
+            let mut by_frame: std::collections::BTreeMap<usize, QualityFrameSample> = self
+                .frame_samples
+                .drain(..)
+                .map(|s| (s.frame_index, s))
+                .collect();
+            for s in other.frame_samples {
+                let entry = by_frame.entry(s.frame_index).or_insert(QualityFrameSample {
+                    frame_index: s.frame_index,
+                    time_secs: s.time_secs,
+                    psnr: None,
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                });
+                if entry.time_secs.is_none() {
+                    entry.time_secs = s.time_secs;
+                }
+                take(&mut entry.psnr, s.psnr);
+                take(&mut entry.ssim, s.ssim);
+                take(&mut entry.vmaf, s.vmaf);
+                take(&mut entry.ssimulacra2, s.ssimulacra2);
+            }
+            self.frame_samples = by_frame.into_values().collect();
+        }
+
+        match (&mut self.comparison, other.comparison) {
+            (Some(mine), Some(theirs)) => {
+                if theirs.vmaf_model.is_some() {
+                    mine.vmaf_model = theirs.vmaf_model;
+                }
+                for w in theirs.warnings {
+                    if !mine.warnings.contains(&w) {
+                        mine.warnings.push(w);
+                    }
+                }
+            }
+            (mine @ None, Some(theirs)) => *mine = Some(theirs),
+            _ => {}
+        }
+    }
+
     pub fn has_any(&self) -> bool {
         self.psnr_avg.is_some()
             || self.ssim_all.is_some()
@@ -398,7 +501,93 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
         input_thresh: parse_ffmpeg_float(val.get("input_thresh")?)?,
         target_offset: parse_ffmpeg_float(val.get("target_offset")?)?,
         timeline: Vec::new(),
+        levels: Vec::new(),
+        readings: Vec::new(),
     })
+}
+
+/// Parses `astats=metadata=1:reset=1` frames printed by `ametadata=print` to the log
+/// (`frame:N pts:P pts_time:T` followed by `lavfi.astats.Overall.Peak_level=…` and
+/// `RMS_level=…` lines) into per-window levels, then downsamples them to `max_points`.
+pub fn parse_astats_level_log(stderr: &str, max_points: usize) -> Vec<AudioLevelSample> {
+    downsample_audio_levels(&astats_level_windows(stderr), max_points)
+}
+
+/// Pairs the ebur128 frame log (`t: … M:… S:…`, one line per 100 ms frame) with the astats
+/// level frames of the same pass, in order, into full-resolution readings. Momentary and
+/// short-term values at or below -70 LUFS become `None`, as in Swift.
+pub fn parse_loudness_readings(stderr: &str) -> Vec<LoudnessReading> {
+    let gated = |v: Option<f64>| v.filter(|v| *v > -70.0);
+    let loudness: Vec<(Option<f64>, Option<f64>)> = stderr
+        .lines()
+        .filter(|line| line.contains("TARGET:") && line.contains(" t:"))
+        .map(|line| (gated(extract_ebur128_field(line, "M:")), gated(extract_ebur128_field(line, "S:"))))
+        .collect();
+    astats_level_windows(stderr)
+        .into_iter()
+        .enumerate()
+        .map(|(i, level)| {
+            let (momentary_lufs, short_term_lufs) = loudness.get(i).copied().unwrap_or((None, None));
+            LoudnessReading {
+                seconds: level.time_secs,
+                momentary_lufs,
+                short_term_lufs,
+                peak_dbfs: level.peak_dbfs,
+                rms_dbfs: level.rms_dbfs,
+            }
+        })
+        .collect()
+}
+
+fn astats_level_windows(stderr: &str) -> Vec<AudioLevelSample> {
+    fn value_after(line: &str, key: &str) -> Option<f64> {
+        let idx = line.find(key)?;
+        let tok = line[idx + key.len()..].split_whitespace().next()?;
+        tok.parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+    let mut raw: Vec<AudioLevelSample> = Vec::new();
+    let mut current: Option<AudioLevelSample> = None;
+    for line in stderr.lines() {
+        if line.contains("frame:") && line.contains("pts_time:") {
+            raw.extend(current.take());
+            current = value_after(line, "pts_time:")
+                .filter(|t| *t >= 0.0)
+                .map(|time_secs| AudioLevelSample { time_secs, peak_dbfs: None, rms_dbfs: None });
+        } else if let Some(sample) = current.as_mut() {
+            if line.contains("lavfi.astats.Overall.Peak_level=") {
+                sample.peak_dbfs = value_after(line, "lavfi.astats.Overall.Peak_level=");
+            } else if line.contains("lavfi.astats.Overall.RMS_level=") {
+                sample.rms_dbfs = value_after(line, "lavfi.astats.Overall.RMS_level=");
+            }
+        }
+    }
+    raw.extend(current);
+    raw
+}
+
+/// Reduces level samples to at most `max_points` buckets: the loudest sample peak and the
+/// energy mean RMS of each bucket, so short overs stay visible and RMS stays a true average.
+pub fn downsample_audio_levels(samples: &[AudioLevelSample], max_points: usize) -> Vec<AudioLevelSample> {
+    if samples.len() <= max_points || max_points == 0 {
+        return samples.to_vec();
+    }
+    let chunk = samples.len().div_ceil(max_points);
+    samples
+        .chunks(chunk)
+        .map(|slice| {
+            let peak_dbfs = slice.iter().filter_map(|s| s.peak_dbfs).reduce(f64::max);
+            let energy: f64 = slice
+                .iter()
+                .map(|s| s.rms_dbfs.map_or(0.0, |db| 10f64.powf(db / 10.0)))
+                .sum::<f64>()
+                / slice.len() as f64;
+            AudioLevelSample {
+                time_secs: slice[0].time_secs,
+                peak_dbfs,
+                rms_dbfs: (energy > 0.0).then(|| 10.0 * energy.log10()),
+            }
+        })
+        .collect()
 }
 
 /// Parses FFmpeg `ebur128` per-frame log lines (`t: 1.3 ... M:-18.4 S:-19.2`) into timeline samples.
@@ -1265,5 +1454,64 @@ mod tests {
         let vmaf = parse_vmaf_json_frames(vmaf_json);
         assert_eq!(vmaf.len(), 2);
         assert!((vmaf[1].1 - 88.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loudness_readings_pair_ebur128_frames_with_levels() {
+        let log = "\
+[Parsed_ebur128_2 @ 0x1] t: 0.0999773  TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS
+[Parsed_ametadata_4 @ 0x2] frame:0    pts:0       pts_time:0
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-6.000000
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-9.000000
+[Parsed_ebur128_2 @ 0x1] t: 0.199977   TARGET:-23 LUFS    M:-18.5 S:-69.0     I: -18.5 LUFS
+[Parsed_ametadata_4 @ 0x2] frame:1    pts:4800    pts_time:0.1
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-5.000000
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-8.000000
+[Parsed_ametadata_4 @ 0x2] frame:2    pts:9600    pts_time:0.2
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-inf
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-inf
+";
+        let readings = parse_loudness_readings(log);
+        assert_eq!(readings.len(), 3);
+        assert_eq!(readings[0].momentary_lufs, None, "below the gate");
+        assert_eq!(readings[0].peak_dbfs, Some(-6.0));
+        assert_eq!(readings[1].seconds, 0.1);
+        assert_eq!(readings[1].momentary_lufs, Some(-18.5));
+        assert_eq!(readings[1].short_term_lufs, Some(-69.0));
+        assert_eq!(readings[2].momentary_lufs, None, "partial last frame has no ebur128 line");
+        assert_eq!(readings[2].rms_dbfs, None);
+    }
+
+    #[test]
+    fn astats_level_log_parses_windows_and_downsamples_by_energy() {
+        let log = "\
+[Parsed_ebur128_2 @ 0x1] t: 0.0999773  TARGET:-23 LUFS    M:-120.7 S:-120.7
+[Parsed_ametadata_4 @ 0x2] frame:0    pts:0       pts_time:0
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-6.000000
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-9.000000
+[Parsed_ametadata_4 @ 0x2] frame:1    pts:4800    pts_time:0.1
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-inf
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-inf
+size=N/A time=00:00:00.20\r[Parsed_ametadata_4 @ 0x2] frame:2    pts:9600    pts_time:0.2
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.Peak_level=-1.500000
+[Parsed_ametadata_4 @ 0x2] lavfi.astats.Overall.RMS_level=-12.000000
+";
+        let all = parse_astats_level_log(log, 100);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], AudioLevelSample { time_secs: 0.0, peak_dbfs: Some(-6.0), rms_dbfs: Some(-9.0) });
+        assert_eq!(all[1], AudioLevelSample { time_secs: 0.1, peak_dbfs: None, rms_dbfs: None });
+        assert_eq!(all[2].peak_dbfs, Some(-1.5));
+
+        // Two buckets: [0, 1] and [2]. The silent window counts as zero energy.
+        let reduced = parse_astats_level_log(log, 2);
+        assert_eq!(reduced.len(), 2);
+        assert_eq!(reduced[0].time_secs, 0.0);
+        assert_eq!(reduced[0].peak_dbfs, Some(-6.0));
+        let rms = reduced[0].rms_dbfs.unwrap();
+        assert!((rms - (-9.0 - 10.0 * 2f64.log10())).abs() < 1e-9, "rms {rms}");
+        assert_eq!(reduced[1].rms_dbfs, Some(-12.0));
+
+        let silent = downsample_audio_levels(&vec![all[1].clone(); 4], 2);
+        assert!(silent.iter().all(|s| s.peak_dbfs.is_none() && s.rms_dbfs.is_none()));
     }
 }

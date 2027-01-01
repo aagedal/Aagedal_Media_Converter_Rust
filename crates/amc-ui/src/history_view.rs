@@ -58,6 +58,8 @@ pub enum HistoryEvent {
     RemoveEntry(Uuid),
     ClearHistory,
     Close,
+    /// The Encode Statistics period changed; the app persists it in settings.
+    StatisticsPeriodChanged(StatisticsPeriod),
 }
 
 pub struct HistoryView {
@@ -105,7 +107,7 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter by filename, preset, or error…")
+            InputState::new(window, cx).placeholder("Filter by filename, preset, group, or error…")
         });
         let sub = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -124,7 +126,7 @@ impl HistoryView {
             session_deselected_items: BTreeSet::new(),
             session_deselected_groups: BTreeSet::new(),
             session_deselected_group_items: BTreeSet::new(),
-            stats_period: StatisticsPeriod::AllTime,
+            stats_period: StatisticsPeriod::Days30,
             stats_device_filter: None,
             outcome_filter: None,
             show_all_history: false,
@@ -153,6 +155,11 @@ impl HistoryView {
 
     pub fn set_current_session_id(&mut self, id: Uuid) {
         self.current_session_id = id;
+    }
+
+    /// Restores the remembered Encode Statistics period.
+    pub fn set_stats_period(&mut self, period: StatisticsPeriod) {
+        self.stats_period = period;
     }
 
     pub fn open_last_session_tab(&mut self, cx: &mut Context<Self>) {
@@ -522,6 +529,9 @@ impl HistoryView {
                 }
                 e.file_name().to_ascii_lowercase().contains(&q)
                     || e.preset_name.to_ascii_lowercase().contains(&q)
+                    || e.group_name
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
                     || e.error_message
                         .as_deref()
                         .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
@@ -940,6 +950,22 @@ impl HistoryView {
                                                                 .text_xs()
                                                                 .text_color(rgb(0x93c5fd))
                                                                 .child(e.preset_name.clone()),
+                                                        )
+                                                        .when_some(
+                                                            e.group_name.clone().filter(|g| !g.trim().is_empty()),
+                                                            |el, group| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(rgba(0xa855f722))
+                                                                        .text_xs()
+                                                                        .text_color(rgb(0xd8b4fe))
+                                                                        .truncate()
+                                                                        .child(group),
+                                                                )
+                                                            },
                                                         )
                                                         .when(!src_exists, |el| {
                                                             el.child(
@@ -1376,7 +1402,10 @@ impl HistoryView {
                                     .label(p.label());
                                 let btn = if active { btn.primary() } else { btn.ghost() };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.stats_period = p;
+                                    if this.stats_period != p {
+                                        this.stats_period = p;
+                                        cx.emit(HistoryEvent::StatisticsPeriodChanged(p));
+                                    }
                                     cx.notify();
                                 }))
                             })),

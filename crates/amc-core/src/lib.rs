@@ -53,6 +53,19 @@ pub use analytics::{
     VideoEventReport, parse_audio_peak_output, parse_audio_phase_output,
     parse_bitrate_packets_json, parse_video_events_stderr,
 };
+pub use analytics::{
+    AudioChannelLevel, AudioTruePeakResult, BITRATE_WINDOW_CHOICES, BitratePacket,
+    automatic_bitrate_window, bitrate_window_choices,
+};
+pub use analytics::{
+    AnalysisPresentation, AudioChannelPeakInterval, audio_peak_report_json, format_utc_iso8601,
+    loudness_report_json, silence_report_json,
+};
+pub use analytics::{AudioPhaseScope, PhaseScopeAccumulator};
+pub use analytics::{
+    QualityComparison, QualitySourceRange, QualityTiming, VmafModel, canonical_vmaf_model_key,
+    quality_timing_warnings,
+};
 pub use audio_routing::{
     AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, AudioTrackMcaOverride,
     AudioTrackRoute, ChannelDownmix,
@@ -156,6 +169,10 @@ pub use loudness::{
     parse_ssimulacra2_score, parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr,
     suggest_non_silent_trim, summarize_ssimulacra2_scores,
 };
+pub use loudness::{
+    AudioLevelSample, LoudnessReading, downsample_audio_levels, parse_astats_level_log,
+    parse_loudness_readings,
+};
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
     format_edl_timecode, non_overwriting_cuts_edl_path,
@@ -176,6 +193,10 @@ pub use metadata::{
     MediaMetadata, MetadataCompareRow, MetadataDiffRow, Ratio, SubtitleStream, VideoStream,
     format_bitrate, format_bytes, format_duration, format_timecode, pixel_format_has_alpha,
 };
+pub use metadata::{
+    audio_stream_summary, filter_comparison_rows, subtitle_stream_summary, video_stream_summary,
+};
+pub use metadata::language_name;
 pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, TimecodeMode, format_frames_to_timecode,
     is_drop_frame_rate, offset_timecode_by_seconds, parse_timecode_jump, parse_timecode_to_frames,

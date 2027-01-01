@@ -8,9 +8,10 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataMode {
@@ -164,12 +165,15 @@ struct ResolvedTarget<'a> {
     name: String,
     path: Option<PathBuf>,
     meta: &'a MediaMetadata,
+    /// Queue row thumbnail (source files only; outputs show a placeholder).
+    thumbnail: Option<Arc<RenderImage>>,
 }
 
 fn resolve_target_full<'a>(
     target: Option<CompareTarget>,
     items: &[&'a QueueItem],
     fallback_role: &str,
+    thumbnails: &HashMap<QueueItemId, Arc<RenderImage>>,
 ) -> Option<ResolvedTarget<'a>> {
     match target? {
         CompareTarget::QueueItem(id) => {
@@ -179,6 +183,7 @@ fn resolve_target_full<'a>(
                 name: item.file_name(),
                 path: Some(item.source_path.clone()),
                 meta: item.metadata.as_ref()?,
+                thumbnail: thumbnails.get(&id).cloned(),
             })
         }
         CompareTarget::EncodedOutput(id) => {
@@ -195,6 +200,7 @@ fn resolve_target_full<'a>(
                 name,
                 path: item.output_path.clone(),
                 meta: item.output_metadata.as_ref()?,
+                thumbnail: None,
             })
         }
     }
@@ -222,6 +228,7 @@ pub fn render_metadata_viewer(
     state: &MetadataViewState,
     search_input: &Entity<InputState>,
     items: &[&QueueItem],
+    thumbnails: &HashMap<QueueItemId, Arc<RenderImage>>,
     callbacks: MetadataViewerCallbacks,
     cx: &App,
 ) -> impl IntoElement {
@@ -231,7 +238,7 @@ pub fn render_metadata_viewer(
     let mono = cx.theme().mono_font_family.clone();
 
     let targets = available_targets(items);
-    let left_resolved = resolve_target_full(state.left, items, "SOURCE");
+    let left_resolved = resolve_target_full(state.left, items, "SOURCE", thumbnails);
     let compare_targets_raw = state.all_compare_targets();
     let compare_resolved: Vec<ResolvedTarget<'_>> = compare_targets_raw
         .iter()
@@ -246,7 +253,7 @@ pub fn render_metadata_viewer(
             } else {
                 format!("FILE {}", i + 1)
             };
-            resolve_target_full(Some(t), items, &role)
+            resolve_target_full(Some(t), items, &role, thumbnails)
         })
         .collect();
 
@@ -284,18 +291,8 @@ pub fn render_metadata_viewer(
         }
         secs
     };
-    let visible_compare_rows: Vec<&MetadataCompareRow> = all_compare_rows
-        .iter()
-        .filter(|r| !state.diffs_only || r.differs)
-        .filter(|r| {
-            search_q.is_empty()
-                || r.section.to_ascii_lowercase().contains(&search_q)
-                || r.label.to_ascii_lowercase().contains(&search_q)
-                || r.values
-                    .iter()
-                    .any(|v| v.to_ascii_lowercase().contains(&search_q))
-        })
-        .collect();
+    let visible_compare_rows: Vec<&MetadataCompareRow> =
+        amc_core::filter_comparison_rows(&all_compare_rows, &search_q, state.diffs_only);
 
     // Defer expensive JSON / plain-text / HTML / Markdown serialization until a Copy/Export button
     // is actually clicked instead of re-serializing full metadata on every GPUI render() frame.
@@ -523,8 +520,9 @@ pub fn render_metadata_viewer(
                                                 "=".repeat(48)
                                             );
                                             for row in &cmp_rows_txt {
+                                                let marker = if row.is_header { "── " } else { "" };
                                                 diff_text.push_str(&format!(
-                                                    "[{}] {}: {}\n",
+                                                    "[{}] {marker}{}: {}\n",
                                                     row.section,
                                                     row.label,
                                                     row.values.join("  |  ")
@@ -1122,6 +1120,9 @@ fn render_single_metadata(
                 },
             ));
         }
+        if let Some(cs) = v.chroma_subsampling() {
+            rows.push(("Chroma Subsampling", cs.to_string()));
+        }
         if let Some(bd) = v.bit_depth {
             rows.push(("Bit Depth", format!("{bd}-bit")));
         }
@@ -1143,6 +1144,9 @@ fn render_single_metadata(
         if let Some(cr) = &v.color_range {
             rows.push(("Color Range", cr.clone()));
         }
+        if let Some(cl) = &v.chroma_location {
+            rows.push(("Chroma Location", cl.clone()));
+        }
         if let Some(fo) = &v.field_order {
             rows.push(("Field Order", fo.clone()));
         }
@@ -1162,6 +1166,9 @@ fn render_single_metadata(
             if let Some(cll) = &hdr.content_light_level {
                 rows.push(("Content Light Level", cll.clone()));
             }
+        }
+        if v.has_closed_captions {
+            rows.push(("Closed Captions", "Embedded (CEA-608/708)".to_string()));
         }
         if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
             sections.push(section_card(
@@ -1197,7 +1204,7 @@ fn render_single_metadata(
             rows.push(("Bitrate", format_bitrate(br)));
         }
         if let Some(lang) = &a.language {
-            rows.push(("Language", lang.clone()));
+            rows.push(("Language", amc_core::language_name(lang)));
         }
         if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
             sections.push(section_card(
@@ -1215,10 +1222,13 @@ fn render_single_metadata(
         for (i, s) in meta.subtitle_streams.iter().enumerate() {
             let mut desc = s.codec.as_deref().unwrap_or("unknown").to_string();
             if let Some(lang) = s.language.as_deref() {
-                desc.push_str(&format!(" ({lang})"));
+                desc.push_str(&format!(" ({})", amc_core::language_name(lang)));
             }
             if let Some(title) = s.title.as_deref().filter(|t| !t.is_empty()) {
                 desc.push_str(&format!(" — {title}"));
+            }
+            if s.is_hearing_impaired {
+                desc.push_str(" · SDH");
             }
             rows.push((
                 if i == 0 { "Subtitle" } else { "Subtitle +" },
@@ -1670,6 +1680,29 @@ fn render_file_header_card(
         _ => rgb(0xc4b5fd),
     };
     let reveal_path = target.path.clone();
+    // Swift `ComparisonMetadataView.thumbnail(for:)`: the queue thumbnail, else a film or
+    // waveform placeholder.
+    let thumb = match target.thumbnail.clone() {
+        Some(image) => div()
+            .h(px(96.0))
+            .max_w_full()
+            .rounded(design::radius::SM)
+            .overflow_hidden()
+            .child(img(image).h_full().object_fit(ObjectFit::Contain))
+            .into_any_element(),
+        None => div()
+            .w(px(140.0))
+            .h(px(80.0))
+            .rounded(design::radius::SM)
+            .bg(design::c_rgba(0xffffff14))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xl()
+            .text_color(muted)
+            .child(if target.meta.has_video() { "🎞" } else { "🎵" })
+            .into_any_element(),
+    };
 
     div()
         .flex_1()
@@ -1683,6 +1716,7 @@ fn render_file_header_card(
         .flex()
         .flex_col()
         .gap_1()
+        .child(thumb)
         .child(
             div()
                 .flex()
@@ -1776,19 +1810,11 @@ fn render_multi_compare_metadata(
     muted: Hsla,
     mono: SharedString,
 ) -> AnyElement {
-    let diff_count = all_rows.iter().filter(|r| r.differs).count();
-    let visible: Vec<&MetadataCompareRow> = all_rows
-        .iter()
-        .filter(|r| !diffs_only || r.differs)
-        .filter(|r| {
-            query.is_empty()
-                || r.section.to_ascii_lowercase().contains(query)
-                || r.label.to_ascii_lowercase().contains(query)
-                || r.values
-                    .iter()
-                    .any(|v| v.to_ascii_lowercase().contains(query))
-        })
-        .collect();
+    let diff_count = all_rows.iter().filter(|r| r.is_field() && r.differs).count();
+    let field_count = all_rows.iter().filter(|r| r.is_field()).count();
+    let visible: Vec<&MetadataCompareRow> =
+        amc_core::filter_comparison_rows(all_rows, query, diffs_only);
+    let file_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
 
     let size_delta = if targets.len() == 2 {
         match (targets[0].meta.size_bytes, targets[1].meta.size_bytes) {
@@ -1858,9 +1884,8 @@ fn render_multi_compare_metadata(
                         .text_xs()
                         .text_color(muted)
                         .child(format!(
-                            "{diff_count} field(s) differ across {} files ({} total fields)",
+                            "{diff_count} field(s) differ across {} files ({field_count} total fields)",
                             targets.len(),
-                            all_rows.len()
                         )),
                 )
                 .when_some(size_delta, |el, (label, color)| {
@@ -1912,8 +1937,9 @@ fn render_multi_compare_metadata(
         // Collapsible section cards
         .children(grouped.into_iter().enumerate().map(|(sidx, (sec_name, sec_rows))| {
             let is_collapsed = !force_expand && collapsed_sections.contains(&sec_name);
-            let sec_diffs = sec_rows.iter().filter(|r| r.differs).count();
-            let row_count = sec_rows.len();
+            let sec_diffs = sec_rows.iter().filter(|r| r.is_field() && r.differs).count();
+            let row_count = sec_rows.iter().filter(|r| r.is_field()).count();
+            let file_names = file_names.clone();
             let toggle_cb = on_toggle_section.clone();
             let sec_key = sec_name.clone();
             let copy_cb = on_copy_row.clone();
@@ -1984,14 +2010,32 @@ fn render_multi_compare_metadata(
                         }),
                 )
                 .when(!is_collapsed, |el| {
+                    // Stripes restart after each stream header (Swift `rowView` striping).
+                    let mut stripe = 0usize;
                     el.children(sec_rows.into_iter().enumerate().map(|(ridx, row)| {
-                        let cell_bg = if row.differs {
+                        let is_header = row.is_header;
+                        let striped = if is_header {
+                            stripe = 0;
+                            false
+                        } else {
+                            stripe += 1;
+                            stripe % 2 == 1
+                        };
+                        let highlight = row.differs && !is_header;
+                        let cell_bg = if highlight {
                             design::c_rgba(0x3b82f61a)
                         } else {
                             rgba(0x00000000)
                         };
-                        let cell_border = if row.differs {
+                        let cell_border = if highlight {
                             design::c_rgba(0x60a5fa2e)
+                        } else {
+                            rgba(0x00000000)
+                        };
+                        let row_bg = if is_header {
+                            design::c_rgba(0xffffff0f)
+                        } else if striped {
+                            design::c_rgba(0xffffff06)
                         } else {
                             rgba(0x00000000)
                         };
@@ -2002,50 +2046,87 @@ fn render_multi_compare_metadata(
                             row.values.join(" | ")
                         );
                         let copy_row = copy_cb.clone();
+                        let multi = row.values.len() > 1;
                         div()
                             .px_3()
-                            .py(px(5.0))
+                            .pt(px(if is_header { 8.0 } else { 5.0 }))
+                            .pb(px(5.0))
+                            .bg(row_bg)
                             .border_b(design::HAIRLINE)
                             .border_color(design::ring::SUBTLE)
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap_2()
                             .text_xs()
                             .child(
                                 div()
                                     .w(px(155.0))
                                     .flex_shrink_0()
-                                    .truncate()
+                                    .when(is_header, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(render_highlighted_text(
                                         &row.label,
                                         query,
-                                        if row.differs { fg } else { muted },
+                                        if row.differs || is_header { fg } else { muted },
                                     )),
                             )
                             .children(row.values.iter().enumerate().map(|(ci, val)| {
-                                let val_color = if row.differs && ci > 0 {
+                                let val_color = if is_header {
+                                    muted
+                                } else if row.differs && ci > 0 {
                                     Hsla::from(rgb(0xbfdbfe))
                                 } else {
                                     fg
                                 };
+                                let copy_val = copy_cb.clone();
+                                let value_text = val.clone();
+                                let file_label = file_names
+                                    .get(ci)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("File {}", ci + 1));
                                 div()
                                     .flex_1()
                                     .min_w(px(150.0))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(design::radius::XS)
-                                    .bg(cell_bg)
-                                    .border(design::HAIRLINE)
-                                    .border_color(cell_border)
-                                    .font_family(mono.clone())
-                                    .truncate()
-                                    .child(render_highlighted_text(val, query, val_color))
+                                    .flex()
+                                    .items_start()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(design::radius::XS)
+                                            .bg(cell_bg)
+                                            .border(design::HAIRLINE)
+                                            .border_color(cell_border)
+                                            .when(!is_header, |d| d.font_family(mono.clone()))
+                                            .when(is_header, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .child(render_highlighted_text(val, query, val_color)),
+                                    )
+                                    .when(multi && !is_header && val != "—", |d| {
+                                        d.child(
+                                            Button::new(SharedString::from(format!(
+                                                "mc-copy-{sidx}-{ridx}-{ci}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("⧉")
+                                            .tooltip(format!("Copy Value from {file_label}"))
+                                            .on_click(move |_, w, cx| {
+                                                copy_val(value_text.clone(), w, cx)
+                                            }),
+                                        )
+                                    })
                             }))
                             .child(
                                 Button::new(SharedString::from(format!("mc-copy-{sidx}-{ridx}")))
                                     .ghost()
                                     .xsmall()
                                     .label("Copy")
+                                    .tooltip(format!(
+                                        "Copy \"{}\"",
+                                        if row.label.is_empty() { "Value" } else { row.label.as_str() }
+                                    ))
                                     .on_click(move |_, w, cx| {
                                         copy_row(row_copy_text.clone(), w, cx)
                                     }),
@@ -2122,8 +2203,14 @@ fn render_multi_comparison_html(
         .map(|(i, n)| format!("<th>File {}: {}</th>", i + 1, esc(n)))
         .collect();
     let mut tr = String::new();
-    for row in rows.iter().filter(|r| !diffs_only || r.differs) {
-        let cls = if row.differs { " class=\"diff\"" } else { "" };
+    for row in amc_core::filter_comparison_rows(rows, "", diffs_only) {
+        let cls = if row.is_header {
+            " class=\"hdr\""
+        } else if row.differs {
+            " class=\"diff\""
+        } else {
+            ""
+        };
         let tds: String = row
             .values
             .iter()
@@ -2144,7 +2231,7 @@ fn render_multi_comparison_html(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Metadata Comparison</title>\
          <style>@page{{size:A4;margin:14mm;}}body{{background:#111216;color:#e5e7eb;font-family:system-ui,sans-serif;padding:24px}}\
          table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #2b2f3a;padding:8px 10px;text-align:left;font-size:13px}}\
-         th{{background:#181b22}}tr.diff{{background:rgba(59,130,246,0.14)}}\
+         th{{background:#181b22}}tr.diff{{background:rgba(59,130,246,0.14)}}tr.hdr td{{font-weight:600;background:rgba(255,255,255,0.06)}}\
          @media print{{body{{background:#ffffff;color:#0f172a;padding:0;}}th{{background:#f1f5f9;color:#0f172a;}}th,td{{border-color:#cbd5e1;color:#0f172a;}}tr.diff{{background:#dbeafe;}}}}</style>\
          </head><body><h1>Metadata Comparison{filter_note}</h1>\
          <table><thead><tr><th>Field</th>{th_cols}</tr></thead><tbody>\n{tr}</tbody></table></body></html>"
@@ -2166,6 +2253,8 @@ fn render_metadata_comparison_html(
             label: r.label.to_string(),
             values: vec![r.left.clone(), r.right.clone()],
             differs: r.differs,
+            is_header: false,
+            group: None,
         })
         .collect();
     render_multi_comparison_html(

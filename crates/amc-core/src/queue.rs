@@ -268,6 +268,9 @@ pub struct QueueItem {
     /// Per-item preview loop: the trim range, or the whole file when untrimmed. Off by default
     /// (Swift `VideoItem.loopPlayback`).
     pub loop_playback: bool,
+    /// Metrics from the last post-conversion auto-analytics run and the encoded file they
+    /// measured (Swift `VideoItem.analyticsResults`). In memory only.
+    pub analytics_quality: Option<(PathBuf, crate::loudness::VideoQualityMetrics)>,
 }
 
 impl QueueItem {
@@ -319,6 +322,7 @@ impl QueueItem {
             subtitle_status: FollowUpStatus::Idle,
             upload_status: FollowUpStatus::Idle,
             loop_playback: false,
+            analytics_quality: None,
         }
     }
 
@@ -546,6 +550,7 @@ impl QueueItem {
         self.analytics_status = FollowUpStatus::Idle;
         self.subtitle_status = FollowUpStatus::Idle;
         self.upload_status = FollowUpStatus::Idle;
+        self.analytics_quality = None;
     }
 }
 

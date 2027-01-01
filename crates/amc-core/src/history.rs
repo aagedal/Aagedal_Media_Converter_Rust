@@ -237,6 +237,9 @@ pub struct EncodeHistoryEntry {
     /// Full item recipe snapshot so Re-queue restores trim, crop, adjustments, routing & overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<SavedQueueItem>,
+    /// Name of the queue group the item belonged to when it was encoded (Swift `groupName`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 impl EncodeHistoryEntry {
@@ -641,7 +644,16 @@ impl EncodeHistoryStore {
     }
 
     /// Completes a previously started encode, moving it from `in_progress_entries` into `entries`.
-    pub fn complete_encode(&mut self, pending_id: Uuid, final_entry: EncodeHistoryEntry) {
+    /// A missing `group_name` is carried over from the pending entry, because the item may have
+    /// left its group while it was encoding.
+    pub fn complete_encode(&mut self, pending_id: Uuid, mut final_entry: EncodeHistoryEntry) {
+        if final_entry.group_name.is_none() {
+            final_entry.group_name = self
+                .in_progress_entries
+                .iter()
+                .find(|e| e.id == pending_id)
+                .and_then(|e| e.group_name.clone());
+        }
         self.in_progress_entries.retain(|e| e.id != pending_id);
         self.record(final_entry);
     }
@@ -1700,6 +1712,7 @@ mod tests {
             session_id: None,
             source_facts: None,
             recipe: None,
+            group_name: None,
         });
         store.record(EncodeHistoryEntry {
             id: Uuid::new_v4(),
@@ -1722,6 +1735,7 @@ mod tests {
             session_id: None,
             source_facts: None,
             recipe: None,
+            group_name: None,
         });
 
         let stats = store.statistics();
@@ -1799,6 +1813,7 @@ mod tests {
             session_id: None,
             source_facts: None,
             recipe: None,
+            group_name: None,
         };
         let remote_json = serde_json::to_string_pretty(&serde_json::json!({
             "device_id": "remote-mac",
@@ -1832,6 +1847,7 @@ mod tests {
             session_id: None,
             source_facts: None,
             recipe: None,
+            group_name: None,
         });
 
         let (merged, devices) = local_store
@@ -1910,6 +1926,7 @@ mod tests {
                 audio_channels: Some(2),
             }),
             recipe: None,
+            group_name: None,
         });
         store.record(EncodeHistoryEntry {
             id: Uuid::new_v4(),
@@ -1932,6 +1949,7 @@ mod tests {
             session_id: None,
             source_facts: None,
             recipe: None,
+            group_name: None,
         });
 
         let stats_7d = EncodeStatistics::from_entries_filtered(
@@ -1984,6 +2002,7 @@ mod tests {
             session_id: None,
             source_facts: None,
             recipe: None,
+            group_name: None,
         });
         assert_eq!(store.in_progress_entries.len(), 1);
         assert_eq!(pending_id, store.in_progress_entries[0].id);
@@ -2014,5 +2033,65 @@ mod tests {
         let relinked = relink_sibling_paths(&missing, &a);
         assert_eq!(relinked.len(), 2);
         assert_eq!(relinked[1].1, b);
+    }
+
+    #[test]
+    fn group_name_round_trips_and_survives_completion() {
+        let entry = |id: Uuid, group_name: Option<&str>| EncodeHistoryEntry {
+            id,
+            timestamp_utc: 1_760_000_000,
+            source_path: PathBuf::from("/media/clip.mov"),
+            output_path: None,
+            preset_name: "H.264".into(),
+            outcome: EncodeOutcome::Succeeded,
+            input_size_bytes: 1,
+            output_size_bytes: 1,
+            media_duration_secs: None,
+            encode_duration_secs: 1.0,
+            error_message: None,
+            device_id: None,
+            machine_name: None,
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
+            session_id: None,
+            source_facts: None,
+            recipe: None,
+            group_name: group_name.map(str::to_string),
+        };
+
+        // Older history files have no group_name; new ones omit it when unset.
+        let plain = serde_json::to_string(&entry(Uuid::new_v4(), None)).unwrap();
+        assert!(!plain.contains("group_name"));
+        let grouped = entry(Uuid::new_v4(), Some("Interviews"));
+        let back: EncodeHistoryEntry =
+            serde_json::from_str(&serde_json::to_string(&grouped).unwrap()).unwrap();
+        assert_eq!(back.group_name.as_deref(), Some("Interviews"));
+
+        // The item left its group mid-encode: the pending entry's group name is kept.
+        let mut store = EncodeHistoryStore::default();
+        let pending_id = store.begin_encode(entry(Uuid::new_v4(), Some("Interviews")));
+        store.complete_encode(pending_id, entry(Uuid::new_v4(), None));
+        assert_eq!(store.entries.first().unwrap().group_name.as_deref(), Some("Interviews"));
+
+        // A group name on the final entry wins over the pending one.
+        let pending_id = store.begin_encode(entry(Uuid::new_v4(), Some("Old")));
+        store.complete_encode(pending_id, entry(Uuid::new_v4(), Some("New")));
+        assert_eq!(store.entries.first().unwrap().group_name.as_deref(), Some("New"));
+    }
+
+    #[test]
+    fn statistics_period_setting_defaults_to_thirty_days() {
+        let fresh: crate::settings::AppSettings = toml::from_str("").expect("empty TOML parses");
+        assert_eq!(fresh.statistics_period, StatisticsPeriod::Days30);
+        assert_eq!(crate::settings::AppSettings::default().statistics_period, StatisticsPeriod::Days30);
+        let saved = crate::settings::AppSettings {
+            statistics_period: StatisticsPeriod::Year1,
+            ..Default::default()
+        };
+        let back: crate::settings::AppSettings =
+            toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.statistics_period, StatisticsPeriod::Year1);
     }
 }

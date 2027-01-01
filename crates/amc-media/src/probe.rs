@@ -58,6 +58,8 @@ struct FfprobeDisposition {
     forced: i32,
     #[serde(default)]
     attached_pic: i32,
+    #[serde(default)]
+    hearing_impaired: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +102,8 @@ struct FfprobeStream {
     tags: HashMap<String, String>,
     #[serde(default)]
     side_data_list: Vec<FfprobeSideData>,
+    chroma_location: Option<String>,
+    closed_captions: Option<i32>,
 }
 
 pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, ProbeError> {
@@ -550,6 +554,8 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     rotation,
                     hdr: has_hdr_data.then_some(hdr),
                     tags: stream.tags.into_iter().collect::<BTreeMap<_, _>>(),
+                    chroma_location: stream.chroma_location.filter(|c| c != "unspecified"),
+                    has_closed_captions: stream.closed_captions.is_some_and(|c| c != 0),
                 });
             }
             Some("audio") => {
@@ -581,6 +587,7 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     codec: stream.codec_name,
                     is_default,
                     is_forced,
+                    is_hearing_impaired: stream.disposition.as_ref().is_some_and(|d| d.hearing_impaired != 0),
                 });
             }
             Some("data") => {

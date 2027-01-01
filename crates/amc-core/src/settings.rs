@@ -1121,8 +1121,12 @@ pub struct AppSettings {
     /// Maximum sampled frames for SSIMULACRA2 quality analysis (5..500).
     #[serde(default = "default_ssimulacra2_max_frames")]
     pub analytics_ssimulacra2_max_frames: usize,
-    /// Selected VMAF model (`default`, `4k`, `phone`).
-    #[serde(default = "default_vmaf_model")]
+    /// Selected VMAF model as a libvmaf version string (see `VmafModel`); legacy
+    /// `default` / `4k` / `phone` keys are migrated on load.
+    #[serde(
+        default = "default_vmaf_model",
+        deserialize_with = "crate::analytics::deserialize_vmaf_model_key"
+    )]
     pub analytics_vmaf_model: String,
     /// Master enable toggle for output filename processing rules.
     #[serde(default = "crate::default_true")]
@@ -1217,6 +1221,9 @@ pub struct AppSettings {
     /// keeps them when nobody can answer.
     #[serde(default)]
     pub replace_existing_stitch_chapters: bool,
+    /// Last period picked in Encode Statistics (Swift `encodeStatisticsPeriod`, default 30 days).
+    #[serde(default = "default_statistics_period")]
+    pub statistics_period: crate::history::StatisticsPeriod,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1269,7 +1276,11 @@ fn default_ssimulacra2_max_frames() -> usize {
 }
 
 fn default_vmaf_model() -> String {
-    "default".to_string()
+    crate::analytics::VmafModel::default().version().to_string()
+}
+
+fn default_statistics_period() -> crate::history::StatisticsPeriod {
+    crate::history::StatisticsPeriod::Days30
 }
 
 fn default_watch_ledger_retention_days() -> u32 {
@@ -1424,6 +1435,7 @@ impl Default for AppSettings {
             active_shortcut_preset: None,
             trim_waveform_display_gain_db: 0.0,
             replace_existing_stitch_chapters: false,
+            statistics_period: default_statistics_period(),
         }
     }
 }

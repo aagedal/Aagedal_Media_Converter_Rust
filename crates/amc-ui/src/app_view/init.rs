@@ -169,6 +169,7 @@ impl ConverterAppView {
             let mut hv = HistoryView::new(encode_history.clone(), last_session.clone(), window, cx);
             hv.set_preset_options(settings.preset_options.clone());
             hv.set_current_session_id(app_session_id);
+            hv.set_stats_period(settings.statistics_period);
             hv
         });
         settings_view.update(cx, |sv, _| sv.set_history_view(history_view.clone()));
@@ -435,7 +436,11 @@ impl ConverterAppView {
                     let preset_changed =
                         this.settings.default_preset != new_settings.default_preset;
                     let shortcuts_changed = this.settings.shortcuts != new_settings.shortcuts;
+                    // The Statistics period is owned by the History view; the Settings view's
+                    // copy may be stale, so keep the app's value.
+                    let statistics_period = this.settings.statistics_period;
                     this.settings = (**new_settings).clone();
+                    this.settings.statistics_period = statistics_period;
                     if shortcuts_changed {
                         crate::install_app_menus(&this.settings.shortcuts, cx);
                     }
@@ -594,6 +599,7 @@ impl ConverterAppView {
                         session_id: Some(this.app_session_id),
                         source_facts: None,
                         recipe: None,
+                        group_name: None,
                     });
                     let _ = this.encode_history.save();
                     this.sync_history_view(cx);
@@ -728,6 +734,7 @@ impl ConverterAppView {
                                 session_id: Some(this.app_session_id),
                                 source_facts: None,
                                 recipe: None,
+                                group_name: None,
                             });
                             let _ = this.encode_history.save();
                             this.sync_history_view(cx);
@@ -1970,6 +1977,10 @@ impl ConverterAppView {
                 HistoryEvent::Close => {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
+                }
+                HistoryEvent::StatisticsPeriodChanged(period) => {
+                    this.settings.statistics_period = *period;
+                    this.save_settings_safely();
                 }
             }
         });

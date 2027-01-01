@@ -450,11 +450,13 @@ impl ConverterAppView {
 
     /// Runs configured post-conversion quality analytics (`PSNR`/`XPSNR`/`SSIM`/`VMAF`/`SSIMULACRA2`)
     /// comparing `source_path` against `output_path` and optionally writes an HTML sidecar report.
+    /// `source_range` is the encode's trim, so the source is compared from the matching frame.
     pub(super) fn spawn_post_conversion_analytics(
         &mut self,
         item_id: QueueItemId,
         source_path: PathBuf,
         output_path: PathBuf,
+        source_range: Option<amc_core::QualitySourceRange>,
         cx: &mut Context<Self>,
     ) {
         let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
@@ -470,8 +472,8 @@ impl ConverterAppView {
             self.settings.analytics_ssimulacra2_max_frames.clamp(1, 240),
         );
         selection.compare_at_source_res = self.settings.analytics_comparison_use_source_res;
-        selection.vmaf_model = (!self.settings.analytics_vmaf_model.trim().is_empty())
-            .then(|| self.settings.analytics_vmaf_model.clone());
+        selection.vmaf_model = amc_core::VmafModel::from_key(&self.settings.analytics_vmaf_model);
+        selection.source_range = source_range;
         let export_report = post.auto_analytics_export_report;
         let export_format = post.auto_analytics_export_format;
 
@@ -486,6 +488,7 @@ impl ConverterAppView {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_cancel = cancel.clone();
+        let measured_output = output_path.clone();
         std::thread::spawn(move || {
             let res = measure_video_quality_with_selection(
                 &ffmpeg,
@@ -543,7 +546,7 @@ impl ConverterAppView {
                     } else {
                         parts.join(" · ")
                     };
-                    Ok(summary)
+                    Ok((summary, metrics))
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -558,11 +561,24 @@ impl ConverterAppView {
                 match rx.try_recv() {
                     Ok(outcome) => {
                         let _ = this.update(cx, |view, cx| {
+                            let mut keep = None;
                             if let Some(item) = view.find_item_mut(item_id) {
                                 item.analytics_status = match outcome {
-                                    Ok(summary) => FollowUpStatus::Done(summary),
+                                    Ok((summary, metrics)) => {
+                                        // Keep the metrics on the item for the Analytics page.
+                                        item.analytics_quality =
+                                            Some((measured_output.clone(), metrics.clone()));
+                                        keep = Some((item.output_path.clone(), metrics));
+                                        FollowUpStatus::Done(summary)
+                                    }
                                     Err(err) => FollowUpStatus::Failed(err),
                                 };
+                            }
+                            if let Some((item_output, metrics)) = keep {
+                                let measured = measured_output.clone();
+                                view.analytics_view.update(cx, |av, cx| {
+                                    av.receive_auto_quality(item_id, item_output, measured, metrics, cx);
+                                });
                             }
                             view.finish_followup_task(&cancel, cx);
                         });
@@ -1609,6 +1625,7 @@ impl ConverterAppView {
                                     .and_then(|i| i.metadata.as_ref())
                                     .map(EncodeSourceFacts::from_metadata),
                                 recipe: None,
+                                group_name: view.groups.iter().find(|g| g.id == gid).map(|g| g.name.clone()),
                             });
                             if view.settings.history_retention_days > 0 {
                                 view.encode_history.prune_by_retention_days(
@@ -1646,6 +1663,7 @@ impl ConverterAppView {
                                         anchor_id,
                                         first_src.clone(),
                                         path.clone(),
+                                        None,
                                         cx,
                                     );
                                 }
@@ -1757,6 +1775,11 @@ impl ConverterAppView {
                             None
                         };
                         let filename_processing = view.settings.effective_filename_processing();
+                        let history_group_name = view
+                            .groups
+                            .iter()
+                            .find(|g| g.items.iter().any(|i| i.id == next_id))
+                            .map(|g| g.name.clone());
                         let item = view.find_item_mut(next_id)?;
                         if item.custom_counter_value.is_none() {
                             item.custom_counter_value = counter;
@@ -1879,6 +1902,7 @@ impl ConverterAppView {
                                 session_id: Some(view.app_session_id),
                                 source_facts: pending_facts,
                                 recipe: pending_recipe,
+                                group_name: history_group_name,
                             };
                             view.encode_history.begin_encode(pending_hist_entry);
                             let _ = view.encode_history.save();
@@ -2267,6 +2291,11 @@ impl ConverterAppView {
                                     .and_then(|i| i.metadata.as_ref())
                                     .map(EncodeSourceFacts::from_metadata),
                                 recipe: view.find_item(item_id).map(SavedQueueItem::from_queue_item),
+                                group_name: view
+                                    .groups
+                                    .iter()
+                                    .find(|g| g.items.iter().any(|i| i.id == item_id))
+                                    .map(|g| g.name.clone()),
                             },
                         );
                         if view.settings.history_retention_days > 0 {
@@ -2349,10 +2378,14 @@ impl ConverterAppView {
                             }
                         }
                         if eff_auto_analytics {
+                            let source_range = view.find_item(item_id).and_then(|i| {
+                                amc_core::QualitySourceRange::from_trim(i.trim.start, i.trim.end)
+                            });
                             view.spawn_post_conversion_analytics(
                                 item_id,
                                 source_path.clone(),
                                 out_path.clone(),
+                                source_range,
                                 cx,
                             );
                         }

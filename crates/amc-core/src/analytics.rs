@@ -23,6 +23,185 @@ pub struct BitrateAnalysisReport {
     pub total_keyframes: usize,
     pub average_gop_secs: Option<f64>,
     pub buckets: Vec<BitrateBucket>,
+    /// Sum of all packet sizes in bytes.
+    #[serde(default)]
+    pub total_bytes: u64,
+    /// Averaging window the buckets were built with, in seconds.
+    #[serde(default)]
+    pub window_secs: f64,
+    /// Packets in presentation order, relative to the first presented packet. Kept in memory
+    /// so the averaging window can change without rescanning; not exported.
+    #[serde(skip)]
+    pub packets: Vec<BitratePacket>,
+}
+
+/// One demuxed packet (Swift `BitratePacket`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BitratePacket {
+    pub secs: f64,
+    pub bytes: u64,
+    pub keyframe: bool,
+}
+
+/// Averaging windows offered by the bitrate chart (Swift `BitrateTimeline.windowChoices`).
+pub const BITRATE_WINDOW_CHOICES: [f64; 7] = [0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
+
+/// Hard cap on buckets, whatever window is asked for.
+const MAX_BITRATE_BUCKETS: f64 = 20_000.0;
+
+impl BitrateAnalysisReport {
+    /// Builds a report from packets with absolute presentation times. `end_secs` is the latest
+    /// packet end (`pts + duration`) when the demuxer reports durations. Times are rebased to
+    /// the first presented packet, so a trimmed encode starts at zero like its source does.
+    pub fn from_packets(
+        mut packets: Vec<BitratePacket>,
+        end_secs: Option<f64>,
+        window_secs: f64,
+    ) -> Option<Self> {
+        packets.retain(|p| p.secs.is_finite());
+        if packets.is_empty() {
+            return None;
+        }
+        packets.sort_by(|a, b| a.secs.total_cmp(&b.secs));
+        let origin = packets[0].secs;
+        for p in &mut packets {
+            p.secs -= origin;
+        }
+        let last_start = packets.last().map(|p| p.secs).unwrap_or(0.0);
+        let mut duration = end_secs
+            .filter(|e| e.is_finite())
+            .map(|e| e - origin)
+            .unwrap_or(0.0);
+        if duration <= last_start {
+            // Packets without durations: extend by the mean packet interval.
+            duration = last_start
+                + if packets.len() > 1 {
+                    last_start / (packets.len() - 1) as f64
+                } else {
+                    1.0
+                };
+        }
+        let total_bytes = packets.iter().fold(0u64, |acc, p| acc.saturating_add(p.bytes));
+        let keyframe_times: Vec<f64> =
+            packets.iter().filter(|p| p.keyframe).map(|p| p.secs).collect();
+        let average_gop_secs = match (keyframe_times.first(), keyframe_times.last()) {
+            (Some(first), Some(last)) if keyframe_times.len() >= 2 && last > first => {
+                Some((last - first) / (keyframe_times.len() - 1) as f64)
+            }
+            _ => None,
+        };
+        let mut report = Self {
+            duration_secs: duration,
+            average_bps: ((total_bytes as f64 * 8.0) / duration).round() as u64,
+            total_packets: packets.len(),
+            total_keyframes: keyframe_times.len(),
+            average_gop_secs,
+            total_bytes,
+            packets,
+            ..Default::default()
+        };
+        report.set_window(window_secs);
+        Some(report)
+    }
+
+    /// Rebuilds the buckets, peak and lowest window for a new averaging window. Each packet's
+    /// bytes go to the window holding its presentation time; the last window is divided by
+    /// its real length so a short tail is not under-reported (Swift `windows(size:)`).
+    /// Does nothing when the packets are not in memory (e.g. a report loaded from JSON).
+    pub fn set_window(&mut self, window_secs: f64) {
+        if self.packets.is_empty() || self.duration_secs.is_nan() || self.duration_secs <= 0.0 {
+            return;
+        }
+        let duration = self.duration_secs;
+        let mut size = if window_secs.is_finite() && window_secs > 0.0 {
+            window_secs
+        } else {
+            automatic_bitrate_window(duration)
+        };
+        size = size.max(duration / MAX_BITRATE_BUCKETS);
+        let count = ((duration / size).ceil() as usize).max(1);
+        let mut bytes = vec![0u64; count];
+        let mut keys = vec![0u32; count];
+        for p in &self.packets {
+            let idx = ((p.secs / size).floor().max(0.0) as usize).min(count - 1);
+            bytes[idx] = bytes[idx].saturating_add(p.bytes);
+            if p.keyframe {
+                keys[idx] = keys[idx].saturating_add(1);
+            }
+        }
+        self.buckets = (0..count)
+            .filter_map(|i| {
+                let start = i as f64 * size;
+                let length = size.min(duration - start);
+                (length > 0.0).then(|| BitrateBucket {
+                    start_secs: start,
+                    duration_secs: length,
+                    bitrate_bps: ((bytes[i] as f64 * 8.0) / length).round() as u64,
+                    keyframe_count: keys[i],
+                })
+            })
+            .collect();
+        self.max_bps = self.buckets.iter().map(|b| b.bitrate_bps).max().unwrap_or(0);
+        self.min_bps = self.buckets.iter().map(|b| b.bitrate_bps).min().unwrap_or(0);
+        self.window_secs = size;
+    }
+
+    /// Bitrate of the window holding `secs`, or `None` past the end of the stream.
+    pub fn bitrate_at(&self, secs: f64) -> Option<u64> {
+        if !secs.is_finite() || secs < 0.0 || secs >= self.duration_secs {
+            return None;
+        }
+        self.buckets
+            .iter()
+            .rev()
+            .find(|b| b.start_secs <= secs)
+            .map(|b| b.bitrate_bps)
+    }
+
+    /// Mean spacing between keyframes, or "Every frame" for intra-only streams
+    /// (Swift `keyframeIntervalDescription`).
+    pub fn keyframe_interval_label(&self) -> String {
+        if self.total_keyframes < 2 {
+            return "—".to_string();
+        }
+        if self.total_keyframes == self.total_packets {
+            return "Every frame".to_string();
+        }
+        self.average_gop_secs
+            .map(|g| format!("{g:.2} s"))
+            .unwrap_or_else(|| "—".to_string())
+    }
+}
+
+/// The offered windows that keep the chart at or below 4,000 points
+/// (Swift `BitrateTimeline.windowChoices(duration:)`).
+pub fn bitrate_window_choices(duration_secs: f64) -> Vec<f64> {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return BITRATE_WINDOW_CHOICES.to_vec();
+    }
+    let allowed: Vec<f64> = BITRATE_WINDOW_CHOICES
+        .iter()
+        .copied()
+        .filter(|w| duration_secs / w <= 4_000.0)
+        .collect();
+    if allowed.is_empty() {
+        vec![BITRATE_WINDOW_CHOICES[BITRATE_WINDOW_CHOICES.len() - 1]]
+    } else {
+        allowed
+    }
+}
+
+/// The smallest offered window that keeps the chart at or below 1,000 points
+/// (Swift `BitrateTimeline.automaticWindow(duration:)`).
+pub fn automatic_bitrate_window(duration_secs: f64) -> f64 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 1.0;
+    }
+    BITRATE_WINDOW_CHOICES
+        .iter()
+        .copied()
+        .find(|w| duration_secs / w <= 1_000.0)
+        .unwrap_or_else(|| (duration_secs / 1_000.0).ceil())
 }
 
 /// Parses `ffprobe -v error -select_streams v:0 -show_packets -show_entries packet=pts_time,dts_time,size,flags -of json`
@@ -152,6 +331,9 @@ pub fn parse_bitrate_packets_json(
         total_keyframes: keyframe_times.len(),
         average_gop_secs,
         buckets,
+        total_bytes,
+        window_secs: effective_bucket_w,
+        packets: Vec::new(),
     })
 }
 
@@ -196,6 +378,85 @@ pub struct AudioPeakReport {
     /// L/R channel balance delta (`right_rms_dbfs - left_rms_dbfs`, in dB).
     #[serde(default)]
     pub channel_balance_db: Option<f64>,
+    /// Whole-track peak and RMS per channel (Swift "Channel levels").
+    #[serde(default)]
+    pub channels: Vec<AudioChannelLevel>,
+    /// Loudest minus quietest channel RMS, in dB; `None` for one channel or all-silent audio
+    /// (Swift `imbalanceDB`, "maximum_minus_minimum_channel_rms").
+    #[serde(default)]
+    pub imbalance_db: Option<f64>,
+    /// Sample rate of the analyzed audio, read from the window timestamps.
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    /// Estimated true peaks from a 4× oversampled pass, when requested.
+    #[serde(default)]
+    pub true_peak: Option<AudioTruePeakResult>,
+    /// Windows at or above the threshold, per channel, merged when adjacent (Swift
+    /// `AudioPeakAnalysisResult.intervals`).
+    #[serde(default)]
+    pub channel_intervals: Vec<AudioChannelPeakInterval>,
+    /// End of the last analysis window, in seconds.
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    /// Samples per analysis window (per channel).
+    #[serde(default)]
+    pub window_samples: Option<usize>,
+}
+
+/// A run of analysis windows where one channel's peak met the threshold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioChannelPeakInterval {
+    /// 1-based channel number in the analyzed program.
+    pub channel: usize,
+    pub start_secs: f64,
+    /// End of the last window in the run.
+    pub end_secs: f64,
+    pub peak_dbfs: f64,
+}
+
+/// Whole-track levels of one channel (Swift `AudioPeakAnalysisResult.channels`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioChannelLevel {
+    /// 1-based channel number in the analyzed program.
+    pub channel: usize,
+    /// Highest window sample peak.
+    pub peak_dbfs: f64,
+    /// Energy mean of the windowed RMS levels.
+    pub rms_dbfs: f64,
+}
+
+/// Estimated true peaks from a 4× oversampled pass (Swift `AudioTruePeakResult`). Not a
+/// certified BS.1770 true-peak meter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioTruePeakResult {
+    pub threshold_dbtp: f64,
+    pub max_dbtp: f64,
+    pub measurement_sample_rate: u32,
+    /// Per channel, in channel order.
+    pub channel_peaks_dbtp: Vec<f64>,
+    /// Windows at or above the threshold, merged into intervals.
+    pub intervals: Vec<AudioPeakInterval>,
+    /// Per-channel runs at or above the threshold (peaks in dBTP).
+    #[serde(default)]
+    pub channel_intervals: Vec<AudioChannelPeakInterval>,
+    /// Source samples per analysis window.
+    #[serde(default)]
+    pub window_source_samples: Option<usize>,
+}
+
+impl AudioTruePeakResult {
+    /// Builds the result from the oversampled pass, parsed with the dBTP threshold.
+    pub fn from_oversampled(report: &AudioPeakReport, threshold_dbtp: f64, measurement_sample_rate: u32) -> Self {
+        Self {
+            threshold_dbtp,
+            max_dbtp: report.max_peak_dbfs,
+            measurement_sample_rate,
+            channel_peaks_dbtp: report.channels.iter().map(|c| c.peak_dbfs).collect(),
+            intervals: report.clipped_intervals.clone(),
+            channel_intervals: report.channel_intervals.clone(),
+            window_source_samples: report.window_samples.map(|n| n / 4),
+        }
+    }
 }
 
 /// Parses FFmpeg `astats=metadata=1:reset=1,ametadata=print:file=-` output lines into peak/RMS samples,
@@ -209,6 +470,10 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
     let mut ch1_rms_cnt = 0usize;
     let mut ch2_rms_sum = 0.0f64;
     let mut ch2_rms_cnt = 0usize;
+    // Per channel: (max window peak, sum of window RMS energy, window count).
+    let mut per_channel: std::collections::BTreeMap<usize, (f64, f64, usize)> = Default::default();
+    let mut sample_rate: Option<u32> = None;
+    let mut windows: Vec<PeakWindow> = Vec::new();
 
     let flush = |time: &mut Option<f64>,
                  peak: &mut Option<f64>,
@@ -227,10 +492,44 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
 
     for raw in output.lines() {
         let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("lavfi.astats.")
+            && let Some((chan, stat)) = rest.split_once('.')
+            && let Ok(chan) = chan.parse::<usize>()
+        {
+            let entry = per_channel.entry(chan).or_insert((f64::NEG_INFINITY, 0.0, 0));
+            if let Some(val) = stat.strip_prefix("Peak_level=").and_then(parse_db_value) {
+                entry.0 = entry.0.max(val);
+                if let Some(w) = windows.last_mut() {
+                    w.2.push((chan, val));
+                }
+            } else if let Some(val) = stat.strip_prefix("RMS_level=").and_then(parse_db_value) {
+                entry.1 += 10f64.powf(val / 10.0);
+                entry.2 += 1;
+            }
+        }
         if let Some(rest) = line.split("pts_time:").nth(1) {
             flush(&mut cur_time, &mut cur_peak, &mut cur_rms, &mut samples);
             let tok = rest.split_whitespace().next().unwrap_or("");
             cur_time = tok.parse::<f64>().ok();
+            if let Some(t) = cur_time {
+                windows.push((t, None, Vec::new()));
+            }
+            // Audio frame timestamps count samples, so pts / pts_time is the sample rate.
+            if sample_rate.is_none()
+                && let Some(t) = cur_time.filter(|t| *t > 0.0)
+                && let Some(pts) = line
+                    .split("pts:")
+                    .nth(1)
+                    .and_then(|r| r.split_whitespace().next())
+                    .and_then(|p| p.parse::<f64>().ok())
+            {
+                let rate = (pts / t).round();
+                sample_rate = (1.0..=1_000_000.0).contains(&rate).then_some(rate as u32);
+            }
+        } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.Number_of_samples=") {
+            if let Some(w) = windows.last_mut() {
+                w.1 = val.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
+            }
         } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.Peak_level=") {
             cur_peak = parse_db_value(val);
         } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.RMS_level=") {
@@ -298,6 +597,26 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
         (Some(l), Some(r)) => Some(r - l),
         _ => None,
     };
+    let channels: Vec<AudioChannelLevel> = per_channel
+        .into_iter()
+        .map(|(channel, (peak, energy, count))| AudioChannelLevel {
+            channel,
+            peak_dbfs: if peak.is_finite() { peak } else { -120.0 },
+            rms_dbfs: if count > 0 && energy > 0.0 {
+                (10.0 * (energy / count as f64).log10()).max(-120.0)
+            } else {
+                -120.0
+            },
+        })
+        .collect();
+    let (channel_intervals, duration_secs) =
+        channel_peak_intervals(&windows, sample_rate, clip_threshold_dbfs);
+    let window_samples = windows.first().and_then(|w| w.1).map(|n| n.round() as usize);
+    let imbalance_db = (channels.len() >= 2 && channels.iter().any(|c| c.rms_dbfs > -119.9)).then(|| {
+        let max = channels.iter().map(|c| c.rms_dbfs).fold(f64::NEG_INFINITY, f64::max);
+        let min = channels.iter().map(|c| c.rms_dbfs).fold(f64::INFINITY, f64::min);
+        max - min
+    });
 
     Some(AudioPeakReport {
         max_peak_dbfs,
@@ -309,7 +628,59 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
         left_rms_dbfs,
         right_rms_dbfs,
         channel_balance_db,
+        channels,
+        imbalance_db,
+        sample_rate,
+        true_peak: None,
+        channel_intervals,
+        duration_secs,
+        window_samples,
     })
+}
+
+/// One astats window: start time, samples per channel, and (channel, peak) readings.
+type PeakWindow = (f64, Option<f64>, Vec<(usize, f64)>);
+
+/// Merges per-channel windows at or above `threshold` into runs. A window ends at its start
+/// plus its sample count over the rate, or at the next window's start when either is
+/// unknown. Returns the runs (by start, then channel) and the end of the last window.
+fn channel_peak_intervals(
+    windows: &[PeakWindow],
+    sample_rate: Option<u32>,
+    threshold: f64,
+) -> (Vec<AudioChannelPeakInterval>, Option<f64>) {
+    let ends: Vec<f64> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, (start, samples, _))| match (samples, sample_rate) {
+            (Some(n), Some(rate)) if rate > 0 => start + n / f64::from(rate),
+            _ => windows.get(i + 1).map_or(*start, |next| next.0),
+        })
+        .collect();
+    let mut done = Vec::new();
+    let mut open: std::collections::BTreeMap<usize, AudioChannelPeakInterval> = Default::default();
+    for ((start, _, peaks), &end) in windows.iter().zip(&ends) {
+        for &(channel, peak) in peaks {
+            if peak < threshold {
+                done.extend(open.remove(&channel));
+                continue;
+            }
+            match open.get_mut(&channel) {
+                // Adjacent within 1 ms of container rounding: extend the run.
+                Some(run) if (start - run.end_secs).abs() <= 0.001 => {
+                    run.end_secs = end;
+                    run.peak_dbfs = run.peak_dbfs.max(peak);
+                }
+                _ => {
+                    let run = AudioChannelPeakInterval { channel, start_secs: *start, end_secs: end, peak_dbfs: peak };
+                    done.extend(open.insert(channel, run));
+                }
+            }
+        }
+    }
+    done.extend(open.into_values());
+    done.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs).then(a.channel.cmp(&b.channel)));
+    (done, ends.last().copied())
 }
 
 /// Stereo phase correlation interval where phase dropped below threshold (Swift `AudioPhaseAnalysisService.swift`).
@@ -345,6 +716,91 @@ pub struct AudioPhaseReport {
     /// True when `mono_folddown_db` was measured directly via FFmpeg mono-sum instead of estimated.
     #[serde(default)]
     pub mono_folddown_measured: bool,
+    /// Whole-source mid/side sample density, when the sample pass ran.
+    #[serde(default)]
+    pub scope: Option<AudioPhaseScope>,
+}
+
+/// Whole-source phase scope (Swift `AudioPhaseScope`): a `dimension`² grid, row-major with
+/// rows along mid = (L+R)/2 and columns along side = (L-R)/2, both on fixed ±1 full-scale
+/// axes. Samples outside the grid are clamped to its edge and counted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioPhaseScope {
+    pub dimension: usize,
+    pub bins: Vec<u64>,
+    pub clipped_samples: u64,
+}
+
+/// Accumulates stereo samples into the phase scope and the energy sums for the mono
+/// fold-down change (Swift `AudioPhaseSampleCollector`).
+#[derive(Debug, Clone)]
+pub struct PhaseScopeAccumulator {
+    bins: Vec<u64>,
+    clipped: u64,
+    count: u64,
+    left: f64,
+    right: f64,
+    mid: f64,
+}
+
+impl Default for PhaseScopeAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhaseScopeAccumulator {
+    pub const DIMENSION: usize = 33;
+
+    pub fn new() -> Self {
+        Self { bins: vec![0; Self::DIMENSION * Self::DIMENSION], clipped: 0, count: 0, left: 0.0, right: 0.0, mid: 0.0 }
+    }
+
+    pub fn push(&mut self, l: f64, r: f64) {
+        if !l.is_finite() || !r.is_finite() {
+            return;
+        }
+        let m = l / 2.0 + r / 2.0;
+        let side = l / 2.0 - r / 2.0;
+        let half = (Self::DIMENSION - 1) as f64 / 2.0;
+        let cell = |v: f64| ((v.clamp(-1.0, 1.0) + 1.0) * half).round() as usize;
+        self.bins[cell(m) * Self::DIMENSION + cell(side)] += 1;
+        if m.abs() > 1.0 || side.abs() > 1.0 {
+            self.clipped += 1;
+        }
+        self.left += l * l;
+        self.right += r * r;
+        self.mid += m * m;
+        self.count += 1;
+    }
+
+    /// Consumes whole interleaved little-endian f32 stereo frames and returns the bytes used
+    /// (a multiple of 8); keep the rest for the next chunk.
+    pub fn push_f32le_stereo(&mut self, bytes: &[u8]) -> usize {
+        let (frames, _) = bytes.as_chunks::<8>();
+        for frame in frames {
+            let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            self.push(f64::from(l), f64::from(r));
+        }
+        frames.len() * 8
+    }
+
+    pub fn sample_count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn scope(&self) -> AudioPhaseScope {
+        AudioPhaseScope { dimension: Self::DIMENSION, bins: self.bins.clone(), clipped_samples: self.clipped }
+    }
+
+    /// Mono fold-down energy relative to the mean channel energy, in dB (Swift
+    /// `monoFoldDownDeltaDB`). `None` when both channels are silent; negative infinity when
+    /// non-silent channels cancel exactly.
+    pub fn mono_folddown_db(&self) -> Option<f64> {
+        let reference = self.left / 2.0 + self.right / 2.0;
+        (reference > 0.0).then(|| if self.mid == 0.0 { f64::NEG_INFINITY } else { 10.0 * (self.mid / reference).log10() })
+    }
 }
 
 impl AudioPhaseReport {
@@ -456,6 +912,7 @@ pub fn parse_audio_phase_output(output: &str, warn_threshold: f64) -> Option<Aud
         samples,
         mono_folddown_db: Some(estimated_folddown),
         mono_folddown_measured: false,
+        scope: None,
     })
 }
 
@@ -517,6 +974,18 @@ pub struct VideoEventReport {
     pub pixel_threshold: f64,
     #[serde(default = "default_scene_threshold")]
     pub scene_threshold: f64,
+    /// Source video frame rate, when the analyzer could read it.
+    #[serde(default)]
+    pub frame_rate: Option<f64>,
+    /// Source start timecode; event timecodes and EDLs are offset by it (Swift
+    /// `StitchMarkerMedia.timecode`).
+    #[serde(default)]
+    pub start_timecode: Option<String>,
+    /// JPEG thumbnail per scene cut, in scene-cut order, when the analyzer made them
+    /// (Swift `SceneCutAnalysisOutput.thumbnails`). In memory only; empty if the count
+    /// didn't match the detected cuts.
+    #[serde(skip)]
+    pub scene_cut_thumbnails: Vec<Vec<u8>>,
 }
 
 impl Default for VideoEventReport {
@@ -527,13 +996,42 @@ impl Default for VideoEventReport {
             picture_black_ratio: default_picture_black_ratio(),
             pixel_threshold: default_pixel_threshold(),
             scene_threshold: default_scene_threshold(),
+            frame_rate: None,
+            start_timecode: None,
+            scene_cut_thumbnails: Vec::new(),
         }
     }
+}
+
+/// Source timecode at `secs` into a file whose first frame is `start_timecode`
+/// (Swift `StitchMarkerExport.sourceTimecode`). `None` when the timecode or rate is unusable.
+pub fn source_timecode_at(start_timecode: Option<&str>, secs: f64, fps: f64) -> Option<String> {
+    let tc = start_timecode?.trim();
+    if !fps.is_finite() || !(1.0..=240.0).contains(&fps) || !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    crate::metadata_edit::validate_timecode_with_fps(tc, Some(fps)).ok()?;
+    crate::metadata_edit::offset_timecode_by_seconds(tc, secs, fps)
 }
 
 impl VideoEventReport {
     pub fn count_kind(&self, kind: VideoEventKind) -> usize {
         self.events.iter().filter(|e| e.kind == kind).count()
+    }
+
+    /// The analyzed source's frame rate, or `fallback` when it wasn't read.
+    pub fn effective_fps(&self, fallback: f64) -> f64 {
+        self.frame_rate
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(fallback)
+    }
+
+    /// Source timecode for `secs` (start timecode + offset), falling back to a timecode
+    /// counted from `00:00:00:00` when the source has no start timecode.
+    pub fn display_timecode(&self, secs: f64, fallback_fps: f64) -> String {
+        let fps = self.effective_fps(fallback_fps);
+        source_timecode_at(self.start_timecode.as_deref(), secs, fps)
+            .unwrap_or_else(|| format_timecode(secs, fps))
     }
 
     /// Exports detected video events as a DaVinci Resolve / NLE CSV marker sheet.
@@ -556,7 +1054,7 @@ impl VideoEventReport {
                 ev.start_secs,
                 end_str,
                 ev.duration_secs(),
-                format_timecode(ev.start_secs, rate),
+                self.display_timecode(ev.start_secs, rate),
                 score_str,
             ));
         }
@@ -668,14 +1166,42 @@ impl VideoEventReport {
             ));
         }
 
-        let drop = crate::metadata_edit::is_drop_frame_rate(rate);
+        // Record times start at the source's start timecode (Swift `resolveEDL`), so markers
+        // land on the clip in an NLE timeline that uses source timecode.
+        let start_tc = self.start_timecode.as_deref().map(str::trim).filter(|tc| {
+            crate::metadata_edit::validate_timecode_with_fps(tc, Some(rate)).is_ok()
+        });
+        let drop = match start_tc {
+            Some(tc) => tc.contains(';') && crate::metadata_edit::is_drop_frame_rate(rate),
+            None => crate::metadata_edit::is_drop_frame_rate(rate),
+        };
+        let start_frame = start_tc
+            .and_then(|tc| crate::metadata_edit::parse_timecode_to_frames(tc, rate))
+            .unwrap_or(0);
+        let nominal = rate.round().max(1.0) as i64;
+        let dropped_per_minute = if !drop {
+            0
+        } else if rate > 45.0 {
+            4
+        } else {
+            2
+        };
+        let frames_per_day = nominal * 86_400 - dropped_per_minute * 1_296;
         let fcm = if drop { "DROP FRAME" } else { "NON-DROP FRAME" };
         let safe_title = crate::marker_export::sanitize_edl_label(title);
         let mut out = format!("TITLE: {safe_title}\r\nFCM: {fcm}\r\n\r\n");
         for (idx, m) in coalesced.iter().enumerate() {
-            let tc_in = crate::marker_export::format_edl_timecode(m.start_secs, rate);
-            let tc_out = crate::marker_export::format_edl_timecode(m.end_secs, rate);
             let duration_frames = (((m.end_secs - m.start_secs) * rate).round() as i64).max(1);
+            let frame_in = start_frame + m.frame;
+            let frame_out = frame_in + duration_frames;
+            if frame_out >= frames_per_day {
+                return Err(
+                    "CMX 3600 EDL cannot represent events crossing the 24-hour timecode boundary."
+                        .to_string(),
+                );
+            }
+            let tc_in = crate::metadata_edit::format_frames_to_timecode(frame_in, rate, drop);
+            let tc_out = crate::metadata_edit::format_frames_to_timecode(frame_out, rate, drop);
             out.push_str(&format!(
                 "{:03}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}\r\n",
                 idx + 1
@@ -962,7 +1488,14 @@ impl CombinedAnalyticsReport {
                 }
                 md.push('\n');
             }
-            md.push_str(&format!("- Verdict: {}\n\n", q.quality_verdict()));
+            md.push_str(&format!("- Verdict: {}\n", q.quality_verdict()));
+            if let Some(c) = &q.comparison {
+                md.push_str(&format!("- Comparison: {}\n", c.summary()));
+                for w in &c.warnings {
+                    md.push_str(&format!("- Warning: {w}\n"));
+                }
+            }
+            md.push('\n');
         }
         md
     }
@@ -1040,7 +1573,20 @@ impl CombinedAnalyticsReport {
                 .filter_map(|s| s.vmaf.or(s.ssim.map(|x| x * 100.0)).or(s.psnr))
                 .collect();
             let q_chart = svg_sparkline(&q_vals, "#22c55e", "rgba(34,197,94,0.18)");
-            sections.push_str(&format!("<section><h2>Video Quality Metrics</h2><div class=\"grid\">{cards}</div>{q_chart}</section>"));
+            let mut q_notes = String::new();
+            if let Some(c) = &q.comparison {
+                q_notes.push_str(&format!(
+                    "<p style=\"color:#64748b;font-size:.85rem;\">{}</p>",
+                    esc(&c.summary())
+                ));
+                for w in &c.warnings {
+                    q_notes.push_str(&format!(
+                        "<p style=\"color:#d97706;font-size:.85rem;\">⚠ {}</p>",
+                        esc(w)
+                    ));
+                }
+            }
+            sections.push_str(&format!("<section><h2>Video Quality Metrics</h2><div class=\"grid\">{cards}</div>{q_notes}{q_chart}</section>"));
         }
 
         if let Some(l) = &self.loudness {
@@ -1208,6 +1754,327 @@ impl CombinedAnalyticsReport {
     }
 }
 
+/// VMAF model variants built into the bundled libvmaf 3.2.1 (`-Dbuilt_in_models=true`)
+/// (Swift `VMAFModel`). The serialized form is the libvmaf `version=` string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum VmafModel {
+    #[default]
+    #[serde(rename = "vmaf_v1.0.16_3d0h")]
+    V1_0_16,
+    #[serde(rename = "vmaf_v1.0.16_5d0h")]
+    V1_0_16Phone,
+    #[serde(rename = "vmaf_v1.0.16_1d5h_2160")]
+    V1_0_16Uhd,
+    #[serde(rename = "vmaf_v1.0.16_hfr_3d0h")]
+    V1_0_16Hfr,
+    #[serde(rename = "vmaf_v1.0.16_hfr_5d0h")]
+    V1_0_16PhoneHfr,
+    #[serde(rename = "vmaf_v1.0.16_hfr_1d5h_2160")]
+    V1_0_16UhdHfr,
+    #[serde(rename = "vmaf_v0.6.1")]
+    V0_6_1,
+    #[serde(rename = "vmaf_v0.6.1neg")]
+    V0_6_1Neg,
+    #[serde(rename = "vmaf_4k_v0.6.1")]
+    Uhd4kV0_6_1,
+}
+
+impl VmafModel {
+    /// Picker order (matches Swift `VMAFModel.allCases`).
+    pub const ALL: [Self; 9] = [
+        Self::V1_0_16,
+        Self::V1_0_16Phone,
+        Self::V1_0_16Uhd,
+        Self::V1_0_16Hfr,
+        Self::V1_0_16PhoneHfr,
+        Self::V1_0_16UhdHfr,
+        Self::V0_6_1,
+        Self::V0_6_1Neg,
+        Self::Uhd4kV0_6_1,
+    ];
+
+    /// libvmaf built-in model `version=` string; also the persisted settings key.
+    pub fn version(self) -> &'static str {
+        match self {
+            Self::V1_0_16 => "vmaf_v1.0.16_3d0h",
+            Self::V1_0_16Phone => "vmaf_v1.0.16_5d0h",
+            Self::V1_0_16Uhd => "vmaf_v1.0.16_1d5h_2160",
+            Self::V1_0_16Hfr => "vmaf_v1.0.16_hfr_3d0h",
+            Self::V1_0_16PhoneHfr => "vmaf_v1.0.16_hfr_5d0h",
+            Self::V1_0_16UhdHfr => "vmaf_v1.0.16_hfr_1d5h_2160",
+            Self::V0_6_1 => "vmaf_v0.6.1",
+            Self::V0_6_1Neg => "vmaf_v0.6.1neg",
+            Self::Uhd4kV0_6_1 => "vmaf_4k_v0.6.1",
+        }
+    }
+
+    /// Parses a persisted settings key. Accepts libvmaf version strings and the legacy
+    /// Rust keys (`default`, `4k`, `phone`); anything unknown falls back to the default model.
+    pub fn from_key(key: &str) -> Self {
+        let key = key.trim();
+        if let Some(model) = Self::ALL.iter().copied().find(|m| m.version().eq_ignore_ascii_case(key)) {
+            return model;
+        }
+        match key.to_ascii_lowercase().as_str() {
+            "4k" | "uhd" | "2160p" => Self::V1_0_16Uhd,
+            "phone" | "mobile" => Self::V1_0_16Phone,
+            "neg" => Self::V0_6_1Neg,
+            _ => Self::default(),
+        }
+    }
+
+    /// v1 models add CAMBI banding and chroma features; Swift promotes both inputs to
+    /// 10-bit before scaling and passes the encoded bit depth to CAMBI.
+    pub fn uses_v1_features(self) -> bool {
+        !matches!(self, Self::V0_6_1 | Self::V0_6_1Neg | Self::Uhd4kV0_6_1)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::V1_0_16 => "VMAF v1.0.16 (Default)",
+            Self::V1_0_16Phone => "VMAF v1.0.16 (Phone)",
+            Self::V1_0_16Uhd => "VMAF v1.0.16 (4K)",
+            Self::V1_0_16Hfr => "VMAF v1.0.16 (50/60 fps)",
+            Self::V1_0_16PhoneHfr => "VMAF v1.0.16 (Phone, 50/60 fps)",
+            Self::V1_0_16UhdHfr => "VMAF v1.0.16 (4K, 50/60 fps)",
+            Self::V0_6_1 => "VMAF v0.6.1 (Legacy)",
+            Self::V0_6_1Neg => "VMAF v0.6.1neg (No Enhancement Gain)",
+            Self::Uhd4kV0_6_1 => "VMAF 4K v0.6.1 (4K content)",
+        }
+    }
+
+    /// Compact picker label.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::V1_0_16 => "v1 Default",
+            Self::V1_0_16Phone => "v1 Phone",
+            Self::V1_0_16Uhd => "v1 4K",
+            Self::V1_0_16Hfr => "v1 50/60",
+            Self::V1_0_16PhoneHfr => "v1 Phone 50/60",
+            Self::V1_0_16UhdHfr => "v1 4K 50/60",
+            Self::V0_6_1 => "v0.6.1",
+            Self::V0_6_1Neg => "v0.6.1 NEG",
+            Self::Uhd4kV0_6_1 => "4K v0.6.1",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::V1_0_16 | Self::V1_0_16Hfr => {
+                "VMAF v1 for 1080p viewing at three screen heights. Includes banding and chroma assessment. Choose the 50/60 fps variant for high-frame-rate video."
+            }
+            Self::V1_0_16Phone | Self::V1_0_16PhoneHfr => {
+                "VMAF v1 for phone viewing at five screen heights. Choose the 50/60 fps variant for high-frame-rate video."
+            }
+            Self::V1_0_16Uhd | Self::V1_0_16UhdHfr => {
+                "VMAF v1 for 4K viewing at 1.5 screen heights, with scores from 0 to 100. Choose the 50/60 fps variant for high-frame-rate video."
+            }
+            Self::V0_6_1 => "Previous-generation VMAF model. Retained for comparison with earlier scores.",
+            Self::V0_6_1Neg => "Penalizes enhancement artifacts. Use when encoder may sharpen or upscale.",
+            Self::Uhd4kV0_6_1 => "Optimized for 4K/UHD content. Use for high-resolution videos.",
+        }
+    }
+
+    /// Models to try, in order, when `self` is missing from the FFmpeg build's libvmaf
+    /// (older libvmaf releases ship only the v0.6.x models).
+    pub fn fallback_chain(self) -> Vec<Self> {
+        let mut chain = vec![self];
+        if matches!(self, Self::V1_0_16Uhd | Self::V1_0_16UhdHfr) {
+            chain.push(Self::Uhd4kV0_6_1);
+        }
+        if self != Self::V0_6_1 {
+            chain.push(Self::V0_6_1);
+        }
+        chain
+    }
+}
+
+/// Normalizes a persisted VMAF model key to its libvmaf version string, migrating the legacy
+/// `default` / `4k` / `phone` keys.
+pub fn canonical_vmaf_model_key(key: &str) -> String {
+    VmafModel::from_key(key).version().to_string()
+}
+
+/// Serde `deserialize_with` helper migrating legacy VMAF model keys on load.
+pub fn deserialize_vmaf_model_key<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(canonical_vmaf_model_key(&raw))
+}
+
+/// The source interval an output was encoded from (Swift `AnalyticsSourceRange`). Quality
+/// comparisons seek the source to `start` and stop at `end`, so trimmed encodes are scored
+/// against the matching source frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualitySourceRange {
+    pub start: f64,
+    #[serde(default)]
+    pub end: Option<f64>,
+}
+
+impl QualitySourceRange {
+    /// Builds a range from a queue item's trim points; `None` when the encode is untrimmed.
+    pub fn from_trim(start: Option<f64>, end: Option<f64>) -> Option<Self> {
+        let start = start.filter(|s| s.is_finite() && *s > 0.0005).unwrap_or(0.0);
+        let end = end.filter(|e| e.is_finite() && *e > start + 0.0005);
+        (start > 0.0 || end.is_some()).then_some(Self { start, end })
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        self.end.map(|e| e - self.start)
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.start <= 0.0 && self.end.is_none()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.start.is_finite()
+            && self.start >= 0.0
+            && self.end.is_none_or(|e| e.is_finite() && e > self.start)
+    }
+
+    /// FFmpeg input options placed before the source `-i`.
+    pub fn input_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.start > 0.0 {
+            args.push("-ss".to_string());
+            args.push(format!("{:.6}", self.start));
+        }
+        if let Some(d) = self.duration() {
+            args.push("-t".to_string());
+            args.push(format!("{d:.6}"));
+        }
+        args
+    }
+}
+
+/// Timing metadata for one side of a quality comparison (Swift `AnalyticsTiming`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualityTiming {
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub frame_rate: Option<f64>,
+    #[serde(default)]
+    pub frame_count: Option<u64>,
+}
+
+/// How a quality comparison was set up (Swift `AnalyticsComparison`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualityComparison {
+    /// `true`: encoded scaled to source resolution; `false`: source scaled to encoded resolution.
+    pub compare_at_source_res: bool,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    pub source_range: QualitySourceRange,
+    /// libvmaf model actually used (after any fallback).
+    #[serde(default)]
+    pub vmaf_model: Option<VmafModel>,
+    #[serde(default)]
+    pub source_timing: Option<QualityTiming>,
+    #[serde(default)]
+    pub encoded_timing: Option<QualityTiming>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl QualityComparison {
+    /// One-line description in the style of Swift `AnalyticsComparison.summary`.
+    pub fn summary(&self) -> String {
+        let mut text = if self.compare_at_source_res {
+            "Source resolution".to_string()
+        } else {
+            "Encoded resolution".to_string()
+        };
+        if let (Some(w), Some(h)) = (self.width, self.height) {
+            text.push_str(&format!(" ({w} × {h})"));
+        }
+        text.push_str(" • bicubic • source start ");
+        text.push_str(&format_seconds_compact(self.source_range.start));
+        if let Some(end) = self.source_range.end {
+            text.push_str(", end ");
+            text.push_str(&format_seconds_compact(end));
+        }
+        if let Some(model) = self.vmaf_model {
+            text.push_str(" • ");
+            text.push_str(model.version());
+            if model.uses_v1_features() {
+                text.push_str(" (YUV 4:2:0 10-bit before scaling)");
+            }
+        }
+        text
+    }
+}
+
+fn format_seconds_compact(secs: f64) -> String {
+    let s = format!("{secs:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}s")
+}
+
+/// Port of Swift `AnalyticsComparison.timingWarnings`: flags duration, frame-rate and
+/// frame-count mismatches between the source interval and the encoded file.
+pub fn quality_timing_warnings(
+    source: Option<&QualityTiming>,
+    encoded: Option<&QualityTiming>,
+    range: &QualitySourceRange,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let source_duration = source
+        .and_then(|s| s.duration)
+        .map(|d| (d - range.start).max(0.0));
+    let expected = range.duration().or(source_duration);
+    let rate = encoded
+        .and_then(|e| e.frame_rate)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .unwrap_or(24.0);
+    let tolerance = (1.0 / rate).max(0.05);
+    if let (Some(expected), Some(actual)) = (expected, encoded.and_then(|e| e.duration))
+        && (expected - actual).abs() > tolerance
+    {
+        warnings.push(
+            "Source interval and encoded duration differ; only overlapping video is compared."
+                .to_string(),
+        );
+    }
+    if let (Some(a), Some(b)) = (
+        source.and_then(|s| s.frame_rate),
+        encoded.and_then(|e| e.frame_rate),
+    ) && (a - b).abs() > 0.01
+    {
+        warnings.push(
+            "Frame rates differ; timestamp matching may repeat or drop frames.".to_string(),
+        );
+    }
+    if range.is_full()
+        && let (Some(a), Some(b)) = (
+            source.and_then(|s| s.frame_count),
+            encoded.and_then(|e| e.frame_count),
+        )
+        && a != b
+    {
+        warnings.push(format!(
+            "Source and encoded frame counts differ ({a} versus {b})."
+        ));
+    }
+    let incomplete = source.and_then(|s| s.duration).is_none()
+        || encoded.and_then(|e| e.duration).is_none()
+        || source.and_then(|s| s.frame_rate).is_none()
+        || encoded.and_then(|e| e.frame_rate).is_none();
+    if incomplete {
+        warnings.push(
+            "Timing metadata is incomplete; frame alignment could not be fully checked."
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 fn parse_db_value(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("-inf") || s.eq_ignore_ascii_case("inf") {
@@ -1224,6 +2091,379 @@ fn extract_key_f64(line: &str, key: &str) -> Option<f64> {
         .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
         .collect();
     token.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+// ── Per-analysis JSON reports (Swift `AnalyticsExporter` versioned schemas) ─────────────
+
+/// Audio program an analysis measured (Swift `LoudnessPresentation`). Indices are
+/// audio-relative (`0:a:N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnalysisPresentation {
+    /// One whole audio stream.
+    Track(usize),
+    /// Two mono streams as left and right.
+    Stereo([usize; 2]),
+    /// Six mono streams as L, R, C, LFE, Ls, Rs.
+    Surround51([usize; 6]),
+}
+
+impl AnalysisPresentation {
+    pub fn indices(&self) -> Vec<usize> {
+        match self {
+            Self::Track(i) => vec![*i],
+            Self::Stereo(pair) => pair.to_vec(),
+            Self::Surround51(six) => six.to_vec(),
+        }
+    }
+
+    pub fn is_grouped(&self) -> bool {
+        !matches!(self, Self::Track(_))
+    }
+
+    /// `{type, audioRelativeTrackIndices, channelOrder}`, plus `channelLayout` for the peak and
+    /// silence reports.
+    fn context_json(&self, with_layout: bool) -> Value {
+        let (kind, layout, order): (&str, &str, &[&str]) = match self {
+            Self::Track(_) => ("track", "source_track_layout", &["all_source_track_channels_in_decoded_order"]),
+            Self::Stereo(_) => ("stereo", "stereo", &["FL", "FR"]),
+            Self::Surround51(_) => ("surround51", "5.1(side)", &["FL", "FR", "FC", "LFE", "SL", "SR"]),
+        };
+        let mut v = serde_json::json!({
+            "type": kind,
+            "audioRelativeTrackIndices": self.indices(),
+            "channelOrder": order,
+        });
+        if with_layout {
+            v["channelLayout"] = layout.into();
+        }
+        v
+    }
+
+    /// Swift's synthesized enum coding, used inside `result` of the silence report.
+    fn swift_enum_json(&self) -> Value {
+        match self {
+            Self::Track(i) => serde_json::json!({ "track": { "_0": i } }),
+            Self::Stereo([l, r]) => serde_json::json!({ "stereo": { "left": l, "right": r } }),
+            Self::Surround51(six) => serde_json::json!({ "surround51": { "_0": six } }),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        let indices = self.indices();
+        let mut unique = indices.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        unique.len() == indices.len()
+    }
+}
+
+/// `2027-01-01T12:00:00Z`, as Swift's `.iso8601` date encoding.
+pub fn format_utc_iso8601(secs: u64) -> String {
+    let base = crate::history::format_utc_timestamp(secs);
+    let (date, hours_mins) = base.split_once(' ').unwrap_or((base.as_str(), "00:00"));
+    format!("{date}T{hours_mins}:{:02}Z", secs % 60)
+}
+
+/// Rebuilds objects with sorted keys (Swift exports use `.sortedKeys`).
+fn sorted_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(entries.into_iter().map(|(k, v)| (k, sorted_json(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sorted_json).collect()),
+        other => other,
+    }
+}
+
+fn finish_report(report: Value) -> Result<String, String> {
+    serde_json::to_string_pretty(&sorted_json(report)).map_err(|e| e.to_string())
+}
+
+fn finite_or_null(value: Option<f64>) -> Value {
+    value.filter(|v| v.is_finite()).map_or(Value::Null, Value::from)
+}
+
+/// Peak levels: the parser's -120 dB floor is digital silence, written as `"-Infinity"`.
+fn level_json(db: f64) -> Value {
+    if db <= -120.0 || db == f64::NEG_INFINITY {
+        "-Infinity".into()
+    } else if db.is_finite() {
+        db.into()
+    } else {
+        "Infinity".into()
+    }
+}
+
+/// Whole-program loudness report, schema version 1 (Swift `loudnessJSON`). One entry per
+/// measured program, with every 100 ms reading.
+pub fn loudness_report_json(
+    results: &[(AnalysisPresentation, &LoudnessMeasurement)],
+    source_file_name: &str,
+    timestamp_secs: u64,
+) -> Result<String, String> {
+    let invalid = || "Invalid loudness report.".to_string();
+    let mut seen = Vec::new();
+    for (presentation, _) in results {
+        if !presentation.is_valid() || seen.contains(presentation) {
+            return Err(invalid());
+        }
+        seen.push(*presentation);
+    }
+    if results.is_empty() {
+        return Err(invalid());
+    }
+    let mut measurements = Vec::with_capacity(results.len());
+    for (presentation, m) in results {
+        let mut previous: Option<f64> = None;
+        let mut samples = Vec::with_capacity(m.readings.len());
+        for r in &m.readings {
+            if !r.seconds.is_finite() || r.seconds < 0.0 || previous.is_some_and(|p| r.seconds <= p) {
+                return Err(invalid());
+            }
+            previous = Some(r.seconds);
+            samples.push(serde_json::json!({
+                "seconds": r.seconds,
+                "momentaryLUFS": finite_or_null(r.momentary_lufs),
+                "shortTermLUFS": finite_or_null(r.short_term_lufs),
+                "peakDBFS": finite_or_null(r.peak_dbfs),
+                "rmsDBFS": finite_or_null(r.rms_dbfs),
+            }));
+        }
+        // loudnorm reports -inf for programs entirely below the gate.
+        let integrated = if m.input_i.is_finite() { m.input_i } else { -70.0 };
+        let range = if m.input_lra.is_finite() { m.input_lra.max(0.0) } else { 0.0 };
+        measurements.push(serde_json::json!({
+            "presentation": presentation.context_json(false),
+            "integratedLUFS": integrated,
+            "loudnessRangeLU": range,
+            "maximumTruePeakDBTP": finite_or_null(Some(m.input_tp)),
+            "samples": samples,
+        }));
+    }
+    finish_report(serde_json::json!({
+        "schemaVersion": 1,
+        "analysis": "whole_program_loudness",
+        "sourceFileName": source_file_name,
+        "timestamp": format_utc_iso8601(timestamp_secs),
+        "semantics": {
+            "scope": "complete_selected_file_independent_of_volume_mute_and_conversion_trims",
+            "trackIndexing": "zero_based_audio_relative_matching_0:a:index",
+            "timeline": "seconds_relative_to_selected_audio_presentation_start",
+            "integrated": "gated_whole_program_LUFS_not_average_of_timeline_readings",
+            "belowGate": "integrated_LUFS_at_or_below_minus70_means_below_gate",
+            "loudnessRange": "LU_not_considered_stable_for_programs_shorter_than_one_minute",
+            "maximumTruePeak": "dBTP_across_all_selected_channels_null_when_unavailable",
+            "truePeakMethod": "FFmpeg_loudnorm_measured_input_true_peak_no_certification",
+            "windowing": "100_ms_readings_momentary_400_ms_short_term_3_s",
+            "levels": "unweighted_sample_peak_and_RMS_dBFS_across_selected_channels_per_window",
+            "unavailableReading": "null_means_below_gate_silence_or_incomplete_window_not_zero",
+            "samples": "full_resolution_measurements_without_chart_decimation",
+        },
+        "results": measurements,
+    }))
+}
+
+/// Silence report, schema version 1 (Swift `silenceJSON`). Intervals without a reported end
+/// are left out.
+pub fn silence_report_json(
+    presentation: AnalysisPresentation,
+    threshold_dbfs: f64,
+    minimum_duration_secs: f64,
+    intervals: &[SilenceInterval],
+    source_file_name: &str,
+    timestamp_secs: u64,
+) -> Result<String, String> {
+    let invalid = || "Invalid silence report.".to_string();
+    if !presentation.is_valid()
+        || !threshold_dbfs.is_finite()
+        || !(-120.0..=0.0).contains(&threshold_dbfs)
+        || !minimum_duration_secs.is_finite()
+        || minimum_duration_secs <= 0.0
+    {
+        return Err(invalid());
+    }
+    let mut previous_end = 0.0f64;
+    let mut out = Vec::with_capacity(intervals.len());
+    for iv in intervals {
+        let Some(end) = iv.end else { continue };
+        let start = iv.start.max(0.0);
+        if !start.is_finite() || !end.is_finite() || end <= start || start < previous_end {
+            return Err(invalid());
+        }
+        previous_end = end;
+        out.push(serde_json::json!({ "start": start, "end": end, "duration": end - start }));
+    }
+    finish_report(serde_json::json!({
+        "schemaVersion": 1,
+        "analysis": "source_sample_silence",
+        "sourceFileName": source_file_name,
+        "timestamp": format_utc_iso8601(timestamp_secs),
+        "presentation": presentation.context_json(true),
+        "semantics": {
+            "trackIndexing": "zero_based_audio_relative_matching_0:a:index",
+            "timeUnit": "seconds",
+            "timeline": "file_relative_including_initial_audio_offset",
+            "thresholdUnit": "dBFS",
+            "measurement": "absolute_decoded_source_sample_amplitude_not_rms_loudness_or_true_peak",
+            "thresholdComparison": "strictly_less_than",
+            "channelAggregation": "all_selected_channels_below_threshold_together",
+            "minimumDuration": "continuous_silence_required_before_reporting_interval",
+            "intervalBoundaries": "detected_silence_start_and_end_including_filter_reported_end_of_audio",
+            "intervalDuration": "end_minus_start_seconds",
+            "absentAudio": "initial_audio_offset_is_not_synthesized_silence",
+            "emptyIntervals": "complete_analysis_found_no_qualifying_silence",
+            "scope": "complete_selected_source_presentation_independent_of_volume_mute_and_conversion_trims",
+        },
+        "result": {
+            "presentation": presentation.swift_enum_json(),
+            "settings": { "thresholdDBFS": threshold_dbfs, "minimumDuration": minimum_duration_secs },
+            "intervals": out,
+        },
+    }))
+}
+
+/// Sample peak and channel balance report (Swift `audioPeakJSON`): schema version 1 for one
+/// track, 2 for a mono pair or 5.1 group, 3 when estimated true peaks were measured.
+pub fn audio_peak_report_json(
+    report: &AudioPeakReport,
+    presentation: AnalysisPresentation,
+    imbalance_threshold_db: f64,
+    source_file_name: &str,
+    timestamp_secs: u64,
+) -> Result<String, String> {
+    let invalid = || "Invalid audio peak report or presentation.".to_string();
+    let grouped = presentation.is_grouped();
+    let channel_ids: Vec<usize> = report.channels.iter().map(|c| c.channel).collect();
+    let expected: Vec<usize> = (1..=report.channels.len()).collect();
+    let valid_count = match presentation {
+        AnalysisPresentation::Track(_) => !report.channels.is_empty(),
+        AnalysisPresentation::Stereo(_) => report.channels.len() == 2,
+        AnalysisPresentation::Surround51(_) => report.channels.len() == 6,
+    };
+    let duration = report.duration_secs.filter(|d| d.is_finite() && *d > 0.0);
+    if !presentation.is_valid()
+        || !valid_count
+        || channel_ids != expected
+        || duration.is_none()
+        || !report.clip_threshold_dbfs.is_finite()
+        || !imbalance_threshold_db.is_finite()
+    {
+        return Err(invalid());
+    }
+    let duration = duration.unwrap_or_default();
+    let interval_json = |iv: &AudioChannelPeakInterval, key: &str| {
+        let mut v = serde_json::json!({
+            "start": iv.start_secs,
+            "end": iv.end_secs.min(duration),
+            "channel": iv.channel,
+        });
+        v[key] = iv.peak_dbfs.into();
+        v
+    };
+    let intervals: Vec<Value> = report
+        .channel_intervals
+        .iter()
+        .filter(|iv| iv.end_secs > iv.start_secs && iv.peak_dbfs.is_finite())
+        .map(|iv| interval_json(iv, "peakDBFS"))
+        .collect();
+    let channels: Vec<Value> = report
+        .channels
+        .iter()
+        .map(|c| serde_json::json!({
+            "channel": c.channel,
+            "peakDBFS": level_json(c.peak_dbfs),
+            "rmsDBFS": level_json(c.rms_dbfs),
+        }))
+        .collect();
+    let mut settings = serde_json::json!({
+        "thresholdDBFS": report.clip_threshold_dbfs,
+        "imbalanceThresholdDB": imbalance_threshold_db,
+    });
+    let mut result = serde_json::json!({
+        "settings": Value::Null,
+        "intervals": intervals,
+        "channels": channels,
+        "duration": duration,
+    });
+    if let Some(diff) = report.imbalance_db {
+        // A silent channel next to an active one is an infinite difference in Swift.
+        let silent = report.channels.iter().any(|c| c.rms_dbfs <= -120.0);
+        result["imbalanceDB"] = if silent { "Infinity".into() } else { diff.into() };
+    }
+    if let Some(tp) = &report.true_peak {
+        settings["truePeakThresholdDBTP"] = tp.threshold_dbtp.into();
+        let tp_channels: Vec<Value> = tp
+            .channel_peaks_dbtp
+            .iter()
+            .enumerate()
+            .map(|(i, db)| serde_json::json!({ "channel": i + 1, "peakDBTP": level_json(*db) }))
+            .collect();
+        let tp_intervals: Vec<Value> = tp
+            .channel_intervals
+            .iter()
+            .filter(|iv| iv.end_secs > iv.start_secs && iv.peak_dbfs.is_finite())
+            .map(|iv| interval_json(iv, "peakDBTP"))
+            .collect();
+        result["truePeaks"] = serde_json::json!({
+            "thresholdDBTP": tp.threshold_dbtp,
+            "sourceSampleRate": tp.measurement_sample_rate / 4,
+            "measurementSampleRate": tp.measurement_sample_rate,
+            "windowSourceSamples": finite_or_null(tp.window_source_samples.map(|n| n as f64)),
+            "method": "estimated_4x_libswresample_swr_filter64_cutoff0.97_no_certification",
+            "channels": tp_channels,
+            "intervals": tp_intervals,
+        });
+    }
+    result["settings"] = settings;
+
+    let true_peaks = report.true_peak.is_some();
+    let mut semantics = serde_json::json!({
+        "channelNumbering": if grouped { "one_based_presentation_channel_order" } else { "one_based_decoded_order" },
+        "trackIndexing": "zero_based_audio_relative_matching_0:a:index",
+        "timeUnit": "seconds",
+        "timeline": "file_relative_including_initial_audio_offset",
+        "duration": "end_of_decoded_audio_on_file_timeline",
+        "peakUnit": "dBFS",
+        "peakMeasurement": "source_sample_peak_not_intersample_true_peak",
+        "windowSamples": finite_or_null(report.window_samples.map(|n| n as f64)),
+        "intervalBoundaries": "analysis_windows_merged_per_channel_when_adjacent",
+        "thresholdComparison": "greater_than_or_equal",
+        "rmsMeasurement": if grouped {
+            "unweighted_whole_presentation_sample_weighted_energy"
+        } else {
+            "unweighted_whole_track_sample_weighted_energy"
+        },
+        "imbalanceUnit": "dB",
+        "imbalanceMeasurement": "maximum_minus_minimum_channel_rms",
+        "unavailableImbalance": "omitted_for_mono_or_entirely_silent_audio",
+        "negativeInfinity": "-Infinity_means_digital_silence",
+        "positiveInfinity": "Infinity_means_silent_and_active_channels",
+        "scope": if grouped {
+            "complete_selected_source_presentation_independent_of_volume_mute_and_conversion_trims"
+        } else {
+            "complete_selected_source_track_independent_of_volume_mute_and_conversion_trims"
+        },
+    });
+    if true_peaks {
+        semantics["truePeakUnit"] = "dBTP".into();
+        semantics["truePeakMeasurement"] =
+            "estimated_continuous_4x_interpolation_zero_extended_edges_not_certified_BS1770".into();
+    }
+    let mut out = serde_json::json!({
+        "schemaVersion": if true_peaks { 3 } else if grouped { 2 } else { 1 },
+        "analysis": "source_sample_peaks_and_channel_balance",
+        "sourceFileName": source_file_name,
+        "timestamp": format_utc_iso8601(timestamp_secs),
+        "presentation": presentation.context_json(true),
+        "semantics": semantics,
+        "result": result,
+    });
+    if let AnalysisPresentation::Track(i) = presentation {
+        out["audioRelativeTrackIndex"] = i.into();
+    }
+    finish_report(out)
 }
 
 #[cfg(test)]
@@ -1381,5 +2621,470 @@ lavfi.aphasemeter.phase=0.85
         let evs = VideoEventReport::default();
         let edl = evs.export_edl("Reel 1\r\nInjected|Pipe", 25.0);
         assert!(edl.starts_with("TITLE: Reel 1  Injected/Pipe\r\n"));
+    }
+
+    #[test]
+    fn vmaf_model_keys_migrate_and_round_trip() {
+        assert_eq!(VmafModel::from_key("default"), VmafModel::V1_0_16);
+        assert_eq!(VmafModel::from_key("4k"), VmafModel::V1_0_16Uhd);
+        assert_eq!(VmafModel::from_key("phone"), VmafModel::V1_0_16Phone);
+        assert_eq!(VmafModel::from_key(""), VmafModel::V1_0_16);
+        assert_eq!(VmafModel::from_key("bogus"), VmafModel::V1_0_16);
+        for m in VmafModel::ALL {
+            assert_eq!(VmafModel::from_key(m.version()), m);
+            let json = serde_json::to_string(&m).unwrap();
+            assert_eq!(json, format!("\"{}\"", m.version()));
+            assert_eq!(serde_json::from_str::<VmafModel>(&json).unwrap(), m);
+        }
+        assert_eq!(canonical_vmaf_model_key("4k"), "vmaf_v1.0.16_1d5h_2160");
+        assert!(VmafModel::V1_0_16PhoneHfr.uses_v1_features());
+        assert!(!VmafModel::V0_6_1Neg.uses_v1_features());
+        assert_eq!(
+            VmafModel::V1_0_16UhdHfr.fallback_chain(),
+            vec![VmafModel::V1_0_16UhdHfr, VmafModel::Uhd4kV0_6_1, VmafModel::V0_6_1]
+        );
+        assert_eq!(VmafModel::V0_6_1.fallback_chain(), vec![VmafModel::V0_6_1]);
+    }
+
+    #[test]
+    fn vmaf_setting_deserializer_migrates_legacy_keys() {
+        #[derive(Deserialize)]
+        struct S {
+            #[serde(deserialize_with = "deserialize_vmaf_model_key")]
+            model: String,
+        }
+        let s: S = serde_json::from_str(r#"{"model":"phone"}"#).unwrap();
+        assert_eq!(s.model, "vmaf_v1.0.16_5d0h");
+        let s: S = serde_json::from_str(r#"{"model":"vmaf_v0.6.1neg"}"#).unwrap();
+        assert_eq!(s.model, "vmaf_v0.6.1neg");
+    }
+
+    #[test]
+    fn source_range_from_trim_and_input_args() {
+        assert_eq!(QualitySourceRange::from_trim(None, None), None);
+        assert_eq!(QualitySourceRange::from_trim(Some(0.0), None), None);
+        let r = QualitySourceRange::from_trim(Some(2.5), Some(10.0)).unwrap();
+        assert_eq!(r.duration(), Some(7.5));
+        assert!(r.is_valid() && !r.is_full());
+        assert_eq!(r.input_args(), vec!["-ss", "2.500000", "-t", "7.500000"]);
+        let tail = QualitySourceRange::from_trim(None, Some(4.0)).unwrap();
+        assert_eq!(tail.input_args(), vec!["-t", "4.000000"]);
+        // An end before the start is dropped instead of producing a negative duration.
+        let bad = QualitySourceRange::from_trim(Some(5.0), Some(3.0)).unwrap();
+        assert_eq!(bad.end, None);
+        assert!(QualitySourceRange::default().input_args().is_empty());
+    }
+
+    #[test]
+    fn timing_warnings_match_swift_rules() {
+        let src = QualityTiming { duration: Some(20.0), frame_rate: Some(25.0), frame_count: Some(500) };
+        let enc_ok = QualityTiming { duration: Some(7.5), frame_rate: Some(25.0), frame_count: None };
+        let range = QualitySourceRange { start: 2.5, end: Some(10.0) };
+        assert!(quality_timing_warnings(Some(&src), Some(&enc_ok), &range).is_empty());
+
+        let enc_long = QualityTiming { duration: Some(20.0), frame_rate: Some(29.97), frame_count: Some(499) };
+        let w = quality_timing_warnings(Some(&src), Some(&enc_long), &range);
+        assert!(w.iter().any(|m| m.contains("encoded duration differ")));
+        assert!(w.iter().any(|m| m.contains("Frame rates differ")));
+        // Frame counts are only compared for full-length comparisons.
+        assert!(!w.iter().any(|m| m.contains("frame counts")));
+        let w = quality_timing_warnings(Some(&src), Some(&enc_long), &QualitySourceRange::default());
+        assert!(w.iter().any(|m| m.contains("(500 versus 499)")));
+
+        let w = quality_timing_warnings(None, Some(&enc_ok), &range);
+        assert!(w.iter().any(|m| m.contains("incomplete")));
+    }
+
+    #[test]
+    fn comparison_summary_mentions_range_and_model() {
+        let c = QualityComparison {
+            compare_at_source_res: false,
+            width: Some(1920),
+            height: Some(1080),
+            source_range: QualitySourceRange { start: 2.5, end: Some(10.0) },
+            vmaf_model: Some(VmafModel::V1_0_16),
+            ..Default::default()
+        };
+        let s = c.summary();
+        assert!(s.starts_with("Encoded resolution (1920 × 1080)"), "{s}");
+        assert!(s.contains("source start 2.5s, end 10s"), "{s}");
+        assert!(s.contains("vmaf_v1.0.16_3d0h (YUV 4:2:0 10-bit before scaling)"), "{s}");
+    }
+
+    #[test]
+    fn merging_quality_metrics_keeps_earlier_results() {
+        let sample = |i: usize, psnr: Option<f64>, vmaf: Option<f64>| crate::QualityFrameSample {
+            frame_index: i,
+            time_secs: Some(i as f64 / 25.0),
+            psnr,
+            ssim: None,
+            vmaf,
+            ssimulacra2: None,
+        };
+        let mut base = VideoQualityMetrics {
+            psnr_avg: Some(41.0),
+            psnr_y: Some(43.0),
+            ssim_all: Some(0.98),
+            frame_samples: vec![sample(0, Some(40.0), None), sample(2, Some(42.0), None)],
+            comparison: Some(QualityComparison {
+                warnings: vec!["a".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let extra = VideoQualityMetrics {
+            vmaf: Some(95.0),
+            frame_samples: vec![sample(0, None, Some(94.0)), sample(1, None, Some(96.0))],
+            comparison: Some(QualityComparison {
+                vmaf_model: Some(VmafModel::V1_0_16),
+                warnings: vec!["a".into(), "b".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        base.merge_from(extra);
+        assert_eq!(base.psnr_avg, Some(41.0));
+        assert_eq!(base.psnr_y, Some(43.0));
+        assert_eq!(base.ssim_all, Some(0.98));
+        assert_eq!(base.vmaf, Some(95.0));
+        let idx: Vec<usize> = base.frame_samples.iter().map(|s| s.frame_index).collect();
+        assert_eq!(idx, vec![0, 1, 2]);
+        assert_eq!(base.frame_samples[0].psnr, Some(40.0));
+        assert_eq!(base.frame_samples[0].vmaf, Some(94.0));
+        let c = base.comparison.unwrap();
+        assert_eq!(c.vmaf_model, Some(VmafModel::V1_0_16));
+        assert_eq!(c.warnings, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn bitrate_report_rebases_packets_and_rewindows_without_rescanning() {
+        let pkt = |secs: f64, bytes: u64, keyframe: bool| BitratePacket { secs, bytes, keyframe };
+        // A trimmed encode whose PTS start at 10 s: 25 fps, 3 s, 1,000 bytes per frame,
+        // a keyframe every second.
+        let packets: Vec<BitratePacket> = (0..75)
+            .rev()
+            .map(|i| pkt(10.0 + i as f64 * 0.04, 1_000, i % 25 == 0))
+            .collect();
+        let report = BitrateAnalysisReport::from_packets(packets, Some(10.0 + 75.0 * 0.04), 1.0)
+            .expect("packets give a report");
+        assert!((report.duration_secs - 3.0).abs() < 1e-9);
+        assert_eq!(report.packets.first().map(|p| p.secs), Some(0.0), "rebased and sorted");
+        assert_eq!(report.total_bytes, 75_000);
+        assert_eq!(report.average_bps, 200_000);
+        assert_eq!(report.buckets.len(), 3);
+        assert!(report.buckets.iter().all(|b| b.bitrate_bps == 200_000));
+        assert_eq!(report.keyframe_interval_label(), "1.00 s");
+
+        // Changing the window re-buckets the kept packets; the short last window is divided
+        // by its own length.
+        let mut wide = report.clone();
+        wide.set_window(2.0);
+        assert_eq!(wide.window_secs, 2.0);
+        assert_eq!(wide.buckets.len(), 2);
+        assert_eq!(wide.buckets[1].duration_secs, 1.0);
+        assert_eq!(wide.buckets[1].bitrate_bps, 200_000);
+        assert_eq!((wide.min_bps, wide.max_bps), (200_000, 200_000));
+        assert_eq!(wide.bitrate_at(2.5), Some(200_000));
+        assert_eq!(wide.bitrate_at(3.0), None);
+
+        // Without packet durations the stream is extended by the mean packet interval.
+        let bare = BitrateAnalysisReport::from_packets(
+            vec![pkt(0.0, 10, true), pkt(1.0, 10, true), pkt(2.0, 10, true)],
+            None,
+            1.0,
+        )
+        .unwrap();
+        assert!((bare.duration_secs - 3.0).abs() < 1e-9);
+        assert_eq!(bare.keyframe_interval_label(), "Every frame");
+
+        // A report loaded from JSON has no packets and keeps its buckets.
+        let mut loaded: BitrateAnalysisReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert!(loaded.packets.is_empty());
+        loaded.set_window(2.0);
+        assert_eq!(loaded.buckets.len(), 3);
+        assert!(BitrateAnalysisReport::from_packets(Vec::new(), None, 1.0).is_none());
+    }
+
+    #[test]
+    fn audio_peak_parser_reports_channel_levels_imbalance_and_rate() {
+        let out = "frame:0    pts:0       pts_time:0
+lavfi.astats.1.Peak_level=-6.0
+lavfi.astats.1.RMS_level=-20.0
+lavfi.astats.2.Peak_level=-12.0
+lavfi.astats.2.RMS_level=-26.0
+lavfi.astats.Overall.Peak_level=-6.0
+lavfi.astats.Overall.RMS_level=-22.0
+frame:1    pts:12000   pts_time:0.25
+lavfi.astats.1.Peak_level=-3.0
+lavfi.astats.1.RMS_level=-20.0
+lavfi.astats.2.Peak_level=-inf
+lavfi.astats.2.RMS_level=-inf
+lavfi.astats.Overall.Peak_level=-3.0
+lavfi.astats.Overall.RMS_level=-23.0
+";
+        let report = parse_audio_peak_output(out, -4.0).unwrap();
+        assert_eq!(report.sample_rate, Some(48_000));
+        assert_eq!(report.channels.len(), 2);
+        assert_eq!(report.channels[0].peak_dbfs, -3.0);
+        assert!((report.channels[0].rms_dbfs + 20.0).abs() < 1e-9);
+        assert_eq!(report.channels[1].peak_dbfs, -12.0);
+        // Energy mean of -26 dB and silence is about 3 dB lower.
+        assert!((report.channels[1].rms_dbfs + 29.01).abs() < 0.01, "{}", report.channels[1].rms_dbfs);
+        assert!((report.imbalance_db.unwrap() - 9.01).abs() < 0.01);
+        assert_eq!(report.clipped_intervals.len(), 1, "-3 dBFS window is over -4");
+
+        let tp = AudioTruePeakResult::from_oversampled(&report, -4.0, 192_000);
+        assert_eq!(tp.channel_peaks_dbtp, vec![-3.0, -12.0]);
+        assert_eq!(tp.max_dbtp, -3.0);
+
+        let mono = "frame:0 pts:0 pts_time:0
+lavfi.astats.1.Peak_level=-6.0
+lavfi.astats.1.RMS_level=-20.0
+lavfi.astats.Overall.Peak_level=-6.0
+lavfi.astats.Overall.RMS_level=-20.0
+";
+        let report = parse_audio_peak_output(mono, -1.0).unwrap();
+        assert_eq!(report.imbalance_db, None, "one channel has nothing to compare");
+        assert_eq!(report.sample_rate, None, "no timestamp after zero");
+    }
+
+    #[test]
+    fn audio_peak_parser_merges_adjacent_windows_per_channel() {
+        let out = "frame:0    pts:0       pts_time:0
+lavfi.astats.1.Peak_level=-0.5
+lavfi.astats.2.Peak_level=-9.0
+lavfi.astats.Overall.Number_of_samples=12000.000000
+lavfi.astats.Overall.Peak_level=-0.5
+frame:1    pts:12000   pts_time:0.25
+lavfi.astats.1.Peak_level=-0.2
+lavfi.astats.2.Peak_level=-0.8
+lavfi.astats.Overall.Number_of_samples=12000.000000
+lavfi.astats.Overall.Peak_level=-0.2
+frame:2    pts:24000   pts_time:0.5
+lavfi.astats.1.Peak_level=-6.0
+lavfi.astats.2.Peak_level=-0.9
+lavfi.astats.Overall.Number_of_samples=4800.000000
+lavfi.astats.Overall.Peak_level=-0.9
+";
+        let report = parse_audio_peak_output(out, -1.0).unwrap();
+        assert_eq!(report.window_samples, Some(12_000));
+        assert!((report.duration_secs.unwrap() - 0.6).abs() < 1e-9, "short last window");
+        let runs: Vec<(usize, f64, f64, f64)> = report
+            .channel_intervals
+            .iter()
+            .map(|iv| (iv.channel, iv.start_secs, iv.end_secs, iv.peak_dbfs))
+            .collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], (1, 0.0, 0.5, -0.2), "channel 1 over for two windows");
+        assert_eq!(runs[1].0, 2);
+        assert_eq!((runs[1].1, runs[1].3), (0.25, -0.8));
+        assert!((runs[1].2 - 0.6).abs() < 1e-9);
+    }
+
+    fn peak_report_fixture(channels: usize) -> AudioPeakReport {
+        AudioPeakReport {
+            clip_threshold_dbfs: -1.0,
+            channels: (1..=channels)
+                .map(|channel| AudioChannelLevel { channel, peak_dbfs: -0.5, rms_dbfs: if channel == 2 { -120.0 } else { -20.0 } })
+                .collect(),
+            imbalance_db: (channels > 1).then_some(100.0),
+            channel_intervals: vec![AudioChannelPeakInterval { channel: 1, start_secs: 0.0, end_secs: 0.25, peak_dbfs: -0.5 }],
+            duration_secs: Some(0.6),
+            window_samples: Some(12_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn peak_report_json_follows_swift_schema_versions() {
+        let report = peak_report_fixture(1);
+        let json = audio_peak_report_json(&report, AnalysisPresentation::Track(2), 6.0, "a.wav", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 1);
+        assert_eq!(v["analysis"], "source_sample_peaks_and_channel_balance");
+        assert_eq!(v["audioRelativeTrackIndex"], 2);
+        assert_eq!(v["timestamp"], "1970-01-01T00:00:00Z");
+        assert_eq!(v["presentation"]["type"], "track");
+        assert_eq!(v["presentation"]["channelLayout"], "source_track_layout");
+        assert_eq!(v["result"]["settings"]["thresholdDBFS"], -1.0);
+        assert!(v["result"]["settings"].get("truePeakThresholdDBTP").is_none());
+        assert!(v["result"].get("imbalanceDB").is_none(), "mono has no channel difference");
+        assert_eq!(v["result"]["intervals"][0]["peakDBFS"], -0.5);
+        assert_eq!(v["result"]["duration"], 0.6);
+        assert_eq!(v["semantics"]["windowSamples"], 12000.0);
+        assert!(v["semantics"].get("truePeakUnit").is_none());
+        // Keys come out sorted, as Swift's `.sortedKeys`.
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+
+        let mut stereo = peak_report_fixture(2);
+        let json = audio_peak_report_json(&stereo, AnalysisPresentation::Stereo([0, 1]), 6.0, "a.wav", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 2);
+        assert!(v.get("audioRelativeTrackIndex").is_none());
+        assert_eq!(v["presentation"]["channelOrder"], serde_json::json!(["FL", "FR"]));
+        assert_eq!(v["result"]["channels"][1]["rmsDBFS"], "-Infinity");
+        assert_eq!(v["result"]["imbalanceDB"], "Infinity");
+
+        stereo.true_peak = Some(AudioTruePeakResult {
+            threshold_dbtp: -1.0,
+            max_dbtp: 0.4,
+            measurement_sample_rate: 192_000,
+            channel_peaks_dbtp: vec![0.4, -120.0],
+            intervals: Vec::new(),
+            channel_intervals: vec![AudioChannelPeakInterval { channel: 1, start_secs: 0.0, end_secs: 0.25, peak_dbfs: 0.4 }],
+            window_source_samples: Some(12_000),
+        });
+        let json = audio_peak_report_json(&stereo, AnalysisPresentation::Stereo([0, 1]), 6.0, "a.wav", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 3);
+        assert_eq!(v["result"]["settings"]["truePeakThresholdDBTP"], -1.0);
+        assert_eq!(v["result"]["truePeaks"]["sourceSampleRate"], 48_000);
+        assert_eq!(v["result"]["truePeaks"]["channels"][1]["peakDBTP"], "-Infinity");
+        assert_eq!(v["result"]["truePeaks"]["intervals"][0]["peakDBTP"], 0.4);
+        assert_eq!(v["semantics"]["truePeakUnit"], "dBTP");
+
+        // A stereo presentation needs two channels, and a report needs a duration.
+        assert!(audio_peak_report_json(&report, AnalysisPresentation::Stereo([0, 1]), 6.0, "a", 0).is_err());
+        let no_duration = AudioPeakReport { duration_secs: None, ..peak_report_fixture(1) };
+        assert!(audio_peak_report_json(&no_duration, AnalysisPresentation::Track(0), 6.0, "a", 0).is_err());
+    }
+
+    #[test]
+    fn loudness_and_silence_reports_follow_swift_schema() {
+        use crate::loudness::LoudnessReading;
+        let m = LoudnessMeasurement {
+            input_i: -23.0,
+            input_tp: f64::NEG_INFINITY,
+            input_lra: 4.0,
+            input_thresh: -33.0,
+            target_offset: 0.0,
+            timeline: Vec::new(),
+            levels: Vec::new(),
+            readings: vec![
+                LoudnessReading { seconds: 0.0, momentary_lufs: None, short_term_lufs: None, peak_dbfs: Some(-6.0), rms_dbfs: Some(-9.0) },
+                LoudnessReading { seconds: 0.1, momentary_lufs: Some(-20.0), short_term_lufs: None, peak_dbfs: None, rms_dbfs: None },
+            ],
+        };
+        let surround = AnalysisPresentation::Surround51([0, 1, 2, 3, 4, 5]);
+        let json = loudness_report_json(&[(AnalysisPresentation::Track(0), &m), (surround, &m)], "a.mov", 86_461).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schemaVersion"], 1);
+        assert_eq!(v["analysis"], "whole_program_loudness");
+        assert_eq!(v["timestamp"], "1970-01-02T00:01:01Z");
+        assert_eq!(v["results"].as_array().unwrap().len(), 2);
+        assert_eq!(v["results"][0]["maximumTruePeakDBTP"], Value::Null);
+        assert_eq!(v["results"][0]["samples"][0]["momentaryLUFS"], Value::Null);
+        assert_eq!(v["results"][0]["samples"][1]["momentaryLUFS"], -20.0);
+        assert_eq!(v["results"][1]["presentation"]["type"], "surround51");
+        assert!(v["results"][1]["presentation"].get("channelLayout").is_none());
+        assert!(loudness_report_json(&[(AnalysisPresentation::Track(0), &m), (AnalysisPresentation::Track(0), &m)], "a", 0).is_err(), "duplicate programs");
+        assert!(loudness_report_json(&[(AnalysisPresentation::Stereo([1, 1]), &m)], "a", 0).is_err(), "repeated track");
+
+        let intervals = vec![
+            SilenceInterval { start: 1.0, end: Some(2.5), duration: Some(1.5) },
+            SilenceInterval { start: 5.0, end: None, duration: None },
+        ];
+        let json = silence_report_json(AnalysisPresentation::Stereo([2, 3]), -50.0, 1.0, &intervals, "a.mov", 0).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["analysis"], "source_sample_silence");
+        assert_eq!(v["presentation"]["channelLayout"], "stereo");
+        assert_eq!(v["result"]["presentation"], serde_json::json!({ "stereo": { "left": 2, "right": 3 } }));
+        assert_eq!(v["result"]["settings"]["thresholdDBFS"], -50.0);
+        assert_eq!(v["result"]["intervals"].as_array().unwrap().len(), 1, "open interval left out");
+        assert_eq!(v["result"]["intervals"][0]["duration"], 1.5);
+    }
+
+    #[test]
+    fn phase_scope_bins_mid_and_side_and_measures_folddown() {
+        let mut acc = PhaseScopeAccumulator::new();
+        // Matching channels: side is 0 (centre column), mid spans the rows.
+        acc.push(0.5, 0.5);
+        acc.push(-1.0, -1.0);
+        let scope = acc.scope();
+        assert_eq!(scope.bins.len(), 33 * 33);
+        assert_eq!(scope.bins[24 * 33 + 16], 1, "mid 0.5 -> row 24, side 0 -> column 16");
+        assert_eq!(scope.bins[16], 1, "mid -1 -> row 0");
+        assert_eq!(acc.mono_folddown_db(), Some(0.0), "identical channels fold down without loss");
+
+        let mut inverted = PhaseScopeAccumulator::new();
+        inverted.push(0.5, -0.5);
+        assert_eq!(inverted.scope().bins[16 * 33 + 24], 1, "opposite polarity lies on the side axis");
+        assert_eq!(inverted.mono_folddown_db(), Some(f64::NEG_INFINITY));
+
+        let mut hot = PhaseScopeAccumulator::new();
+        hot.push(1.5, 1.5);
+        assert_eq!(hot.scope().clipped_samples, 1);
+        assert_eq!(hot.scope().bins[32 * 33 + 16], 1, "clamped to the top edge");
+        assert_eq!(PhaseScopeAccumulator::new().mono_folddown_db(), None, "silence");
+
+        let mut bytes = Vec::new();
+        for v in [0.25f32, 0.25, 0.5] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut streamed = PhaseScopeAccumulator::new();
+        assert_eq!(streamed.push_f32le_stereo(&bytes), 8, "half a frame waits for more bytes");
+        assert_eq!(streamed.sample_count(), 1);
+    }
+
+    #[test]
+    fn bitrate_window_choices_match_swift() {
+        assert_eq!(bitrate_window_choices(0.0), BITRATE_WINDOW_CHOICES.to_vec());
+        assert_eq!(bitrate_window_choices(3_600.0), vec![1.0, 2.0, 5.0, 10.0, 30.0, 60.0]);
+        assert_eq!(bitrate_window_choices(1_000_000.0), vec![60.0]);
+        assert_eq!(automatic_bitrate_window(10.0), 0.5);
+        assert_eq!(automatic_bitrate_window(3_600.0), 5.0);
+        assert_eq!(automatic_bitrate_window(100_000.0), 100.0);
+        assert_eq!(automatic_bitrate_window(f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn legacy_vmaf_setting_loads_as_v1_model_key() {
+        let legacy: crate::settings::AppSettings =
+            toml::from_str("analytics_vmaf_model = \"4k\"\n").expect("legacy TOML parses");
+        assert_eq!(legacy.analytics_vmaf_model, "vmaf_v1.0.16_1d5h_2160");
+        let fresh: crate::settings::AppSettings = toml::from_str("").expect("empty TOML parses");
+        assert_eq!(fresh.analytics_vmaf_model, "vmaf_v1.0.16_3d0h");
+    }
+
+    #[test]
+    fn video_event_timecodes_and_edl_start_at_source_timecode() {
+        let mut report = VideoEventReport {
+            events: vec![
+                VideoEvent { kind: VideoEventKind::BlackFrame, start_secs: 2.0, end_secs: Some(3.0), score: None },
+                VideoEvent { kind: VideoEventKind::SceneCut, start_secs: 4.0, end_secs: None, score: Some(33.0) },
+            ],
+            frame_rate: Some(25.0),
+            start_timecode: Some("01:00:00:00".into()),
+            ..Default::default()
+        };
+        assert_eq!(report.display_timecode(2.0, 30.0), "01:00:02:00");
+        let edl = report.export_edl_filtered("T", report.effective_fps(30.0), None).unwrap();
+        assert!(edl.contains("01:00:02:00 01:00:03:00 01:00:02:00 01:00:03:00"), "{edl}");
+        assert!(edl.contains("01:00:04:00 01:00:04:01"), "{edl}");
+        assert!(report.export_csv(25.0).contains(",01:00:02:00,"));
+
+        // Drop-frame start timecode keeps drop-frame counting.
+        report.frame_rate = Some(29.97);
+        report.start_timecode = Some("01:00:00;00".into());
+        assert_eq!(report.display_timecode(60.0, 25.0), "01:00:59;28");
+        let edl = report.export_edl_filtered("T", 29.97, None).unwrap();
+        assert!(edl.contains("FCM: DROP FRAME"), "{edl}");
+
+        // No start timecode: times count from zero as before.
+        report.start_timecode = None;
+        report.frame_rate = None;
+        assert_eq!(report.display_timecode(2.0, 25.0), "00:00:02:00");
+        let edl = report.export_edl_filtered("T", 25.0, None).unwrap();
+        assert!(edl.contains("00:00:02:00 00:00:03:00"), "{edl}");
+
+        // Invalid timecodes are ignored; offsets past midnight are rejected.
+        report.start_timecode = Some("not a tc".into());
+        assert_eq!(report.display_timecode(2.0, 25.0), "00:00:02:00");
+        report.start_timecode = Some("23:59:59:00".into());
+        assert!(report.export_edl_filtered("T", 25.0, None).is_err());
     }
 }

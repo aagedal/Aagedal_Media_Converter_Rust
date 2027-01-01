@@ -795,6 +795,9 @@ impl ConverterAppView {
                     .and_then(|m| m.primary_video())
                     .and_then(|v| v.frame_rate.as_ref())
                     .map(|r| r.as_f64()),
+                source_range: amc_core::QualitySourceRange::from_trim(item.trim.start, item.trim.end),
+                audio_streams: item.metadata.as_ref().map(|m| m.audio_streams.clone()).unwrap_or_default(),
+                auto_quality: item.analytics_quality.clone(),
             })
             .collect();
         let bins = self.binaries.clone();
