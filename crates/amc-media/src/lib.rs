@@ -26,6 +26,7 @@ pub mod upload;
 pub mod watch_folder;
 pub mod wav2vec2;
 pub mod waveform;
+pub mod word_aligners;
 pub mod ytdlp;
 
 pub use analytics::{
@@ -171,6 +172,11 @@ pub use waveform::{
     extract_waveform_png_for_stream_scaled, extract_waveform_png_with_scale,
     render_native_waveform_av2, render_native_waveform_video,
     render_native_waveform_video_with_background,
+};
+pub use word_aligners::{
+    delete_word_aligner, download_word_aligner, install_word_aligner_from_folder,
+    installed_word_aligner_for_language, installed_word_aligners, is_word_aligner_installed,
+    word_aligner_dir, word_aligners_dir,
 };
 pub use ytdlp::{
     PlaylistEntryUnavailability, YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress,

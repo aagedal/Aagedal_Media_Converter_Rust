@@ -189,7 +189,11 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **E7 Audio Only preset:** no bitrate picker, and no MP4 codec choice between AAC and PCM 16/24/32 (`PresetSettingsView.swift:739-800`). **S–M**
 - [ ] **E8 Settings pane contents are English-only.** `tr()` is used only for tab names (`settings_view/*.rs`). **L**
 - [ ] **E9 No transcription engine picker and no Nemotron / NeMo Speech path** (`TranscriptionSettingsView.swift:15-150`). Parakeet is out of scope. **L**
-- [ ] **E10 No word-timing aligner catalog:** per-language wav2vec2 downloads, 8/16-bit precision, Install from File (`WhisperSettingsView.swift:659-730`). **M–L**
+- [~] **E10 No word-timing aligner catalog:** per-language wav2vec2 downloads, 8/16-bit precision, Install from File (`WhisperSettingsView.swift:659-730`). **M–L**
+
+  Status: Done apart from the 8-bit choice. Settings › Transcription lists Swift's nine aligners under "wav2vec2 Alignment", with the same ids and languages: Norwegian Bokmål and Nynorsk, Swedish, English, German, Spanish, French, Italian and Portuguese. Each row has a license link, size, Download with progress and Cancel, Ready, and Delete, plus "Install from Folder…". Downloads come from HuggingFace at pinned revisions, and each model's weights are checked against a SHA-256. For the jonatasgrosman models the pin is the safetensors PR commit, because `main` only has `pytorch_model.bin`. Transcription picks the aligner for the transcript's language: English when translating, else the chosen language, else the one whisper.cpp or Python Whisper reports detecting. Languages without an aligner fall back to a model folder the user chose, as before. Rust-specific:
+  - The models are the HuggingFace F32 originals. The large ones are about 1.26 GB each (Swift's 8-bit Core ML archives are about 272 MB), and there is no 8/16-bit picker.
+  - Install takes a folder of HuggingFace files instead of Swift's zip archive, and only accepts weights whose checksum is in the catalog.
 - [ ] **E11 No speaker-diarization model download,** and the automatic pipeline never assigns speakers (`SpeakerDiarizer.swift`, `amc-media/src/transcription.rs:797-812`). **L**
 - [x] **E12 Managed tools lack:**
   - auto-update;

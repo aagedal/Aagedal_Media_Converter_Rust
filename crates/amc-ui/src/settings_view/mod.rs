@@ -5,6 +5,7 @@ mod shortcuts;
 mod tools_agent;
 mod transcription;
 mod waveform;
+mod word_aligners;
 mod workflows;
 
 use crate::design;
@@ -869,6 +870,7 @@ pub struct SettingsView {
     whisper_dl_cancel: Option<CancelFlag>,
     whisper_dl_error: Option<String>,
     confirm_delete_all_whisper: bool,
+    word_aligners: word_aligners::WordAlignerState,
     // Managed tool auto-download state (`yt-dlp` / `deno`)
     tool_dl_active: Option<ManagedTool>,
     managed_tool_snapshots: std::collections::HashMap<ManagedTool, amc_media::ManagedToolSnapshot>,
@@ -1682,6 +1684,7 @@ impl SettingsView {
             whisper_dl_cancel: None,
             whisper_dl_error: None,
             confirm_delete_all_whisper: false,
+            word_aligners: Default::default(),
             tool_dl_active: None,
             managed_tool_snapshots: Default::default(),
             tool_dl_status: None,

@@ -832,6 +832,7 @@ impl SettingsView {
                     }],
                     cx,
                 ))
+                .child(self.render_word_aligners(cx))
                 .child(
                     div()
                         .flex()

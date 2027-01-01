@@ -43,6 +43,7 @@ pub mod trim_editor;
 pub mod upload;
 pub mod waveform_envelope;
 pub mod waveform_render;
+pub mod word_aligners;
 pub mod ytdlp_router;
 
 pub use adjustments::{

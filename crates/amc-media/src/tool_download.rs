@@ -338,9 +338,10 @@ pub fn latest_managed_tool_release(tool: ManagedTool) -> Result<ManagedToolRelea
     })
 }
 
-/// Downloads `url` into `dest` with curl, reporting bytes written until it finishes.
-fn download_to(
-    tool: ManagedTool,
+/// Downloads `url` into `dest` with curl, reporting bytes written until it finishes. `name`
+/// labels errors.
+pub(crate) fn download_to(
+    name: &'static str,
     url: &str,
     dest: &Path,
     cancel: &CancelFlag,
@@ -355,7 +356,7 @@ fn download_to(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| ToolDownloadError::DownloadFailed {
-            tool: tool.display_name(),
+            tool: name,
             detail: format!("Failed to start curl: {e}"),
         })?;
     let stderr = child.stderr.take();
@@ -391,7 +392,7 @@ fn download_to(
     }
     if !status.success() {
         return Err(ToolDownloadError::DownloadFailed {
-            tool: tool.display_name(),
+            tool: name,
             detail: if err_text.trim().is_empty() {
                 format!("curl exited with status {:?}", status.code())
             } else {
@@ -402,7 +403,7 @@ fn download_to(
     Ok(())
 }
 
-fn sha256_hex(path: &Path) -> std::io::Result<String> {
+pub(crate) fn sha256_hex(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -640,7 +641,7 @@ fn install_release(
         err
     };
     let download = staging.join(".download.part");
-    download_to(tool, url, &download, cancel, |bytes| {
+    download_to(name, url, &download, cancel, |bytes| {
         let fraction = (bytes as f64 / expected as f64).clamp(0.0, 0.92);
         report(fraction, bytes, format!("Downloading {name}…"));
     })
