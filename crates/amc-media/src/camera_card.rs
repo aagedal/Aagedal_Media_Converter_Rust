@@ -25,6 +25,12 @@ pub enum CameraCardError {
     Io(#[from] std::io::Error),
     #[error("Failed to prepare P2 shot `{name}`: {detail}")]
     PrepareFailed { name: String, detail: String },
+    #[error(
+        "Not enough free disk space to prepare the P2 clips ({} needed, {} free).",
+        amc_core::format_bytes(*needed),
+        amc_core::format_bytes(*available)
+    )]
+    InsufficientSpace { needed: u64, available: u64 },
 }
 
 /// Directory names on camera cards that contain low-res proxies or thumbnails rather
@@ -468,6 +474,146 @@ pub fn probe_card_entries(
 
 const P2_MKV_FALLBACK_MARKER_EXT: &str = "mkv.amc-fallback";
 
+/// How long an unused P2 rewrap stays cached: Swift keeps rewraps for
+/// `max(7 days, LastSessionStore.pendingLifetime)`, which is 14 days.
+pub const P2_REWRAP_RETENTION: std::time::Duration = std::time::Duration::from_secs(14 * 86_400);
+
+/// Free space kept beyond the rewraps themselves (Swift `P2ClipRewrapper.spaceMargin`).
+pub const P2_REWRAP_SPACE_MARGIN: u64 = 512 * 1024 * 1024;
+
+/// The cached rewrap `prepare_p2_shot` would reuse for `shot`, if any.
+fn cached_p2_rewrap(shot: &P2Shot, cache_dir: &Path, binaries: &MediaBinaries) -> Option<PathBuf> {
+    let non_empty = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let cache_key = shot.cache_key();
+    let mxf_out = cache_dir.join(format!("{cache_key}.mxf"));
+    if non_empty(&mxf_out) {
+        return Some(mxf_out);
+    }
+    let mkv_out = cache_dir.join(format!("{cache_key}.mkv"));
+    let reusable = non_empty(&mkv_out)
+        && (p2_fallback_marker_path(cache_dir, &cache_key).is_file()
+            || shot.is_audio_only()
+            || binaries.bmxtranswrap.is_none());
+    reusable.then_some(mkv_out)
+}
+
+/// Marks a reused rewrap and its markers as just imported, so pruning keeps it.
+fn touch_p2_rewrap(cache_dir: &Path, cache_key: &str) {
+    let now = std::time::SystemTime::now();
+    let prefix = format!("{cache_key}.");
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| n.starts_with(&prefix))
+            && let Ok(file) = std::fs::File::options().append(true).open(entry.path())
+        {
+            let _ = file.set_modified(now);
+        }
+    }
+}
+
+/// Checks up front that the volume holding `cache_dir` can take every shot that still
+/// needs rewrapping, so a large card doesn't fill the disk shot by shot (Swift
+/// `rewrapWithProgress`). Shots with a reusable rewrap need no space.
+pub fn check_p2_rewrap_space(
+    shots: &[&P2Shot],
+    cache_dir: &Path,
+    binaries: &MediaBinaries,
+) -> Result<(), CameraCardError> {
+    let needed: u64 = shots
+        .iter()
+        .filter(|shot| cached_p2_rewrap(shot, cache_dir, binaries).is_none())
+        .flat_map(|shot| shot.source_paths())
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    if needed == 0 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(cache_dir)?;
+    match crate::diagnostics::available_disk_bytes(cache_dir) {
+        Some(available) if available < needed.saturating_add(P2_REWRAP_SPACE_MARGIN) => {
+            Err(CameraCardError::InsufficientSpace { needed, available })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Removes P2 rewraps not imported for `retention` (Swift `P2ClipRewrapper.removeStale`,
+/// run at launch): every file of a shot whose newest file is that old, abandoned partial
+/// rewraps and segment folders, and Matroska rewraps an MXF rewrap has superseded.
+/// Returns how many entries were removed.
+pub fn prune_p2_rewrap_cache(
+    cache_dir: &Path,
+    now: std::time::SystemTime,
+    retention: std::time::Duration,
+) -> usize {
+    use std::collections::HashMap;
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let is_stale = |modified: Option<std::time::SystemTime>| {
+        modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= retention))
+    };
+    // Shot files share the cache key before the first dot (keys hold no dots).
+    let mut shots: HashMap<String, Vec<(PathBuf, Option<std::time::SystemTime>)>> = HashMap::new();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().ok();
+        if meta.is_dir() {
+            // Segment scratch folders from a rewrap that never finished.
+            if is_stale(modified) && std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains(".tmp.") {
+            if is_stale(modified) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        let key = name.split('.').next().unwrap_or(name).to_string();
+        shots.entry(key).or_default().push((path, modified));
+    }
+    for (key, files) in shots {
+        let newest = files.iter().filter_map(|(_, m)| *m).max();
+        if is_stale(newest) {
+            for (path, _) in &files {
+                if std::fs::remove_file(path).is_ok() {
+                    removed += 1;
+                }
+            }
+            continue;
+        }
+        let mxf = cache_dir.join(format!("{key}.mxf"));
+        let mkv = cache_dir.join(format!("{key}.mkv"));
+        let mkv_modified = files.iter().find(|(p, _)| *p == mkv).and_then(|(_, m)| *m);
+        if files.iter().any(|(p, _)| *p == mxf) && is_stale(mkv_modified) {
+            for path in [mkv.clone(), p2_fallback_marker_path(cache_dir, &key)] {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+            let mut marker = mkv.into_os_string();
+            marker.push(".");
+            marker.push(amc_core::OutputDestinationSettings::P2_CARD_ROOT_MARKER_EXT);
+            if std::fs::remove_file(PathBuf::from(marker)).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 fn p2_fallback_marker_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
     cache_dir.join(format!("{cache_key}.{P2_MKV_FALLBACK_MARKER_EXT}"))
 }
@@ -514,19 +660,14 @@ pub fn prepare_p2_shot(
     std::fs::create_dir_all(cache_dir)?;
 
     let cache_key = shot.cache_key();
-    let mxf_out = cache_dir.join(format!("{cache_key}.mxf"));
-    if mxf_out.is_file() && std::fs::metadata(&mxf_out).is_ok_and(|m| m.len() > 0) {
-        return Ok(mxf_out);
+    if let Some(cached) = cached_p2_rewrap(shot, cache_dir, binaries) {
+        touch_p2_rewrap(cache_dir, &cache_key);
+        return Ok(cached);
     }
+    let mxf_out = cache_dir.join(format!("{cache_key}.mxf"));
     let mkv_out = cache_dir.join(format!("{cache_key}.mkv"));
     let fallback_marker = p2_fallback_marker_path(cache_dir, &cache_key);
     let audio_only = shot.is_audio_only();
-    let can_reuse_mkv = mkv_out.is_file()
-        && std::fs::metadata(&mkv_out).is_ok_and(|m| m.len() > 0)
-        && (fallback_marker.is_file() || audio_only || binaries.bmxtranswrap.is_none());
-    if can_reuse_mkv {
-        return Ok(mkv_out);
-    }
 
     if cancel.load(Ordering::Relaxed) {
         return Err(CameraCardError::Cancelled);
@@ -1047,6 +1188,56 @@ mod tests {
         assert_eq!(scan.media_files.len(), 2);
         assert!(scan.media_files[0].ends_with("C0002.MP4"));
         assert!(scan.media_files[1].ends_with("C0010.MP4"));
+    }
+
+    #[test]
+    fn prunes_unused_p2_rewraps_and_keeps_recent_ones() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(20 * 86_400);
+        let write = |name: &str, modified: SystemTime| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").expect("write");
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(modified))
+                .expect("set mtime");
+        };
+        // A shot last imported 20 days ago, with its markers.
+        write("P2-OLD-1.mxf", old);
+        write("P2-OLD-1.mxf.amc-p2-card-root", old);
+        // A recent shot whose Matroska rewrap an MXF rewrap superseded long ago.
+        write("P2-NEW-2.mxf", now);
+        write("P2-NEW-2.mkv", old);
+        write("P2-NEW-2.mkv.amc-fallback", old);
+        // A recent Matroska-only shot, and an abandoned partial rewrap.
+        write("P2-MKV-1.mkv", now);
+        write("P2-MKV-1.mkv.amc-fallback", now);
+        write("P2-MKV-1.tmp.1234.mkv", old);
+
+        let removed = prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION);
+        assert_eq!(removed, 5);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["P2-MKV-1.mkv", "P2-MKV-1.mkv.amc-fallback", "P2-NEW-2.mxf"]);
+        assert_eq!(prune_p2_rewrap_cache(&dir.path().join("missing"), now, P2_REWRAP_RETENTION), 0);
+    }
+
+    #[test]
+    fn insufficient_p2_space_reports_needed_and_free_bytes() {
+        let err = CameraCardError::InsufficientSpace {
+            needed: 3 * 1024 * 1024 * 1024,
+            available: 1024 * 1024 * 1024,
+        };
+        let text = err.to_string();
+        assert!(text.starts_with("Not enough free disk space to prepare the P2 clips ("));
+        assert!(text.contains("needed") && text.contains("free"));
     }
 
     #[test]

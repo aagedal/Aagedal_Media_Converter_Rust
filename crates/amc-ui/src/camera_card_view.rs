@@ -134,6 +134,17 @@ impl CameraCardImportView {
                 cx.notify();
             }
         });
+        // Like Swift at launch: drop P2 rewraps no import has used for the retention period.
+        let cache_dir = Self::p2_cache_dir();
+        cx.background_executor()
+            .spawn(async move {
+                amc_media::camera_card::prune_p2_rewrap_cache(
+                    &cache_dir,
+                    std::time::SystemTime::now(),
+                    amc_media::camera_card::P2_REWRAP_RETENTION,
+                );
+            })
+            .detach();
 
         Self {
             binaries,
@@ -322,6 +333,28 @@ impl CameraCardImportView {
         cx.notify();
     }
 
+    /// Checks free space for the shots that still need rewrapping, off the main thread.
+    /// Returns the message to show when there isn't enough.
+    async fn check_p2_space(
+        shots: Vec<amc_core::P2Shot>,
+        cache_dir: &std::path::Path,
+        binaries: &MediaBinaries,
+        cx: &mut gpui::AsyncApp,
+    ) -> Option<String> {
+        if shots.is_empty() {
+            return None;
+        }
+        let (cache_dir, binaries) = (cache_dir.to_path_buf(), binaries.clone());
+        cx.background_executor()
+            .spawn(async move {
+                let refs: Vec<&amc_core::P2Shot> = shots.iter().collect();
+                amc_media::camera_card::check_p2_rewrap_space(&refs, &cache_dir, &binaries)
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .await
+    }
+
     fn p2_cache_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
             && !xdg.trim().is_empty()
@@ -475,7 +508,12 @@ impl CameraCardImportView {
             let total: usize = proposed.iter().map(|g| g.clips.len()).sum::<usize>().max(1);
             let mut done = 0usize;
             let mut out_groups: Vec<(String, Vec<PathBuf>, bool)> = Vec::new();
-            let mut err_msg: Option<String> = None;
+            let shots: Vec<_> = proposed
+                .iter()
+                .flat_map(|g| g.clips.iter().filter_map(|e| e.p2_shot.clone()))
+                .collect();
+            let mut err_msg: Option<String> = Self::check_p2_space(shots, &cache_dir, &binaries, cx).await;
+            let proposed = if err_msg.is_some() { Vec::new() } else { proposed };
 
             'outer: for g in proposed {
                 let group_concat = want_concat && g.compatibility.is_compatible();
@@ -609,7 +647,9 @@ impl CameraCardImportView {
             let total = entries.len().max(1);
             let mut prepared_clips: Vec<MergeClip> = Vec::with_capacity(entries.len());
             let mut prepared_paths: Vec<PathBuf> = Vec::with_capacity(entries.len());
-            let mut err_msg: Option<String> = None;
+            let shots: Vec<_> = entries.iter().filter_map(|e| e.p2_shot.clone()).collect();
+            let mut err_msg: Option<String> = Self::check_p2_space(shots, &cache_dir, &binaries, cx).await;
+            let entries = if err_msg.is_some() { Vec::new() } else { entries };
 
             for (idx, entry) in entries.into_iter().enumerate() {
                 let name = entry.display_name.clone();
