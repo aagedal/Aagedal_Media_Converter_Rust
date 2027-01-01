@@ -193,6 +193,25 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn set_sends_only_changes_in_whole_percent() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut launcher = LauncherProgress {
+            tx: Some(tx),
+            last: None,
+        };
+        // Progress is pushed on every notify, so repeats must not reach D-Bus.
+        launcher.set(None);
+        launcher.set(Some(0.421));
+        launcher.set(Some(0.4249));
+        launcher.set(Some(0.43));
+        launcher.set(Some(0.43));
+        launcher.set(None);
+        launcher.set(None);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Some(42), Some(43), None]);
+    }
+
     #[::core::prelude::v1::test]
     fn launcher_state_rounds_to_whole_percent() {
         assert_eq!(launcher_state(None), None);

@@ -2455,6 +2455,15 @@ impl ConverterAppView {
         .detach();
     }
 
+    /// Shows the batch progress on the launcher icon, or hides it when nothing is encoding.
+    /// `LauncherProgress` skips updates that don't change the whole percent.
+    pub(super) fn sync_launcher_progress(&mut self) {
+        let progress = self
+            .is_converting
+            .then(|| QueueState::overall_progress_with_groups(&self.items, &self.groups));
+        self.launcher_progress.set(progress);
+    }
+
     pub(crate) fn cancel_conversion(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);

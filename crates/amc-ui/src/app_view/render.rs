@@ -72,8 +72,6 @@ impl Render for ConverterAppView {
             window.set_window_title(&desired_title);
             self.last_window_title = desired_title;
         }
-        self.launcher_progress
-            .set(self.is_converting.then_some(f64::from(overall) / 100.0));
 
         let waiting_count = self
             .items

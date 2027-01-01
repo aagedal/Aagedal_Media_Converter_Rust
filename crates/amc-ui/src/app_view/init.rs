@@ -2190,6 +2190,10 @@ impl ConverterAppView {
             launcher_progress: crate::launcher_entry::LauncherProgress::new(),
         };
 
+        // Launcher (dock) progress follows every notify rather than `render`, which stops
+        // while the window is hidden or minimised on Wayland.
+        view._subscriptions
+            .push(cx.observe_self(|view, _| view.sync_launcher_progress()));
         view.start_watch_folder_loop(cx);
         // Scheduled downloads return to the queue after a relaunch (Swift
         // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
