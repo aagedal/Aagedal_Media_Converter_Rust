@@ -403,7 +403,11 @@ impl ConverterAppView {
                         !this.settings.watch_folder_enabled && new_settings.watch_folder_enabled;
                     let preset_changed =
                         this.settings.default_preset != new_settings.default_preset;
+                    let shortcuts_changed = this.settings.shortcuts != new_settings.shortcuts;
                     this.settings = (**new_settings).clone();
+                    if shortcuts_changed {
+                        crate::install_app_menus(&this.settings.shortcuts, cx);
+                    }
                     this.save_settings_safely();
                     if preset_changed {
                         this.selected_preset = this.settings.default_preset;

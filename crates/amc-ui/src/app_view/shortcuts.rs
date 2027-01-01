@@ -666,28 +666,7 @@ impl ConverterAppView {
                     }
                 }
                 ShortcutCommand::OpenMetadata => {
-                    // Swift `handleMetadataShortcut`: several selected clips open the
-                    // comparison, one opens its metadata, none opens the empty viewer.
-                    self.close_active_sheet_if_open(cx);
-                    let all_meta_items: Vec<QueueItem> = self
-                        .items
-                        .iter()
-                        .chain(self.groups.iter().flat_map(|g| g.items.iter()))
-                        .cloned()
-                        .collect();
-                    let selected = self.selected_queue_item_ids();
-                    let ordered: Vec<QueueItemId> = all_meta_items
-                        .iter()
-                        .map(|i| i.id)
-                        .filter(|id| selected.contains(id))
-                        .collect();
-                    if ordered.is_empty() {
-                        self.metadata_view.open = true;
-                    } else {
-                        self.metadata_view.open_for_selection(&ordered, &all_meta_items);
-                    }
-                    self.active_page = ActivePage::Metadata;
-                    cx.notify();
+                    self.open_metadata_for_selection(cx);
                 }
                 ShortcutCommand::OpenCropMode => {
                     if self.active_page == ActivePage::Queue

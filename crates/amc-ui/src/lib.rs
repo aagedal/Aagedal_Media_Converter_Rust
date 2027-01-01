@@ -52,9 +52,185 @@ gpui_kit::actions!(
         UndoQueue,
         RedoQueue,
         SelectAllQueue,
-        ShowAbout
+        ShowAbout,
+        NewEncodingGroup,
+        ValidateDcp,
+        ExportSettings,
+        ImportSettings,
+        ShowMetadata
     ]
 );
+
+/// A key context no element uses. Bindings in it never fire; they only give
+/// the macOS menu items their shortcut labels. (Compiled everywhere so Linux
+/// builds type-check it; only macOS calls it.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MENU_LABEL_CONTEXT: &str = "AmcMenuShortcutLabel";
+
+thread_local! {
+    /// Keystrokes bound in [`MENU_LABEL_CONTEXT`] by the last menu install.
+    static MENU_LABEL_KEYSTROKES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The GPUI keystroke for an amc shortcut binding (macOS: primary = ⌘).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn menu_keystroke(binding: &amc_core::KeyBinding) -> String {
+    let mut out = String::new();
+    if binding.alt {
+        out.push_str("alt-");
+    }
+    if binding.shift {
+        out.push_str("shift-");
+    }
+    if binding.primary {
+        out.push_str("cmd-");
+    }
+    out.push_str(&binding.key);
+    out
+}
+
+/// Installs the app menus (Swift `MainAppCommands`). On macOS the items show
+/// the shortcuts chosen in Settings › Shortcuts; call again after they change.
+pub(crate) fn install_app_menus(shortcuts: &amc_core::ShortcutMap, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    bind_menu_shortcut_labels(shortcuts, cx);
+    #[cfg(not(target_os = "macos"))]
+    let _ = shortcuts;
+    cx.set_menus(app_menus());
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bind_menu_shortcut_labels(shortcuts: &amc_core::ShortcutMap, cx: &mut App) {
+    use amc_core::ShortcutCommand as C;
+    let Ok(predicate) = KeyBindingContextPredicate::parse(MENU_LABEL_CONTEXT) else {
+        return;
+    };
+    let predicate: std::rc::Rc<KeyBindingContextPredicate> = predicate.into();
+    let mut labels: Vec<(String, Box<dyn Action>)> = vec![
+        (
+            menu_keystroke(&shortcuts.binding_for(C::OpenFiles)),
+            Box::new(OpenFiles),
+        ),
+        (
+            menu_keystroke(&shortcuts.binding_for(C::ImportCameraCard)),
+            Box::new(ImportCameraCard),
+        ),
+        (
+            menu_keystroke(&shortcuts.binding_for(C::OpenQuickUrlOverlay)),
+            Box::new(OpenDownloadOverlay),
+        ),
+        (
+            menu_keystroke(&shortcuts.binding_for(C::ToggleSettings)),
+            Box::new(OpenSettings),
+        ),
+        (
+            menu_keystroke(&shortcuts.binding_for(C::StartOrCancelConversion)),
+            Box::new(StartOrCancelConversion),
+        ),
+        (
+            menu_keystroke(&shortcuts.binding_for(C::ToggleInspector)),
+            Box::new(ToggleInspector),
+        ),
+        (
+            menu_keystroke(&shortcuts.binding_for(C::NewEncodingGroup)),
+            Box::new(NewEncodingGroup),
+        ),
+        (
+            menu_keystroke(&shortcuts.binding_for(C::OpenMetadata)),
+            Box::new(ShowMetadata),
+        ),
+    ];
+    // Fixed queue shortcuts (not rebindable).
+    labels.push(("cmd-z".to_string(), Box::new(UndoQueue)));
+    labels.push(("cmd-shift-z".to_string(), Box::new(RedoQueue)));
+    labels.push(("cmd-a".to_string(), Box::new(SelectAllQueue)));
+
+    let mut bindings = Vec::new();
+    // Hide the previous labels: a later `NoAction` binding with the same
+    // keystroke and context disables earlier ones for menu display.
+    let previous = MENU_LABEL_KEYSTROKES.with(|k| std::mem::take(&mut *k.borrow_mut()));
+    for keystroke in &previous {
+        if let Ok(binding) =
+            KeyBinding::load(keystroke, Box::new(NoAction), Some(predicate.clone()), false, None, cx)
+        {
+            bindings.push(binding);
+        }
+    }
+    let mut installed = Vec::new();
+    for (keystroke, action) in labels {
+        // Only ⌘ shortcuts become menu key equivalents, so AppKit never
+        // fires a menu item for a plain key typed into a field.
+        if !keystroke.contains("cmd-") {
+            continue;
+        }
+        if let Ok(binding) =
+            KeyBinding::load(&keystroke, action, Some(predicate.clone()), false, None, cx)
+        {
+            bindings.push(binding);
+            installed.push(keystroke);
+        }
+    }
+    MENU_LABEL_KEYSTROKES.with(|k| *k.borrow_mut() = installed);
+    cx.bind_keys(bindings);
+}
+
+fn app_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "Aagedal Media Converter".into(),
+            items: vec![
+                MenuItem::action("About Aagedal Media Converter", ShowAbout),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Aagedal Media Converter", Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Encoding Group", NewEncodingGroup),
+                MenuItem::separator(),
+                MenuItem::action("Add Files…", OpenFiles),
+                MenuItem::action("Import Memory Card…", ImportCameraCard),
+                MenuItem::action("Download from URL…", OpenDownloadOverlay),
+                MenuItem::separator(),
+                MenuItem::action("Validate DCP…", ValidateDcp),
+                MenuItem::separator(),
+                MenuItem::action("Export Settings…", ExportSettings),
+                MenuItem::action("Import Settings…", ImportSettings),
+                MenuItem::separator(),
+                MenuItem::action("Start / Stop Conversion", StartOrCancelConversion),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::action("Undo Queue Change", UndoQueue),
+                MenuItem::action("Redo Queue Change", RedoQueue),
+                MenuItem::separator(),
+                MenuItem::action("Select All Queue Items", SelectAllQueue),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Toggle Clip Inspector", ToggleInspector),
+                MenuItem::action("Merge & Stitching Timeline", ToggleMerge),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Window".into(),
+            items: vec![MenuItem::action("Show Metadata", ShowMetadata)],
+            disabled: false,
+        },
+    ]
+}
 
 /// Reveals a file or directory in the native OS file manager (Finder / Explorer / xdg-open).
 pub(crate) fn reveal_path_on_disk(path: &Path) {
@@ -148,48 +324,7 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         #[cfg(not(target_os = "macos"))]
         cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
-        cx.set_menus(vec![
-            Menu {
-                name: "Aagedal Media Converter".into(),
-                items: vec![
-                    MenuItem::action("About Aagedal Media Converter", ShowAbout),
-                    MenuItem::separator(),
-                    MenuItem::action("Settings…", OpenSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Aagedal Media Converter", Quit),
-                ],
-                disabled: false,
-            },
-            Menu {
-                name: "File".into(),
-                items: vec![
-                    MenuItem::action("Add Files…", OpenFiles),
-                    MenuItem::action("Import Memory Card…", ImportCameraCard),
-                    MenuItem::action("Download from URL…", OpenDownloadOverlay),
-                    MenuItem::separator(),
-                    MenuItem::action("Start / Stop Conversion", StartOrCancelConversion),
-                ],
-                disabled: false,
-            },
-            Menu {
-                name: "Edit".into(),
-                items: vec![
-                    MenuItem::action("Undo Queue Change", UndoQueue),
-                    MenuItem::action("Redo Queue Change", RedoQueue),
-                    MenuItem::separator(),
-                    MenuItem::action("Select All Queue Items", SelectAllQueue),
-                ],
-                disabled: false,
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Toggle Clip Inspector", ToggleInspector),
-                    MenuItem::action("Toggle Merge & Timeline", ToggleMerge),
-                ],
-                disabled: false,
-            },
-        ]);
+        install_app_menus(&amc_core::AppSettings::load().shortcuts, cx);
 
         let make_window_options = |cx: &App| {
             let saved_settings = amc_core::AppSettings::load();
@@ -768,5 +903,29 @@ fn decode_file_url(raw: &str) -> Option<PathBuf> {
         Some(PathBuf::from(trimmed))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use amc_core::{KeyBinding as AmcKeyBinding, ShortcutCommand, ShortcutMap};
+
+    #[::core::prelude::v1::test]
+    fn menu_keystrokes_parse_for_every_default_shortcut() {
+        assert_eq!(menu_keystroke(&AmcKeyBinding::primary("g")), "cmd-g");
+        assert_eq!(
+            menu_keystroke(&AmcKeyBinding::new("t", true, true, true)),
+            "alt-shift-cmd-t"
+        );
+        let map = ShortcutMap::default();
+        for cmd in ShortcutCommand::ALL {
+            let keystroke = menu_keystroke(&map.binding_for(*cmd));
+            assert!(
+                Keystroke::parse_with_os(&keystroke, OperatingSystem::Mac).is_ok(),
+                "{cmd:?}: {keystroke}"
+            );
+        }
+        assert!(KeyBindingContextPredicate::parse(MENU_LABEL_CONTEXT).is_ok());
     }
 }

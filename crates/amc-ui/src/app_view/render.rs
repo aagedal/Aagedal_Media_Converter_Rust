@@ -1392,6 +1392,33 @@ impl Render for ConverterAppView {
                 }
                 cx.notify();
             }))
+            // Swift `MainAppCommands` menu items.
+            .on_action(cx.listener(|this, _: &crate::NewEncodingGroup, window, cx| {
+                this.create_empty_group(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ValidateDcp, _, cx| {
+                this.close_active_sheet_if_open(cx);
+                this.show_tools_menu = false;
+                this.sync_history_view(cx);
+                this.history_view.update(cx, |hv, cx| hv.open_dcp_validator(cx));
+                this.active_page = ActivePage::History;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::ExportSettings, window, cx| {
+                this.close_active_sheet_if_open(cx);
+                this.open_settings_tab(crate::settings_view::SettingsTab::ToolDiagnostics, window, cx);
+                this.settings_view
+                    .update(cx, |sv, cx| sv.export_settings_snapshot_dialog(cx));
+            }))
+            .on_action(cx.listener(|this, _: &crate::ImportSettings, window, cx| {
+                this.close_active_sheet_if_open(cx);
+                this.open_settings_tab(crate::settings_view::SettingsTab::ToolDiagnostics, window, cx);
+                this.settings_view
+                    .update(cx, |sv, cx| sv.import_settings_snapshot_dialog(cx));
+            }))
+            .on_action(cx.listener(|this, _: &crate::ShowMetadata, _, cx| {
+                this.open_metadata_for_selection(cx);
+            }))
             .on_action(cx.listener(|this, _: &crate::UndoQueue, window, cx| {
                 if this.active_page == ActivePage::Queue && this.active_sheet.is_none() {
                     this.undo_queue(window, cx);

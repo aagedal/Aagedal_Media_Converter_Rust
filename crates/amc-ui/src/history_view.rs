@@ -161,6 +161,14 @@ impl HistoryView {
         cx.notify();
     }
 
+    /// Swift's "Validate DCP…" menu item: shows Package Tools and asks for a DCP folder.
+    pub fn open_dcp_validator(&mut self, cx: &mut Context<Self>) {
+        self.embedded_tab = None;
+        self.tab = HistorySubTab::PackageTools;
+        self.pick_and_validate_dcp(cx);
+        cx.notify();
+    }
+
     /// Switches between standalone full-page mode (`None`) and embedded Settings-tab mode (`Some(tab)`).
     pub fn set_embedded_tab(&mut self, embedded: Option<HistorySubTab>, cx: &mut Context<Self>) {
         self.embedded_tab = embedded;

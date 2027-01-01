@@ -2583,7 +2583,7 @@ impl SettingsView {
         div().flex().flex_col().gap_3().child(capture_card).into_any_element()
     }
 
-    pub(super) fn export_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn export_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {
         let json = match self.settings.export_snapshot_json() {
             Ok(j) => j,
             Err(e) => {
@@ -2621,7 +2621,7 @@ impl SettingsView {
         .detach();
     }
 
-    pub(super) fn import_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn import_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
