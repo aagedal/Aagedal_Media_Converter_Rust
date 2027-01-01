@@ -1246,6 +1246,12 @@ impl Render for ConverterAppView {
         } else {
             px(12.0)
         };
+        let shortcut_label =
+            |cmd: ShortcutCommand| self.settings.shortcuts.binding_for(cmd).display_label();
+        let start_sc = shortcut_label(ShortcutCommand::StartOrCancelConversion);
+        let reset_all_sc = shortcut_label(ShortcutCommand::ResetAll);
+        let alt_key = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+        let has_queue_entries = !self.items.is_empty() || !self.groups.is_empty();
         let capsule_btn = |id: &'static str, active: bool| {
             div()
                 .id(id)
@@ -1539,16 +1545,25 @@ impl Render for ConverterAppView {
                                     .gap(px(2.0))
                                     .child(if self.is_converting {
                                         capsule_btn("cancel-encode", true)
-                                            .tooltip(design::tooltip("Stop conversion (Ctrl/Cmd+Enter)"))
+                                            .tooltip(design::tooltip(format!(
+                                                "Cancel all conversions ({start_sc})"
+                                            )))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_conversion(cx);
                                             }))
                                             .child(icon(AmcIcon::StopCircle, 16.0, rgb(0xf87171)))
                                     } else {
                                         capsule_btn("start-encode", false)
-                                            .tooltip(design::tooltip(
-                                                "Start batch conversion (Ctrl/Cmd+Enter · Alt+Click to pick output folder first)",
-                                            ))
+                                            // Swift `ConversionPlayButton` tooltips follow the queue state.
+                                            .tooltip(design::tooltip(if !has_queue_entries {
+                                                "Add files to begin conversion".to_string()
+                                            } else if can_start {
+                                                format!(
+                                                    "Start converting all files ({start_sc}). Hold {alt_key} to select output folder first."
+                                                )
+                                            } else {
+                                                "No files ready to convert".to_string()
+                                            }))
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                 if can_start {
                                                     if ev.modifiers().alt {
@@ -1785,11 +1800,19 @@ impl Render for ConverterAppView {
                                     .gap(px(2.0))
                                     .child(
                                         capsule_btn("reset-all", false)
-                                            .tooltip(design::tooltip(
-                                                "Reset all completed & failed items (Alt+Click to invert clear-edits policy)",
-                                            ))
+                                            // Swift `ResetButton`: the tooltip follows the Reset Clears
+                                            // Edits setting, and the button is off while encoding.
+                                            .tooltip(design::tooltip(if self.settings.reset_clears_edits {
+                                                format!(
+                                                    "Reset all items (clears trim, crop, audio routing). Hold {alt_key} to only reset status. ({reset_all_sc})"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Reset all items to waiting status. Hold {alt_key} to also clear trim, crop, and audio routing. ({reset_all_sc})"
+                                                )
+                                            }))
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                                if has_resettable {
+                                                if has_resettable && !this.is_converting {
                                                     let policy = if ev.modifiers().alt {
                                                         !this.settings.reset_clears_edits
                                                     } else {
@@ -1801,7 +1824,7 @@ impl Render for ConverterAppView {
                                             .child(icon(
                                                 AmcIcon::ResetCircle,
                                                 16.0,
-                                                if has_resettable {
+                                                if has_resettable && !self.is_converting {
                                                     rgb(0xe4e4e7)
                                                 } else {
                                                     design::c_rgb(0x63636c)
@@ -2114,7 +2137,13 @@ impl Render for ConverterAppView {
                                                             .primary()
                                                             .xsmall()
                                                             .disabled(self.is_converting)
-                                                            .label("Group Selected (Ctrl/Cmd+G)")
+                                                            .label(format!(
+                                                                "Group Selected ({})",
+                                                                self.settings
+                                                                    .shortcuts
+                                                                    .binding_for(ShortcutCommand::GroupSelected)
+                                                                    .display_label()
+                                                            ))
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.group_selected_items(
@@ -2567,9 +2596,15 @@ impl Render for ConverterAppView {
                                                                     .xsmall()
                                                                     .label(self.queue_sort.label())
                                                                     .tooltip(if cfg!(target_os = "macos") {
-                                                                        "Cycle queue sort mode (⌃S)"
+                                                                        "Cycle queue sort mode (⌃S)".to_string()
                                                                     } else {
-                                                                        "Cycle queue sort mode (Alt+S)"
+                                                                        format!(
+                                                                            "Cycle queue sort mode ({})",
+                                                                            self.settings
+                                                                                .shortcuts
+                                                                                .binding_for(ShortcutCommand::CycleQueueSort)
+                                                                                .display_label()
+                                                                        )
                                                                     })
                                                                     .on_click(cx.listener(
                                                                         |this, _, _, cx| {

@@ -360,7 +360,13 @@ impl ConverterAppView {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(fg)
-                                    .child("Quick-Select Export Preset  (Ctrl+P)"),
+                                    .child(format!(
+                                        "Quick-Select Export Preset  ({})",
+                                        self.settings
+                                            .shortcuts
+                                            .binding_for(ShortcutCommand::TogglePresetQuickSelect)
+                                            .display_label()
+                                    )),
                             )
                             .child(
                                 Button::new("pqs-close")
