@@ -54,6 +54,28 @@ impl Render for GroupDragPreview {
     }
 }
 
+/// Drag ghost for a grouped clip dragged out of its group.
+struct GroupClipDragPreview {
+    label: String,
+}
+
+impl Render for GroupClipDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(design::radius::MD)
+            .bg(design::surface::POPOVER)
+            .border(design::HAIRLINE)
+            .border_color(design::ring::SELECTED)
+            .shadow(design::shadow::popover())
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xf8fafc))
+            .child(self.label.clone())
+    }
+}
+
 pub struct GroupCardCallbacks {
     pub on_select: GroupAction,
     pub on_context_menu: GroupContextMenuAction,
@@ -1166,7 +1188,16 @@ pub fn render_group_card(
                             .to_string();
 
                         let on_child_ctx = on_child_context_menu.clone();
+                        // Swift: a grouped clip can be dragged out of its group, onto
+                        // another group or between queue rows.
+                        let child_drag_payload = DraggedQueueCard {
+                            id: cid,
+                            label: child.file_name(),
+                            output_path: child_done_out.clone(),
+                            thumbnail: thumb.clone(),
+                        };
                         div()
+                            .id(SharedString::from(format!("grp-child-{gid}-{cid}")))
                             .w_full()
                             .px_3()
                             .py_2()
@@ -1177,6 +1208,11 @@ pub fn render_group_card(
                             .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 on_child_ctx(cid, ev.position, window, cx);
+                            })
+                            .on_drag(child_drag_payload, |drag: &DraggedQueueCard, _, _, cx| {
+                                cx.new(|_| GroupClipDragPreview {
+                                    label: drag.label.clone(),
+                                })
                             })
                             .flex()
                             .items_center()

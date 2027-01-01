@@ -1,4 +1,5 @@
 use super::merge_clips::{MERGE_CLIPS_HELP, MergeClipsState, is_merge_eligible};
+use crate::queue_card::DraggedQueueCard;
 use super::*;
 
 impl Render for ConverterAppView {
@@ -399,33 +400,7 @@ impl Render for ConverterAppView {
                     }),
                     on_drop_queue_card: Box::new(move |gid, item_id, window, cx| {
                         e_drop_card.update(cx, |this, cx| {
-                            if this
-                                .groups
-                                .iter()
-                                .any(|g| g.id == gid && g.effective_status() == ConversionStatus::Converting)
-                            {
-                                return;
-                            }
-                            if let Some(pos) = this.items.iter().position(|i| i.id == item_id) {
-                                if this.items[pos].status == ConversionStatus::Converting
-                                    || this.items[pos].is_downloading()
-                                {
-                                    return;
-                                }
-                                let moved = this.items.remove(pos);
-                                if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
-                                    g.items.push(moved);
-                                    if g.sequential_naming_enabled {
-                                        g.normalize_sequential_naming();
-                                    }
-                                    if this.selected_item_id == Some(item_id) {
-                                        this.selected_item_id = None;
-                                        this.clear_inspector_inputs(window, cx);
-                                    }
-                                    this.persist_last_session();
-                                    cx.notify();
-                                }
-                            }
+                            this.drop_queue_items_into_group(gid, item_id, window, cx);
                         });
                     }),
                     on_drop_external_paths: Box::new(move |gid, paths, _, cx| {
@@ -880,15 +855,7 @@ impl Render for ConverterAppView {
                     }),
                     on_reorder: Box::new(move |dragged_id, target_id, _, cx| {
                         e_reorder.update(cx, |this, cx| {
-                            let from = this.items.iter().position(|i| i.id == dragged_id);
-                            let to = this.items.iter().position(|i| i.id == target_id);
-                            if let (Some(from_idx), Some(to_idx)) = (from, to)
-                                && from_idx != to_idx
-                            {
-                                let moved = this.items.remove(from_idx);
-                                this.items.insert(to_idx, moved);
-                                cx.notify();
-                            }
+                            this.drop_queue_items_on_item(dragged_id, Some(target_id), cx);
                         });
                     }),
                     on_toggle_date_tag: Box::new(move |id, _, cx| {
@@ -2439,7 +2406,42 @@ impl Render for ConverterAppView {
                                         )
                                 })
                                 .children(group_cards)
-                                .children(cards),
+                                .children(cards)
+                                // Swift: dropping below the last row moves clips to the
+                                // end of the queue, taking grouped clips out of their group.
+                                .when(has_queue_entries, |el| {
+                                    let dragging = cx.has_active_drag();
+                                    el.child(
+                                        div()
+                                            .id("queue-end-drop-zone")
+                                            .w_full()
+                                            .h(px(44.0))
+                                            .rounded(design::radius::MD)
+                                            .border(design::HAIRLINE)
+                                            .border_color(rgba(0x00000000))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .drag_over::<DraggedQueueCard>(|style, _, _, _| {
+                                                style
+                                                    .border_color(design::ring::DRAG_OVER)
+                                                    .bg(design::surface::CARD_DRAG_OVER)
+                                            })
+                                            .on_drop(cx.listener(
+                                                |this, drag: &DraggedQueueCard, _, cx| {
+                                                    this.drop_queue_items_on_item(drag.id, None, cx);
+                                                },
+                                            ))
+                                            .when(dragging, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child("Drop here to move clips to the end of the queue"),
+                                                )
+                                            }),
+                                    )
+                                }),
                                 )
                                 // Compact active-filter pill (only shown when overlay is closed AND a filter/search is hiding clips)
                                 .when(!self.show_queue_filter_overlay && has_active_filter, |wrap| {

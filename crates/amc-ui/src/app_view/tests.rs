@@ -140,3 +140,44 @@ fn recursive_generations_prompt_accepts_two_to_one_hundred() {
     assert_eq!(parse_recursive_generations("5.5"), None);
     assert_eq!(parse_recursive_generations(""), None);
 }
+
+#[::core::prelude::v1::test]
+fn dragging_clips_out_of_groups_and_into_other_groups() {
+    use super::queue::take_dragged_queue_items;
+    let clip = |name: &str| QueueItem::new(PathBuf::from(format!("/clips/{name}")));
+    let a = clip("a.mov");
+    let b = clip("b.mov");
+    let mut busy = clip("busy.mov");
+    busy.status = ConversionStatus::Converting;
+    let mut grouped = clip("g.mov");
+    grouped.custom_output_stem = Some("Show_001".into());
+    grouped.output_name_index = Some(2);
+    let mut group = EncodingGroup::new("Show", vec![grouped.clone(), clip("h.mov")]);
+    group.concat_enabled = false;
+    group.sequential_naming_enabled = true;
+    let gid = group.id;
+    let mut items = vec![a.clone(), b.clone(), busy.clone()];
+    let mut groups = vec![group];
+
+    // Into a group: encoding clips stay; clips of the target group stay.
+    let moved = take_dragged_queue_items(
+        &mut items,
+        &mut groups,
+        &[a.id, busy.id, grouped.id],
+        Some(gid),
+    );
+    assert_eq!(moved.iter().map(|i| i.id).collect::<Vec<_>>(), vec![a.id]);
+    assert_eq!(items.len(), 2);
+    assert_eq!(groups[0].items.len(), 2);
+
+    // Out of a group: the clip leaves with its group naming cleared.
+    let moved = take_dragged_queue_items(&mut items, &mut groups, &[grouped.id, busy.id], None);
+    assert_eq!(
+        moved.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![grouped.id, busy.id],
+        "reordering within the queue may move an encoding clip"
+    );
+    assert_eq!(moved[0].custom_output_stem, None);
+    assert_eq!(moved[0].output_name_index, None);
+    assert_eq!(groups[0].items.len(), 1);
+}

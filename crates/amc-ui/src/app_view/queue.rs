@@ -498,6 +498,115 @@ impl ConverterAppView {
         }
     }
 
+    /// Swift queue drag: dragging a clip that is part of a multi-selection
+    /// carries the whole selection, in queue order (groups first, as shown).
+    pub(super) fn dragged_queue_item_ids(&self, dragged: QueueItemId) -> Vec<QueueItemId> {
+        let selection = self.selected_queue_item_ids();
+        if selection.len() < 2 || !selection.contains(&dragged) {
+            return vec![dragged];
+        }
+        self.groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(|i| i.id))
+            .chain(self.items.iter().map(|i| i.id))
+            .filter(|id| selection.contains(id))
+            .collect()
+    }
+
+    /// Swift drop on a group header: moves the dragged clips (and the rest of
+    /// the selection) into the group and clears their own presets, since
+    /// grouped clips follow the group's preset.
+    pub(super) fn drop_queue_items_into_group(
+        &mut self,
+        gid: EncodingGroupId,
+        dragged: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .groups
+            .iter()
+            .any(|g| g.id == gid && g.effective_status() != ConversionStatus::Converting)
+        {
+            return;
+        }
+        let ids = self.dragged_queue_item_ids(dragged);
+        let snapshot = (self.items.clone(), self.groups.clone());
+        let mut moved =
+            take_dragged_queue_items(&mut self.items, &mut self.groups, &ids, Some(gid));
+        if moved.is_empty() {
+            return;
+        }
+        if !self.is_converting {
+            self.push_queue_undo_state(snapshot);
+        }
+        for item in &mut moved {
+            item.preset_override = None;
+        }
+        let moved_ids: Vec<QueueItemId> = moved.iter().map(|i| i.id).collect();
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+            g.items.extend(moved);
+            if g.sequential_naming_enabled {
+                g.normalize_sequential_naming();
+            }
+        }
+        self.selected_item_ids.retain(|id| !moved_ids.contains(id));
+        if self.selected_item_id.is_some_and(|id| moved_ids.contains(&id)) {
+            self.selected_item_id = None;
+            self.clear_inspector_inputs(window, cx);
+        }
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift drop between rows: moves the dragged clips (and the rest of the
+    /// selection) next to `target`. Clips dragged out of a group become
+    /// ungrouped. `target` of `None` means the end of the queue.
+    pub(super) fn drop_queue_items_on_item(
+        &mut self,
+        dragged: QueueItemId,
+        target: Option<QueueItemId>,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.dragged_queue_item_ids(dragged);
+        if target.is_some_and(|t| ids.contains(&t)) {
+            return;
+        }
+        let target_pos = match target {
+            Some(t) => match self.items.iter().position(|i| i.id == t) {
+                Some(pos) => Some(pos),
+                None => return,
+            },
+            None => None,
+        };
+        // Like the single-card reorder: a block coming from above the target
+        // lands after it, anything else lands before it.
+        let first_from = ids
+            .iter()
+            .filter_map(|id| self.items.iter().position(|i| i.id == *id))
+            .min();
+        let after = matches!((first_from, target_pos), (Some(f), Some(t)) if f < t);
+        let moves_out_of_groups = ids
+            .iter()
+            .any(|id| !self.items.iter().any(|i| i.id == *id));
+        let snapshot = (self.items.clone(), self.groups.clone());
+        let moved = take_dragged_queue_items(&mut self.items, &mut self.groups, &ids, None);
+        if moved.is_empty() {
+            return;
+        }
+        if moves_out_of_groups && !self.is_converting {
+            self.push_queue_undo_state(snapshot);
+        }
+        let insert_at = match target.and_then(|t| self.items.iter().position(|i| i.id == t)) {
+            Some(pos) if after => pos + 1,
+            Some(pos) => pos,
+            None => self.items.len(),
+        };
+        self.items.splice(insert_at..insert_at, moved);
+        self.persist_last_session();
+        cx.notify();
+    }
+
     pub(super) fn batch_toggle_mute_selected(&mut self, cx: &mut Context<Self>) {
         let ids = self.selected_queue_item_ids();
         if ids.len() == 1 {
@@ -828,8 +937,12 @@ impl ConverterAppView {
     }
 
     pub(super) fn push_queue_undo_snapshot(&mut self) {
-        self.queue_undo_stack
-            .push((self.items.clone(), self.groups.clone()));
+        self.push_queue_undo_state((self.items.clone(), self.groups.clone()));
+    }
+
+    /// Records a queue state taken earlier (e.g. before a drag moved clips).
+    fn push_queue_undo_state(&mut self, state: (Vec<QueueItem>, Vec<EncodingGroup>)) {
+        self.queue_undo_stack.push(state);
         if self.queue_undo_stack.len() > 20 {
             self.queue_undo_stack.remove(0);
         }
@@ -2549,6 +2662,49 @@ impl ConverterAppView {
         cx.notify();
     }
 
+}
+
+/// Takes the dragged clips out of the ungrouped queue and their groups, in
+/// order. Clips that are encoding or downloading stay put unless they only
+/// move within the ungrouped queue; clips already in `target_group` and clips
+/// in a group that is encoding stay too.
+pub(super) fn take_dragged_queue_items(
+    items: &mut Vec<QueueItem>,
+    groups: &mut [EncodingGroup],
+    ids: &[QueueItemId],
+    target_group: Option<EncodingGroupId>,
+) -> Vec<QueueItem> {
+    let mut moved = Vec::new();
+    for &id in ids {
+        if let Some(pos) = items.iter().position(|i| i.id == id) {
+            let busy = items[pos].status == ConversionStatus::Converting || items[pos].is_downloading();
+            if target_group.is_some() && busy {
+                continue;
+            }
+            moved.push(items.remove(pos));
+            continue;
+        }
+        let Some(g) = groups.iter_mut().find(|g| g.items.iter().any(|i| i.id == id)) else {
+            continue;
+        };
+        if Some(g.id) == target_group || g.effective_status() == ConversionStatus::Converting {
+            continue;
+        }
+        let Some(pos) = g.items.iter().position(|i| {
+            i.id == id && i.status != ConversionStatus::Converting && !i.is_downloading()
+        }) else {
+            continue;
+        };
+        let mut item = g.items.remove(pos);
+        // Swift `clearGroupOutputNameIndex`: group naming no longer applies.
+        if g.sequential_naming_enabled {
+            item.custom_output_stem = None;
+            g.normalize_sequential_naming();
+        }
+        item.output_name_index = None;
+        moved.push(item);
+    }
+    moved
 }
 
 /// Picks a tip index other than `current` from `seed` (Swift `randomTip(excluding:)`).
