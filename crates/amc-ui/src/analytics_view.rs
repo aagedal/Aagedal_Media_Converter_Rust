@@ -6,6 +6,7 @@ use amc_core::{
     SilenceInterval, VideoEventKind, VideoEventReport, VideoQualityMetrics, VmafModel,
     format_bitrate, format_duration, format_timecode, suggest_non_silent_trim,
 };
+use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
 use amc_media::{
     AnalyticsError, CancelFlag, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
     analyze_audio_phase, analyze_bitrate_stream, analyze_loudness, detect_silence,
@@ -155,11 +156,15 @@ pub struct AnalyticsView {
 
     // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
     bitrate_audio_stream: bool,
+    /// Averaging window in seconds; zero picks the automatic window.
     bitrate_bucket_secs: f64,
     bitrate_result: Option<BitrateAnalysisReport>,
     bitrate_encoded_result: Option<BitrateAnalysisReport>,
     bitrate_show_keyframes: bool,
+    /// Selected chart bar (not bucket) index.
     bitrate_selected_bucket: Option<usize>,
+    /// Whether the loaded bitrate reports are for the audio stream.
+    bitrate_result_is_audio: bool,
     audio_peak_threshold_dbfs: f64,
     audio_peak_result: Option<AudioPeakReport>,
     audio_phase_result: Option<AudioPhaseReport>,
@@ -247,11 +252,12 @@ impl AnalyticsView {
             preview_frame: None,
             preview_frame_loading: false,
             bitrate_audio_stream: false,
-            bitrate_bucket_secs: 1.0,
+            bitrate_bucket_secs: 0.0,
             bitrate_result: None,
             bitrate_encoded_result: None,
             bitrate_show_keyframes: true,
             bitrate_selected_bucket: None,
+            bitrate_result_is_audio: false,
             audio_peak_threshold_dbfs: -0.5,
             audio_peak_result: None,
             audio_phase_result: None,
@@ -788,8 +794,11 @@ impl AnalyticsView {
             return;
         };
 
-        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
-        let bucket_secs = self.bitrate_bucket_secs.clamp(0.25, 10.0);
+        // `V` skips attached pictures such as cover art.
+        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "V:0" };
+        // The window is applied once both reports are in, so they share one.
+        let bucket_secs = 0.0;
+        let audio_stream = self.bitrate_audio_stream;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
@@ -820,6 +829,8 @@ impl AnalyticsView {
                         view.bitrate_result = Some(report);
                         view.bitrate_encoded_result = None;
                         view.bitrate_selected_bucket = None;
+                        view.bitrate_result_is_audio = audio_stream;
+                        view.apply_bitrate_window();
                         view.notice = None;
                     }
                     Err(AnalyticsError::Cancelled) => {
@@ -831,6 +842,44 @@ impl AnalyticsView {
             });
         })
         .detach();
+    }
+
+    /// Longest duration among the loaded bitrate reports; the chart's shared seconds axis.
+    fn bitrate_axis_secs(&self) -> f64 {
+        self.bitrate_result
+            .iter()
+            .chain(self.bitrate_encoded_result.iter())
+            .map(|r| r.duration_secs)
+            .fold(0.0, f64::max)
+    }
+
+    /// The chosen averaging window if it's offered for the loaded duration, else the automatic
+    /// one (Swift `BitrateAnalysisView.windowSize`).
+    fn effective_bitrate_window(&self) -> f64 {
+        let duration = self.bitrate_axis_secs();
+        let choice = self.bitrate_bucket_secs;
+        if choice > 0.0
+            && bitrate_window_choices(duration)
+                .iter()
+                .any(|w| (w - choice).abs() < 1e-9)
+        {
+            choice
+        } else {
+            automatic_bitrate_window(duration)
+        }
+    }
+
+    /// Re-buckets the loaded reports for the current window without rescanning.
+    fn apply_bitrate_window(&mut self) {
+        let window = self.effective_bitrate_window();
+        for report in self
+            .bitrate_result
+            .iter_mut()
+            .chain(self.bitrate_encoded_result.iter_mut())
+        {
+            report.set_window(window);
+        }
+        self.bitrate_selected_bucket = None;
     }
 
     fn run_bitrate_compare_analysis(&mut self, cx: &mut Context<Self>) {
@@ -857,8 +906,11 @@ impl AnalyticsView {
             return;
         };
 
-        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
-        let bucket_secs = self.bitrate_bucket_secs.clamp(0.25, 10.0);
+        // `V` skips attached pictures such as cover art.
+        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "V:0" };
+        // The window is applied once both reports are in, so they share one.
+        let bucket_secs = 0.0;
+        let audio_stream = self.bitrate_audio_stream;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
@@ -887,6 +939,8 @@ impl AnalyticsView {
                         view.bitrate_result = Some(src_rep);
                         view.bitrate_encoded_result = Some(enc_rep);
                         view.bitrate_selected_bucket = None;
+                        view.bitrate_result_is_audio = audio_stream;
+                        view.apply_bitrate_window();
                         view.notice = None;
                     }
                     Err(AnalyticsError::Cancelled) => {
@@ -1161,6 +1215,326 @@ impl AnalyticsView {
 
     /// Comparison summary, timing warnings and the "Additional Metrics" list shown under the
     /// quality results (Swift `AnalyticsResultsView` comparison + `missingMetricsSection`).
+    /// "Averaging window" picker: Automatic plus the windows offered for the loaded duration.
+    fn render_bitrate_window_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme_muted = cx.theme().muted_foreground;
+        let loaded = self.bitrate_result.is_some();
+        let duration = self.bitrate_axis_secs();
+        let effective = self.effective_bitrate_window();
+        let auto_active = self.bitrate_bucket_secs <= 0.0
+            || (loaded && (effective - self.bitrate_bucket_secs).abs() > 1e-9);
+        let auto_label = if loaded {
+            format!("Automatic ({})", bitrate_window_label(automatic_bitrate_window(duration)))
+        } else {
+            "Automatic".to_string()
+        };
+        let auto_btn = Button::new("an-br-win-auto")
+            .xsmall()
+            .label(auto_label)
+            .tooltip("Keeps the chart at or below 1,000 windows");
+        let auto_btn = if auto_active { auto_btn.primary() } else { auto_btn.ghost() };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(theme_muted).child("Averaging window:"))
+            .child(auto_btn.on_click(cx.listener(|this, _, _, cx| {
+                this.bitrate_bucket_secs = 0.0;
+                this.apply_bitrate_window();
+                cx.notify();
+            })))
+            .children(bitrate_window_choices(duration).into_iter().enumerate().map(|(widx, secs)| {
+                let active = !auto_active && (self.bitrate_bucket_secs - secs).abs() < 1e-9;
+                let b = Button::new(("an-br-win", widx))
+                    .xsmall()
+                    .label(bitrate_window_label(secs))
+                    .tooltip("Bitrate averaging window");
+                let b = if active { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    this.bitrate_bucket_secs = secs;
+                    this.apply_bitrate_window();
+                    cx.notify();
+                }))
+            }))
+            .into_any_element()
+    }
+
+    /// Bitrate chart on one seconds axis (each file from its own first frame) plus the
+    /// per-file summary table (Swift `BitrateChart` + `BitrateAnalysisView.summary`).
+    fn render_bitrate_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        const MAX_BARS: usize = 120;
+        struct Bar {
+            start_secs: f64,
+            src: Option<(u64, u32)>,
+            enc: Option<(u64, u32)>,
+        }
+        let Some(br) = self.bitrate_result.as_ref() else {
+            return div().into_any_element();
+        };
+        let theme_muted = cx.theme().muted_foreground;
+        let enc_opt = self.bitrate_encoded_result.as_ref();
+        let is_video = !self.bitrate_result_is_audio;
+        let axis = self.bitrate_axis_secs().max(0.001);
+        let window = if br.window_secs > 0.0 { br.window_secs } else { axis };
+        let total_windows = br
+            .buckets
+            .len()
+            .max(enc_opt.map_or(0, |e| e.buckets.len()))
+            .max(1);
+        // Both reports share the window, so bucket i covers the same seconds in each.
+        let per_bar = total_windows.div_ceil(MAX_BARS).max(1);
+        let bar_count = total_windows.div_ceil(per_bar);
+        let slot_secs = per_bar as f64 * window;
+        let peak_ref = (br.max_bps.max(enc_opt.map_or(0, |e| e.max_bps)).max(1) as f64 * 1.08) as f32;
+        let slot = |r: &BitrateAnalysisReport, i: usize| -> Option<(u64, u32)> {
+            let range = r.buckets.get(i * per_bar..((i + 1) * per_bar).min(r.buckets.len()))?;
+            (!range.is_empty()).then(|| {
+                (
+                    range.iter().map(|b| b.bitrate_bps).max().unwrap_or(0),
+                    range.iter().map(|b| b.keyframe_count).sum(),
+                )
+            })
+        };
+        let bars: Vec<Bar> = (0..bar_count)
+            .map(|i| Bar {
+                start_secs: i as f64 * slot_secs,
+                src: slot(br, i),
+                enc: enc_opt.and_then(|e| slot(e, i)),
+            })
+            .collect();
+        let height = |bps: u64| -> f32 {
+            let h = (bps as f32 / peak_ref).clamp(0.0, 1.0);
+            if bps > 0 { h.max(0.02) } else { 0.0 }
+        };
+        let show_kf = self.bitrate_show_keyframes && is_video;
+        let seek_item_id = self.selected_item_id;
+        let sel_idx = self.bitrate_selected_bucket.filter(|&i| i < bars.len());
+
+        let readout = sel_idx.map(|i| {
+            let bar = &bars[i];
+            let when = if per_bar == 1 {
+                format!("{:.2} s", bar.start_secs)
+            } else {
+                format!(
+                    "Peak window in {:.1}–{:.1} s",
+                    bar.start_secs,
+                    (bar.start_secs + slot_secs).min(axis)
+                )
+            };
+            let value = |v: Option<(u64, u32)>| v.map_or("—".to_string(), |(bps, _)| format_bitrate(bps));
+            let mut parts = vec![when, format!("Source: {}", value(bar.src))];
+            if enc_opt.is_some() {
+                parts.push(format!("Encoded: {}", value(bar.enc)));
+            }
+            if is_video {
+                parts.push(format!("{} KF", bar.src.map_or(0, |(_, k)| k)));
+            }
+            parts.join(" · ")
+        });
+        let legend = if enc_opt.is_some() {
+            "Blue = Source · Green = Encoded · Lines = averages · Amber = Keyframes · Click a bar to seek"
+        } else {
+            "Yellow line = Average bitrate · Amber = Keyframes · Click a bar to seek"
+        };
+        let mut range_label = format!(
+            "0:00 – {} · {} window",
+            format_duration(axis),
+            bitrate_window_label(window)
+        );
+        if per_bar > 1 {
+            range_label.push_str(&format!(" · {per_bar} windows per bar"));
+        }
+
+        let mut series: Vec<(&'static str, Rgba, &BitrateAnalysisReport)> =
+            vec![("Source", rgb(0x3b82f6), br)];
+        if let Some(enc) = enc_opt {
+            series.push(("Encoded", rgb(0x22c55e), enc));
+        }
+        let header = |w: f32, label: &'static str| {
+            div()
+                .w(px(w))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme_muted)
+                .child(label)
+        };
+        let cell = |w: f32, value: String| div().w(px(w)).flex_shrink_0().text_sm().child(value);
+        let table = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(header(96.0, "File"))
+                    .child(header(104.0, "Average"))
+                    .child(header(104.0, "Peak"))
+                    .child(header(104.0, "Lowest"))
+                    .when(is_video, |el| {
+                        el.child(header(118.0, "Keyframe interval"))
+                            .child(header(80.0, "Keyframes"))
+                    })
+                    .child(header(90.0, "Size")),
+            )
+            .children(series.iter().map(|(name, color, r)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(8.0)).rounded_full().bg(*color))
+                            .child(div().text_sm().child(*name)),
+                    )
+                    .child(cell(104.0, format_bitrate(r.average_bps)))
+                    .child(cell(104.0, format_bitrate(r.max_bps)))
+                    .child(cell(104.0, format_bitrate(r.min_bps)))
+                    .when(is_video, |el| {
+                        el.child(cell(118.0, r.keyframe_interval_label()))
+                            .child(cell(80.0, r.total_keyframes.to_string()))
+                    })
+                    .child(cell(90.0, format_bytes(r.total_bytes)))
+            }));
+        let ratio_note = enc_opt.filter(|_| br.average_bps > 0).map(|enc| {
+            format!(
+                "Encoded average is {:.1}% of the source average.",
+                enc.average_bps as f64 / br.average_bps as f64 * 100.0
+            )
+        });
+
+        let avg_line = |r: &BitrateAnalysisReport, color: u32| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(relative((r.average_bps as f32 / peak_ref).clamp(0.0, 0.98)))
+                .h(px(1.5))
+                .bg(rgba(color))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme_muted)
+                    .child(readout.unwrap_or_else(|| legend.to_string()))
+                    .child(range_label),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(82.0))
+                    .px_2()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .bg(design::surface::WELL)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .relative()
+                    .flex()
+                    .items_end()
+                    .gap(px(if bar_count > 96 { 1.0 } else { 2.0 }))
+                    .children(bars.into_iter().enumerate().map(|(i, bar)| {
+                        let is_sel = sel_idx == Some(i);
+                        let t = bar.start_secs;
+                        div()
+                            .id(SharedString::from(format!("an-br-bar-{i}")))
+                            .flex_1()
+                            .h_full()
+                            .relative()
+                            .flex()
+                            .items_end()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bitrate_selected_bucket = Some(i);
+                                if let Some(id) = seek_item_id {
+                                    cx.emit(AnalyticsEvent::SeekPreview {
+                                        item_id: id,
+                                        time_secs: t,
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                            .when_some(bar.src, |el, (bps, _)| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .h(relative(height(bps)))
+                                        .rounded(px(2.0))
+                                        .bg(if is_sel { rgb(0x60a5fa) } else { rgb(0x3b82f6) }),
+                                )
+                            })
+                            .when_some(bar.enc, |el, (bps, _)| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(relative(height(bps)))
+                                        .rounded(px(2.0))
+                                        .bg(rgba(0x22c55ecc)),
+                                )
+                            })
+                            .when(show_kf && bar.src.is_some_and(|(_, k)| k > 0), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(3.0))
+                                        .rounded(px(1.0))
+                                        .bg(rgba(0xfbbf24cc)),
+                                )
+                            })
+                            .when(show_kf && bar.enc.is_some_and(|(_, k)| k > 0), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.0))
+                                        .rounded(px(1.0))
+                                        .bg(rgba(0x86efacaa)),
+                                )
+                            })
+                    }))
+                    .child(avg_line(br, 0xfacc15aa))
+                    .when_some(enc_opt, |el, enc| el.child(avg_line(enc, 0x86efacaa))),
+            )
+            .child(table)
+            .when_some(ratio_note, |el, note| {
+                el.child(div().text_xs().text_color(theme_muted).child(note))
+            })
+            .when(enc_opt.is_some(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_muted)
+                        .child("Each file is plotted from its own first frame, so a trimmed output starts at its trim-in point."),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_quality_comparison(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(q) = self.quality_result.as_ref() else {
             return Vec::new();
@@ -3067,7 +3441,7 @@ impl Render for AnalyticsView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme_muted)
-                                                    .child("Per-second video packet bitrate distribution, peaks, and keyframe cadence."),
+                                                    .child("Packet sizes are read from the container without decoding. Each bar is the average bitrate over one window."),
                                             ),
                                     )
                                     .child(
@@ -3097,23 +3471,6 @@ impl Render for AnalyticsView {
                                                     cx.notify();
                                                 }))
                                             })
-                                            .children(
-                                                [(0.5, "0.5s"), (1.0, "1s"), (2.0, "2s"), (5.0, "5s")]
-                                                    .into_iter()
-                                                    .enumerate()
-                                                    .map(|(widx, (secs, lbl))| {
-                                                        let active = (self.bitrate_bucket_secs - secs).abs() < 0.05;
-                                                        let b = Button::new(("an-br-win", widx))
-                                                            .xsmall()
-                                                            .label(lbl)
-                                                            .tooltip("Bitrate averaging window");
-                                                        let b = if active { b.primary() } else { b.ghost() };
-                                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.bitrate_bucket_secs = secs;
-                                                            cx.notify();
-                                                        }))
-                                                    }),
-                                            )
                                             .child({
                                                 let show_kf = self.bitrate_show_keyframes;
                                                 let b = Button::new("an-br-kf")
@@ -3154,200 +3511,9 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
-                            .when_some(self.bitrate_result.clone(), |el, br| {
-                                let enc_opt = self.bitrate_encoded_result.clone();
-                                let peak_ref = br
-                                    .max_bps
-                                    .max(enc_opt.as_ref().map(|e| e.max_bps).unwrap_or(0))
-                                    .max(1) as f32;
-                                let avg_line_bottom = (br.average_bps as f32 / peak_ref).clamp(0.05, 0.98);
-                                let bar_count = br.buckets.len().min(96);
-                                let step = (br.buckets.len() as f32 / bar_count.max(1) as f32).max(1.0);
-                                let show_kf = self.bitrate_show_keyframes;
-                                let seek_item_id = self.selected_item_id;
-                                let sel_idx = self.bitrate_selected_bucket;
-                                let bars: Vec<(usize, usize, f64, f32, Option<f32>, u32)> = (0..bar_count)
-                                    .map(|i| {
-                                        let idx = ((i as f32 * step).floor() as usize)
-                                            .min(br.buckets.len().saturating_sub(1));
-                                        let bucket = &br.buckets[idx];
-                                        let h = (bucket.bitrate_bps as f32 / peak_ref).clamp(0.05, 1.0);
-                                        let enc_h = enc_opt.as_ref().and_then(|enc| {
-                                            if enc.buckets.is_empty() {
-                                                return None;
-                                            }
-                                            let e_idx = ((i as f32 / bar_count.max(1) as f32) * enc.buckets.len() as f32)
-                                                .floor()
-                                                .min((enc.buckets.len() - 1) as f32) as usize;
-                                            Some((enc.buckets[e_idx].bitrate_bps as f32 / peak_ref).clamp(0.05, 1.0))
-                                        });
-                                        (i, idx, bucket.start_secs, h, enc_h, bucket.keyframe_count)
-                                    })
-                                    .collect();
-                                let selected_readout = sel_idx.and_then(|sel_i| br.buckets.get(sel_i).map(|b| (sel_i, b))).map(|(sel_i, b)| {
-                                    let enc_part = enc_opt
-                                        .as_ref()
-                                        .and_then(|enc| {
-                                            if enc.buckets.is_empty() || br.buckets.is_empty() {
-                                                return None;
-                                            }
-                                            let e_idx = ((sel_i as f64 / br.buckets.len() as f64)
-                                                * enc.buckets.len() as f64)
-                                                .floor()
-                                                .min((enc.buckets.len() - 1) as f64)
-                                                as usize;
-                                            enc.buckets
-                                                .get(e_idx)
-                                                .map(|eb| format!(" · Encoded: {}", format_bitrate(eb.bitrate_bps)))
-                                        })
-                                        .unwrap_or_default();
-                                    format!(
-                                        "Selected {} · Source: {}{enc_part} · {} KF",
-                                        format_duration(b.start_secs),
-                                        format_bitrate(b.bitrate_bps),
-                                        b.keyframe_count
-                                    )
-                                });
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .child(self.metric_tile(
-                                            if enc_opt.is_some() { "Source Avg Bitrate" } else { "Average Bitrate" },
-                                            format_bitrate(br.average_bps),
-                                            format!("{} packets", br.total_packets),
-                                            Some(rgb(0x93c5fd)),
-                                            cx,
-                                        ))
-                                        .when_some(enc_opt.clone(), |el, enc| {
-                                            let ratio = if br.average_bps > 0 {
-                                                (enc.average_bps as f64 / br.average_bps as f64) * 100.0
-                                            } else {
-                                                0.0
-                                            };
-                                            el.child(self.metric_tile(
-                                                "Encoded Avg Bitrate",
-                                                format_bitrate(enc.average_bps),
-                                                format!("{ratio:.1}% of source · Peak {}", format_bitrate(enc.max_bps)),
-                                                Some(rgb(0x4ade80)),
-                                                cx,
-                                            ))
-                                        })
-                                        .child(self.metric_tile(
-                                            "Peak 1s Window",
-                                            format_bitrate(br.max_bps),
-                                            format!("Min {}", format_bitrate(br.min_bps)),
-                                            Some(rgb(0xfbbf24)),
-                                            cx,
-                                        ))
-                                        .child(self.metric_tile(
-                                            "Keyframes / GOP",
-                                            format!("{} I-frames", br.total_keyframes),
-                                            br.average_gop_secs
-                                                .map(|g| format!("Avg GOP {g:.2}s"))
-                                                .unwrap_or_else(|| "Single GOP".into()),
-                                            Some(rgb(0x86efac)),
-                                            cx,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(theme_muted)
-                                        .child(selected_readout.unwrap_or_else(|| {
-                                            if enc_opt.is_some() {
-                                                "Blue = Source · Green = Encoded · Amber dots = Keyframes · Click any bar to seek".to_string()
-                                            } else {
-                                                "Yellow line = Average bitrate · Amber dots = Keyframes · Click any bar to seek".to_string()
-                                            }
-                                        }))
-                                        .child(format!("0:00 – {}", format_duration(br.duration_secs))),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(82.0))
-                                        .px_2()
-                                        .py_2()
-                                        .rounded(px(6.0))
-                                        .bg(design::surface::WELL)
-                                        .border(design::HAIRLINE)
-                                        .border_color(design::ring::SUBTLE)
-                                        .relative()
-                                        .flex()
-                                        .items_end()
-                                        .gap(px(2.0))
-                                        .children(bars.into_iter().map(|(i, orig_idx, t, h, enc_h, kfs)| {
-                                            let is_sel = sel_idx == Some(orig_idx);
-                                            div()
-                                                .id(SharedString::from(format!("an-br-bar-{i}")))
-                                                .flex_1()
-                                                .h_full()
-                                                .relative()
-                                                .flex()
-                                                .items_end()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.bitrate_selected_bucket = Some(orig_idx);
-                                                    if let Some(id) = seek_item_id {
-                                                        cx.emit(AnalyticsEvent::SeekPreview {
-                                                            item_id: id,
-                                                            time_secs: t,
-                                                        });
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(relative(h))
-                                                        .rounded(px(2.0))
-                                                        .bg(if is_sel {
-                                                            rgb(0x60a5fa)
-                                                        } else {
-                                                            rgb(0x3b82f6)
-                                                        }),
-                                                )
-                                                .when_some(enc_h, |el, eh| {
-                                                    el.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom_0()
-                                                            .left_0()
-                                                            .right_0()
-                                                            .h(relative(eh))
-                                                            .rounded(px(2.0))
-                                                            .bg(rgba(0x22c55ecc)),
-                                                    )
-                                                })
-                                                .when(show_kf && kfs > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .absolute()
-                                                            .top_0()
-                                                            .left_0()
-                                                            .right_0()
-                                                            .h(px(3.0))
-                                                            .rounded(px(1.0))
-                                                            .bg(rgba(0xfbbf24cc)),
-                                                    )
-                                                })
-                                        }))
-                                        // Average bitrate reference line
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .bottom(relative(avg_line_bottom))
-                                                .h(px(1.5))
-                                                .bg(rgba(0xfacc15aa)),
-                                        ),
-                                )
+                            .child(self.render_bitrate_window_picker(cx))
+                            .when(self.bitrate_result.is_some(), |el| {
+                                el.child(self.render_bitrate_results(cx))
                             }),
                     )
                     // 5. Audio Peak/Clipping & Stereo Phase Correlation
@@ -4639,6 +4805,15 @@ fn downsample_phase_bars_timed(samples: &[(f64, f64)], max_bars: usize) -> Vec<(
             (min_t, min_p.clamp(-1.0, 1.0))
         })
         .collect()
+}
+
+/// Window length label, e.g. "0.5 s" or "10 s" (Swift `BitrateAnalysisView.windowLabel`).
+fn bitrate_window_label(secs: f64) -> String {
+    if (secs - secs.round()).abs() < 1e-9 {
+        format!("{secs:.0} s")
+    } else {
+        format!("{secs:.1} s")
+    }
 }
 
 #[cfg(test)]

@@ -1063,11 +1063,13 @@ pub fn analyze_bitrate(
     bucket_secs: f64,
     cancel: CancelFlag,
 ) -> Result<BitrateAnalysisReport, AnalyticsError> {
-    analyze_bitrate_stream(ffprobe_path, input, "v:0", bucket_secs, cancel)
+    // `V` skips attached pictures such as cover art (Swift `BitrateStreamKind.mapSpecifier`).
+    analyze_bitrate_stream(ffprobe_path, input, "V:0", bucket_secs, cancel)
 }
 
-/// Runs packet-level bitrate analysis for an arbitrary ffprobe stream selector (e.g. `"v:0"` or `"a:0"`),
-/// streaming CSV packets line-by-line in O(buckets) RAM instead of buffering multi-hundred-MB JSON DOMs.
+/// Runs packet-level bitrate analysis for an arbitrary ffprobe stream selector (e.g. `"V:0"` or `"a:0"`),
+/// streaming CSV packets line-by-line instead of buffering multi-hundred-MB JSON DOMs. The report keeps
+/// compact packet records so the averaging window can change later without rescanning.
 pub fn analyze_bitrate_stream(
     ffprobe_path: &Path,
     input: &Path,
@@ -1078,7 +1080,8 @@ pub fn analyze_bitrate_stream(
     if cancel.load(Ordering::Relaxed) {
         return Err(AnalyticsError::Cancelled);
     }
-    let bucket_dur = bucket_secs.clamp(0.1, 60.0);
+    // Zero or a negative window picks the automatic window for the stream's duration.
+    let bucket_dur = if bucket_secs > 0.0 { bucket_secs.clamp(0.1, 60.0) } else { 0.0 };
     let args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
@@ -1086,7 +1089,7 @@ pub fn analyze_bitrate_stream(
         stream_selector.into(),
         "-show_packets".into(),
         "-show_entries".into(),
-        "packet=pts_time,dts_time,size,flags".into(),
+        "packet=pts_time,dts_time,duration_time,size,flags".into(),
         "-of".into(),
         "csv=p=0".into(),
         input.to_string_lossy().into_owned(),
@@ -1109,9 +1112,8 @@ pub fn analyze_bitrate_stream(
     let (finished_flag, watchdog) =
         crate::converter::spawn_cancel_watchdog(child.id(), std::sync::Arc::clone(&cancel));
 
-    let mut packet_entries: Vec<(f64, u64, bool)> = Vec::new();
-    let mut min_t = f64::INFINITY;
-    let mut max_t = f64::NEG_INFINITY;
+    let mut packets: Vec<amc_core::BitratePacket> = Vec::new();
+    let mut end_t: Option<f64> = None;
 
     if let Some(out) = stdout {
         let reader = BufReader::new(out);
@@ -1128,6 +1130,7 @@ pub fn analyze_bitrate_stream(
             let mut parts = trimmed.split(',');
             let pts_s = parts.next().unwrap_or("");
             let dts_s = parts.next().unwrap_or("");
+            let duration_s = parts.next().unwrap_or("");
             let size_s = parts.next().unwrap_or("");
             let flags_s = parts.next().unwrap_or("");
             let Some(t) = pts_s
@@ -1142,13 +1145,10 @@ pub fn analyze_bitrate_stream(
                 continue;
             };
             let is_key = flags_s.contains('K');
-            if t < min_t {
-                min_t = t;
+            if let Some(d) = duration_s.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0) {
+                end_t = Some(end_t.map_or(t + d, |e: f64| e.max(t + d)));
             }
-            if t > max_t {
-                max_t = t;
-            }
-            packet_entries.push((t, sz, is_key));
+            packets.push(amc_core::BitratePacket { secs: t, bytes: sz, keyframe: is_key });
         }
     }
 
@@ -1166,78 +1166,8 @@ pub fn analyze_bitrate_stream(
             stderr: stderr_text.trim().to_string(),
         });
     }
-    if packet_entries.is_empty() || !min_t.is_finite() {
-        return Err(AnalyticsError::NoBitrateData);
-    }
-
-    let origin = min_t;
-    let span = (max_t - origin).max(bucket_dur);
-    let num_buckets = ((span / bucket_dur).ceil() as usize).clamp(1, 20_000);
-    let effective_bucket_dur = (span / num_buckets as f64).max(bucket_dur);
-    let mut bucket_bytes = vec![0u64; num_buckets];
-    let mut bucket_keys = vec![0u32; num_buckets];
-    let mut keyframe_times: Vec<f64> = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for &(t, sz, is_key) in &packet_entries {
-        total_bytes = total_bytes.saturating_add(sz);
-        let rel = (t - origin).max(0.0);
-        let idx = ((rel / effective_bucket_dur).floor() as usize).min(num_buckets - 1);
-        bucket_bytes[idx] = bucket_bytes[idx].saturating_add(sz);
-        if is_key {
-            bucket_keys[idx] += 1;
-            keyframe_times.push(t);
-        }
-    }
-
-    let buckets: Vec<amc_core::BitrateBucket> = bucket_bytes
-        .iter()
-        .enumerate()
-        .map(|(i, &bytes)| {
-            let start_secs = i as f64 * effective_bucket_dur;
-            let bps = ((bytes as f64 * 8.0) / effective_bucket_dur).round() as u64;
-            amc_core::BitrateBucket {
-                start_secs,
-                duration_secs: effective_bucket_dur,
-                bitrate_bps: bps,
-                keyframe_count: bucket_keys[i],
-            }
-        })
-        .collect();
-
-    let average_bps = ((total_bytes as f64 * 8.0) / span).round() as u64;
-    let min_bps = buckets
-        .iter()
-        .map(|b| b.bitrate_bps)
-        .filter(|&b| b > 0)
-        .min()
-        .unwrap_or(0);
-    let max_bps = buckets.iter().map(|b| b.bitrate_bps).max().unwrap_or(0);
-    let average_gop_secs = if keyframe_times.len() >= 2 {
-        let mut diffs = 0.0f64;
-        let mut count = 0usize;
-        for pair in keyframe_times.windows(2) {
-            let d = pair[1] - pair[0];
-            if d > 0.0 {
-                diffs += d;
-                count += 1;
-            }
-        }
-        (count > 0).then(|| diffs / count as f64)
-    } else {
-        None
-    };
-
-    Ok(BitrateAnalysisReport {
-        duration_secs: span,
-        average_bps,
-        min_bps,
-        max_bps,
-        total_packets: packet_entries.len(),
-        total_keyframes: keyframe_times.len(),
-        average_gop_secs,
-        buckets,
-    })
+    BitrateAnalysisReport::from_packets(packets, end_t, bucket_dur)
+        .ok_or(AnalyticsError::NoBitrateData)
 }
 
 /// Runs windowed audio peak & RMS analysis via FFmpeg `astats` + `ametadata`
@@ -1577,6 +1507,11 @@ mod tests {
             let br = analyze_bitrate(&ffprobe, &src, 1.0, cancel.clone()).unwrap();
             assert!(br.total_packets > 0);
             assert!(br.average_bps > 0);
+            assert_eq!(br.packets.len(), br.total_packets);
+            assert_eq!(br.buckets.len(), br.duration_secs.ceil() as usize);
+            let mut half = br.clone();
+            half.set_window(0.5);
+            assert_eq!(half.buckets.len(), (br.duration_secs / 0.5).ceil() as usize);
         }
         let peaks = analyze_audio_peaks(&ffmpeg, &src, -0.5, cancel.clone()).unwrap();
         assert!(!peaks.samples.is_empty());

@@ -23,6 +23,185 @@ pub struct BitrateAnalysisReport {
     pub total_keyframes: usize,
     pub average_gop_secs: Option<f64>,
     pub buckets: Vec<BitrateBucket>,
+    /// Sum of all packet sizes in bytes.
+    #[serde(default)]
+    pub total_bytes: u64,
+    /// Averaging window the buckets were built with, in seconds.
+    #[serde(default)]
+    pub window_secs: f64,
+    /// Packets in presentation order, relative to the first presented packet. Kept in memory
+    /// so the averaging window can change without rescanning; not exported.
+    #[serde(skip)]
+    pub packets: Vec<BitratePacket>,
+}
+
+/// One demuxed packet (Swift `BitratePacket`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BitratePacket {
+    pub secs: f64,
+    pub bytes: u64,
+    pub keyframe: bool,
+}
+
+/// Averaging windows offered by the bitrate chart (Swift `BitrateTimeline.windowChoices`).
+pub const BITRATE_WINDOW_CHOICES: [f64; 7] = [0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
+
+/// Hard cap on buckets, whatever window is asked for.
+const MAX_BITRATE_BUCKETS: f64 = 20_000.0;
+
+impl BitrateAnalysisReport {
+    /// Builds a report from packets with absolute presentation times. `end_secs` is the latest
+    /// packet end (`pts + duration`) when the demuxer reports durations. Times are rebased to
+    /// the first presented packet, so a trimmed encode starts at zero like its source does.
+    pub fn from_packets(
+        mut packets: Vec<BitratePacket>,
+        end_secs: Option<f64>,
+        window_secs: f64,
+    ) -> Option<Self> {
+        packets.retain(|p| p.secs.is_finite());
+        if packets.is_empty() {
+            return None;
+        }
+        packets.sort_by(|a, b| a.secs.total_cmp(&b.secs));
+        let origin = packets[0].secs;
+        for p in &mut packets {
+            p.secs -= origin;
+        }
+        let last_start = packets.last().map(|p| p.secs).unwrap_or(0.0);
+        let mut duration = end_secs
+            .filter(|e| e.is_finite())
+            .map(|e| e - origin)
+            .unwrap_or(0.0);
+        if duration <= last_start {
+            // Packets without durations: extend by the mean packet interval.
+            duration = last_start
+                + if packets.len() > 1 {
+                    last_start / (packets.len() - 1) as f64
+                } else {
+                    1.0
+                };
+        }
+        let total_bytes = packets.iter().fold(0u64, |acc, p| acc.saturating_add(p.bytes));
+        let keyframe_times: Vec<f64> =
+            packets.iter().filter(|p| p.keyframe).map(|p| p.secs).collect();
+        let average_gop_secs = match (keyframe_times.first(), keyframe_times.last()) {
+            (Some(first), Some(last)) if keyframe_times.len() >= 2 && last > first => {
+                Some((last - first) / (keyframe_times.len() - 1) as f64)
+            }
+            _ => None,
+        };
+        let mut report = Self {
+            duration_secs: duration,
+            average_bps: ((total_bytes as f64 * 8.0) / duration).round() as u64,
+            total_packets: packets.len(),
+            total_keyframes: keyframe_times.len(),
+            average_gop_secs,
+            total_bytes,
+            packets,
+            ..Default::default()
+        };
+        report.set_window(window_secs);
+        Some(report)
+    }
+
+    /// Rebuilds the buckets, peak and lowest window for a new averaging window. Each packet's
+    /// bytes go to the window holding its presentation time; the last window is divided by
+    /// its real length so a short tail is not under-reported (Swift `windows(size:)`).
+    /// Does nothing when the packets are not in memory (e.g. a report loaded from JSON).
+    pub fn set_window(&mut self, window_secs: f64) {
+        if self.packets.is_empty() || self.duration_secs.is_nan() || self.duration_secs <= 0.0 {
+            return;
+        }
+        let duration = self.duration_secs;
+        let mut size = if window_secs.is_finite() && window_secs > 0.0 {
+            window_secs
+        } else {
+            automatic_bitrate_window(duration)
+        };
+        size = size.max(duration / MAX_BITRATE_BUCKETS);
+        let count = ((duration / size).ceil() as usize).max(1);
+        let mut bytes = vec![0u64; count];
+        let mut keys = vec![0u32; count];
+        for p in &self.packets {
+            let idx = ((p.secs / size).floor().max(0.0) as usize).min(count - 1);
+            bytes[idx] = bytes[idx].saturating_add(p.bytes);
+            if p.keyframe {
+                keys[idx] = keys[idx].saturating_add(1);
+            }
+        }
+        self.buckets = (0..count)
+            .filter_map(|i| {
+                let start = i as f64 * size;
+                let length = size.min(duration - start);
+                (length > 0.0).then(|| BitrateBucket {
+                    start_secs: start,
+                    duration_secs: length,
+                    bitrate_bps: ((bytes[i] as f64 * 8.0) / length).round() as u64,
+                    keyframe_count: keys[i],
+                })
+            })
+            .collect();
+        self.max_bps = self.buckets.iter().map(|b| b.bitrate_bps).max().unwrap_or(0);
+        self.min_bps = self.buckets.iter().map(|b| b.bitrate_bps).min().unwrap_or(0);
+        self.window_secs = size;
+    }
+
+    /// Bitrate of the window holding `secs`, or `None` past the end of the stream.
+    pub fn bitrate_at(&self, secs: f64) -> Option<u64> {
+        if !secs.is_finite() || secs < 0.0 || secs >= self.duration_secs {
+            return None;
+        }
+        self.buckets
+            .iter()
+            .rev()
+            .find(|b| b.start_secs <= secs)
+            .map(|b| b.bitrate_bps)
+    }
+
+    /// Mean spacing between keyframes, or "Every frame" for intra-only streams
+    /// (Swift `keyframeIntervalDescription`).
+    pub fn keyframe_interval_label(&self) -> String {
+        if self.total_keyframes < 2 {
+            return "—".to_string();
+        }
+        if self.total_keyframes == self.total_packets {
+            return "Every frame".to_string();
+        }
+        self.average_gop_secs
+            .map(|g| format!("{g:.2} s"))
+            .unwrap_or_else(|| "—".to_string())
+    }
+}
+
+/// The offered windows that keep the chart at or below 4,000 points
+/// (Swift `BitrateTimeline.windowChoices(duration:)`).
+pub fn bitrate_window_choices(duration_secs: f64) -> Vec<f64> {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return BITRATE_WINDOW_CHOICES.to_vec();
+    }
+    let allowed: Vec<f64> = BITRATE_WINDOW_CHOICES
+        .iter()
+        .copied()
+        .filter(|w| duration_secs / w <= 4_000.0)
+        .collect();
+    if allowed.is_empty() {
+        vec![BITRATE_WINDOW_CHOICES[BITRATE_WINDOW_CHOICES.len() - 1]]
+    } else {
+        allowed
+    }
+}
+
+/// The smallest offered window that keeps the chart at or below 1,000 points
+/// (Swift `BitrateTimeline.automaticWindow(duration:)`).
+pub fn automatic_bitrate_window(duration_secs: f64) -> f64 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 1.0;
+    }
+    BITRATE_WINDOW_CHOICES
+        .iter()
+        .copied()
+        .find(|w| duration_secs / w <= 1_000.0)
+        .unwrap_or_else(|| (duration_secs / 1_000.0).ceil())
 }
 
 /// Parses `ffprobe -v error -select_streams v:0 -show_packets -show_entries packet=pts_time,dts_time,size,flags -of json`
@@ -152,6 +331,9 @@ pub fn parse_bitrate_packets_json(
         total_keyframes: keyframe_times.len(),
         average_gop_secs,
         buckets,
+        total_bytes,
+        window_secs: effective_bucket_w,
+        packets: Vec::new(),
     })
 }
 
@@ -1918,6 +2100,67 @@ lavfi.aphasemeter.phase=0.85
         let c = base.comparison.unwrap();
         assert_eq!(c.vmaf_model, Some(VmafModel::V1_0_16));
         assert_eq!(c.warnings, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn bitrate_report_rebases_packets_and_rewindows_without_rescanning() {
+        let pkt = |secs: f64, bytes: u64, keyframe: bool| BitratePacket { secs, bytes, keyframe };
+        // A trimmed encode whose PTS start at 10 s: 25 fps, 3 s, 1,000 bytes per frame,
+        // a keyframe every second.
+        let packets: Vec<BitratePacket> = (0..75)
+            .rev()
+            .map(|i| pkt(10.0 + i as f64 * 0.04, 1_000, i % 25 == 0))
+            .collect();
+        let report = BitrateAnalysisReport::from_packets(packets, Some(10.0 + 75.0 * 0.04), 1.0)
+            .expect("packets give a report");
+        assert!((report.duration_secs - 3.0).abs() < 1e-9);
+        assert_eq!(report.packets.first().map(|p| p.secs), Some(0.0), "rebased and sorted");
+        assert_eq!(report.total_bytes, 75_000);
+        assert_eq!(report.average_bps, 200_000);
+        assert_eq!(report.buckets.len(), 3);
+        assert!(report.buckets.iter().all(|b| b.bitrate_bps == 200_000));
+        assert_eq!(report.keyframe_interval_label(), "1.00 s");
+
+        // Changing the window re-buckets the kept packets; the short last window is divided
+        // by its own length.
+        let mut wide = report.clone();
+        wide.set_window(2.0);
+        assert_eq!(wide.window_secs, 2.0);
+        assert_eq!(wide.buckets.len(), 2);
+        assert_eq!(wide.buckets[1].duration_secs, 1.0);
+        assert_eq!(wide.buckets[1].bitrate_bps, 200_000);
+        assert_eq!((wide.min_bps, wide.max_bps), (200_000, 200_000));
+        assert_eq!(wide.bitrate_at(2.5), Some(200_000));
+        assert_eq!(wide.bitrate_at(3.0), None);
+
+        // Without packet durations the stream is extended by the mean packet interval.
+        let bare = BitrateAnalysisReport::from_packets(
+            vec![pkt(0.0, 10, true), pkt(1.0, 10, true), pkt(2.0, 10, true)],
+            None,
+            1.0,
+        )
+        .unwrap();
+        assert!((bare.duration_secs - 3.0).abs() < 1e-9);
+        assert_eq!(bare.keyframe_interval_label(), "Every frame");
+
+        // A report loaded from JSON has no packets and keeps its buckets.
+        let mut loaded: BitrateAnalysisReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert!(loaded.packets.is_empty());
+        loaded.set_window(2.0);
+        assert_eq!(loaded.buckets.len(), 3);
+        assert!(BitrateAnalysisReport::from_packets(Vec::new(), None, 1.0).is_none());
+    }
+
+    #[test]
+    fn bitrate_window_choices_match_swift() {
+        assert_eq!(bitrate_window_choices(0.0), BITRATE_WINDOW_CHOICES.to_vec());
+        assert_eq!(bitrate_window_choices(3_600.0), vec![1.0, 2.0, 5.0, 10.0, 30.0, 60.0]);
+        assert_eq!(bitrate_window_choices(1_000_000.0), vec![60.0]);
+        assert_eq!(automatic_bitrate_window(10.0), 0.5);
+        assert_eq!(automatic_bitrate_window(3_600.0), 5.0);
+        assert_eq!(automatic_bitrate_window(100_000.0), 100.0);
+        assert_eq!(automatic_bitrate_window(f64::NAN), 1.0);
     }
 
     #[test]
