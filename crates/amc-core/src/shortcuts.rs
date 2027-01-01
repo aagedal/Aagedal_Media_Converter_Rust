@@ -95,6 +95,22 @@ pub enum ShortcutCommand {
     PreviewScreenshot,
     PreviewToggleFullscreen,
     PreviewToggleMute,
+    PreviewToggleAudioMeter,
+    PreviewCropFree,
+    PreviewCrop21x9,
+    PreviewCrop16x9,
+    PreviewCrop3x2,
+    PreviewCrop4x3,
+    PreviewCrop1x1,
+    PreviewCrop3x4,
+    PreviewCrop2x3,
+    PreviewCrop9x16,
+    PreviewCropLarger,
+    PreviewCropSmaller,
+    PreviewMoveCropLeft,
+    PreviewMoveCropRight,
+    PreviewMoveCropUp,
+    PreviewMoveCropDown,
     // Fullscreen commands
     FullscreenPlayPause,
     FullscreenStepBack,
@@ -121,6 +137,13 @@ pub enum ShortcutCommand {
     FullscreenVolumeDown,
     FullscreenScreenshot,
     FullscreenExit,
+    FullscreenStepBack10,
+    FullscreenStepForward10,
+    FullscreenPrevItem,
+    FullscreenNextItem,
+    FullscreenToggleAutoNext,
+    FullscreenToggleLoopQueue,
+    FullscreenToggleAudioMeter,
 }
 
 impl ShortcutCommand {
@@ -189,6 +212,22 @@ impl ShortcutCommand {
         Self::PreviewScreenshot,
         Self::PreviewToggleFullscreen,
         Self::PreviewToggleMute,
+        Self::PreviewToggleAudioMeter,
+        Self::PreviewCropFree,
+        Self::PreviewCrop21x9,
+        Self::PreviewCrop16x9,
+        Self::PreviewCrop3x2,
+        Self::PreviewCrop4x3,
+        Self::PreviewCrop1x1,
+        Self::PreviewCrop3x4,
+        Self::PreviewCrop2x3,
+        Self::PreviewCrop9x16,
+        Self::PreviewCropLarger,
+        Self::PreviewCropSmaller,
+        Self::PreviewMoveCropLeft,
+        Self::PreviewMoveCropRight,
+        Self::PreviewMoveCropUp,
+        Self::PreviewMoveCropDown,
         // Fullscreen
         Self::FullscreenPlayPause,
         Self::FullscreenStepBack,
@@ -215,6 +254,13 @@ impl ShortcutCommand {
         Self::FullscreenVolumeDown,
         Self::FullscreenScreenshot,
         Self::FullscreenExit,
+        Self::FullscreenStepBack10,
+        Self::FullscreenStepForward10,
+        Self::FullscreenPrevItem,
+        Self::FullscreenNextItem,
+        Self::FullscreenToggleAutoNext,
+        Self::FullscreenToggleLoopQueue,
+        Self::FullscreenToggleAudioMeter,
     ];
 
     pub fn scope(self) -> ShortcutScope {
@@ -280,7 +326,23 @@ impl ShortcutCommand {
             | Self::PreviewSnapTrimKeyframes
             | Self::PreviewScreenshot
             | Self::PreviewToggleFullscreen
-            | Self::PreviewToggleMute => ShortcutScope::Preview,
+            | Self::PreviewToggleMute
+            | Self::PreviewToggleAudioMeter
+            | Self::PreviewCropFree
+            | Self::PreviewCrop21x9
+            | Self::PreviewCrop16x9
+            | Self::PreviewCrop3x2
+            | Self::PreviewCrop4x3
+            | Self::PreviewCrop1x1
+            | Self::PreviewCrop3x4
+            | Self::PreviewCrop2x3
+            | Self::PreviewCrop9x16
+            | Self::PreviewCropLarger
+            | Self::PreviewCropSmaller
+            | Self::PreviewMoveCropLeft
+            | Self::PreviewMoveCropRight
+            | Self::PreviewMoveCropUp
+            | Self::PreviewMoveCropDown => ShortcutScope::Preview,
             Self::FullscreenPlayPause
             | Self::FullscreenStepBack
             | Self::FullscreenStepForward
@@ -305,7 +367,14 @@ impl ShortcutCommand {
             | Self::FullscreenVolumeUp
             | Self::FullscreenVolumeDown
             | Self::FullscreenScreenshot
-            | Self::FullscreenExit => ShortcutScope::Fullscreen,
+            | Self::FullscreenExit
+            | Self::FullscreenStepBack10
+            | Self::FullscreenStepForward10
+            | Self::FullscreenPrevItem
+            | Self::FullscreenNextItem
+            | Self::FullscreenToggleAutoNext
+            | Self::FullscreenToggleLoopQueue
+            | Self::FullscreenToggleAudioMeter => ShortcutScope::Fullscreen,
         }
     }
 
@@ -358,7 +427,7 @@ impl ShortcutCommand {
             Self::PreviewJumpToIn => "Jump to Trim In Point",
             Self::PreviewJumpToOut => "Jump to Trim Out Point",
             Self::PreviewShuttleReverse => "Shuttle Reverse (J)",
-            Self::PreviewShuttlePause => "Shuttle Pause (K)",
+            Self::PreviewShuttlePause => "Shuttle Play / Pause (K)",
             Self::PreviewShuttleForward => "Shuttle Forward (L)",
             Self::PreviewSlowReverse => "Slow Reverse Shuttle",
             Self::PreviewSlowForward => "Slow Forward Shuttle",
@@ -373,6 +442,22 @@ impl ShortcutCommand {
             Self::PreviewScreenshot => "Capture Still Screenshot",
             Self::PreviewToggleFullscreen => "Open Fullscreen Player",
             Self::PreviewToggleMute => "Toggle Mute",
+            Self::PreviewToggleAudioMeter => "Toggle Audio Meter",
+            Self::PreviewCropFree => "Crop: Free Aspect Ratio",
+            Self::PreviewCrop21x9 => "Crop: 21:9 Aspect Ratio",
+            Self::PreviewCrop16x9 => "Crop: 16:9 Aspect Ratio",
+            Self::PreviewCrop3x2 => "Crop: 3:2 Aspect Ratio",
+            Self::PreviewCrop4x3 => "Crop: 4:3 Aspect Ratio",
+            Self::PreviewCrop1x1 => "Crop: 1:1 (Square) Aspect Ratio",
+            Self::PreviewCrop3x4 => "Crop: 3:4 Aspect Ratio",
+            Self::PreviewCrop2x3 => "Crop: 2:3 Aspect Ratio",
+            Self::PreviewCrop9x16 => "Crop: 9:16 (Vertical) Aspect Ratio",
+            Self::PreviewCropLarger => "Scale Crop Box Larger",
+            Self::PreviewCropSmaller => "Scale Crop Box Smaller",
+            Self::PreviewMoveCropLeft => "Move Crop Box Left",
+            Self::PreviewMoveCropRight => "Move Crop Box Right",
+            Self::PreviewMoveCropUp => "Move Crop Box Up",
+            Self::PreviewMoveCropDown => "Move Crop Box Down",
             Self::FullscreenPlayPause => "Play / Pause",
             Self::FullscreenStepBack => "Step Frame Back",
             Self::FullscreenStepForward => "Step Frame Forward",
@@ -384,7 +469,7 @@ impl ShortcutCommand {
             Self::FullscreenJumpToIn => "Jump to Trim In Point",
             Self::FullscreenJumpToOut => "Jump to Trim Out Point",
             Self::FullscreenShuttleReverse => "Shuttle Reverse (J)",
-            Self::FullscreenShuttlePause => "Shuttle Pause (K)",
+            Self::FullscreenShuttlePause => "Shuttle Play / Pause (K)",
             Self::FullscreenShuttleForward => "Shuttle Forward (L)",
             Self::FullscreenSlowReverse => "Slow Reverse Shuttle",
             Self::FullscreenSlowForward => "Slow Forward Shuttle",
@@ -398,6 +483,13 @@ impl ShortcutCommand {
             Self::FullscreenVolumeDown => "Volume Down (-10%)",
             Self::FullscreenScreenshot => "Capture Still Screenshot",
             Self::FullscreenExit => "Close Fullscreen Player",
+            Self::FullscreenStepBack10 => "Step Back 10 Frames",
+            Self::FullscreenStepForward10 => "Step Forward 10 Frames",
+            Self::FullscreenPrevItem => "Previous Item in Queue",
+            Self::FullscreenNextItem => "Next Item in Queue",
+            Self::FullscreenToggleAutoNext => "Toggle Auto Next",
+            Self::FullscreenToggleLoopQueue => "Toggle Loop Queue (requires Auto Next)",
+            Self::FullscreenToggleAudioMeter => "Toggle Audio Meter",
         }
     }
 
@@ -456,17 +548,33 @@ impl ShortcutCommand {
             Self::PreviewShuttleForward => KeyBinding::plain("l"),
             Self::PreviewSlowReverse => KeyBinding::alt("j"),
             Self::PreviewSlowForward => KeyBinding::alt("l"),
-            Self::PreviewToggleLoop => KeyBinding::shift("l"),
+            Self::PreviewToggleLoop => KeyBinding::primary("l"),
             Self::PreviewCycleTimecode => KeyBinding::plain("t"),
             Self::PreviewJumpTimecode => KeyBinding::plain("g"),
             Self::PreviewToggleCropMode => KeyBinding::plain("c"),
-            Self::PreviewResetCrop => KeyBinding::plain("r"),
+            Self::PreviewResetCrop => KeyBinding::primary("0"),
             Self::PreviewPrevKeyframe => KeyBinding::plain("["),
             Self::PreviewNextKeyframe => KeyBinding::plain("]"),
             Self::PreviewSnapTrimKeyframes => KeyBinding::shift("k"),
-            Self::PreviewScreenshot => KeyBinding::plain("s"),
-            Self::PreviewToggleFullscreen => KeyBinding::plain("f"),
+            Self::PreviewScreenshot => KeyBinding::primary("s"),
+            Self::PreviewToggleFullscreen => KeyBinding::primary("f"),
             Self::PreviewToggleMute => KeyBinding::plain("m"),
+            Self::PreviewToggleAudioMeter => KeyBinding::primary("a"),
+            Self::PreviewCropFree => KeyBinding::primary("1"),
+            Self::PreviewCrop21x9 => KeyBinding::primary("2"),
+            Self::PreviewCrop16x9 => KeyBinding::primary("3"),
+            Self::PreviewCrop3x2 => KeyBinding::primary("4"),
+            Self::PreviewCrop4x3 => KeyBinding::primary("5"),
+            Self::PreviewCrop1x1 => KeyBinding::primary("6"),
+            Self::PreviewCrop3x4 => KeyBinding::primary("7"),
+            Self::PreviewCrop2x3 => KeyBinding::primary("8"),
+            Self::PreviewCrop9x16 => KeyBinding::primary("9"),
+            Self::PreviewCropLarger => KeyBinding::primary("="),
+            Self::PreviewCropSmaller => KeyBinding::primary("-"),
+            Self::PreviewMoveCropLeft => KeyBinding::primary("left"),
+            Self::PreviewMoveCropRight => KeyBinding::primary("right"),
+            Self::PreviewMoveCropUp => KeyBinding::primary("up"),
+            Self::PreviewMoveCropDown => KeyBinding::primary("down"),
             Self::FullscreenPlayPause => KeyBinding::plain("space"),
             Self::FullscreenStepBack => KeyBinding::plain("left"),
             Self::FullscreenStepForward => KeyBinding::plain("right"),
@@ -488,10 +596,17 @@ impl ShortcutCommand {
             Self::FullscreenToggleHud => KeyBinding::plain("h"),
             Self::FullscreenAddMarker => KeyBinding::shift("m"),
             Self::FullscreenToggleMute => KeyBinding::plain("m"),
-            Self::FullscreenVolumeUp => KeyBinding::plain("up"),
-            Self::FullscreenVolumeDown => KeyBinding::plain("down"),
-            Self::FullscreenScreenshot => KeyBinding::plain("s"),
+            Self::FullscreenVolumeUp => KeyBinding::primary("up"),
+            Self::FullscreenVolumeDown => KeyBinding::primary("down"),
+            Self::FullscreenScreenshot => KeyBinding::primary("s"),
             Self::FullscreenExit => KeyBinding::plain("escape"),
+            Self::FullscreenStepBack10 => KeyBinding::plain("up"),
+            Self::FullscreenStepForward10 => KeyBinding::plain("down"),
+            Self::FullscreenPrevItem => KeyBinding::primary("b"),
+            Self::FullscreenNextItem => KeyBinding::primary("n"),
+            Self::FullscreenToggleAutoNext => KeyBinding::plain("a"),
+            Self::FullscreenToggleLoopQueue => KeyBinding::primary("l"),
+            Self::FullscreenToggleAudioMeter => KeyBinding::primary("a"),
         }
     }
 
@@ -504,6 +619,11 @@ impl ShortcutCommand {
             Self::FullscreenExit => Some(KeyBinding::plain("f")),
             // Swift `removeSelected`: ⌫ and ⌘⌫.
             Self::RemoveSelected => Some(KeyBinding::primary("backspace")),
+            // Swift moved these to Cmd/Ctrl shortcuts; the earlier Rust keys stay as alternates.
+            Self::PreviewToggleLoop => Some(KeyBinding::shift("l")),
+            Self::PreviewResetCrop => Some(KeyBinding::plain("r")),
+            Self::PreviewScreenshot | Self::FullscreenScreenshot => Some(KeyBinding::plain("s")),
+            Self::PreviewToggleFullscreen => Some(KeyBinding::plain("f")),
             _ => None,
         }
     }
@@ -961,7 +1081,7 @@ impl ShortcutMap {
         alt: bool,
         shift: bool,
     ) -> Option<ShortcutCommand> {
-        let custom = ShortcutCommand::ALL.iter().copied().find(|&cmd| {
+        let customized = ShortcutCommand::ALL.iter().copied().find(|&cmd| {
             cmd.scope() == scope
                 && (self
                     .overrides
@@ -972,16 +1092,41 @@ impl ShortcutMap {
                         .get(&cmd)
                         .is_some_and(|b| b.matches(key, primary, alt, shift)))
         });
-        if custom.is_some() {
-            return custom;
-        }
-        ShortcutCommand::ALL.iter().copied().find(|&cmd| {
-            cmd.scope() == scope
-                && (self.binding_for(cmd).matches(key, primary, alt, shift)
-                    || self
-                        .secondary_binding_for(cmd)
-                        .is_some_and(|b| b.matches(key, primary, alt, shift)))
+        customized.or_else(|| {
+            ShortcutCommand::ALL.iter().copied().find(|&cmd| {
+                cmd.scope() == scope
+                    && (self.binding_for(cmd).matches(key, primary, alt, shift)
+                        || self
+                            .secondary_binding_for(cmd)
+                            .is_some_and(|b| b.matches(key, primary, alt, shift)))
+            })
         })
+    }
+
+    /// Arrows and Space (plus J/K/L in the fullscreen player) pressed with modifiers that run
+    /// nothing in `scope` run what the bare key runs (Swift `ShortcutBinding.bareKeyFallback`).
+    /// Call this only after [`Self::resolve`] found no command for the modified keystroke.
+    pub fn resolve_bare_key_fallback(
+        &self,
+        scope: ShortcutScope,
+        key: &str,
+        primary: bool,
+        alt: bool,
+        shift: bool,
+    ) -> Option<ShortcutCommand> {
+        if !(primary || alt || shift) {
+            return None;
+        }
+        let norm = normalize_key(key);
+        let fallback_keys: &[&str] = match scope {
+            ShortcutScope::Global => &[],
+            ShortcutScope::Preview => &["left", "right", "up", "down", "space"],
+            ShortcutScope::Fullscreen => &["left", "right", "up", "down", "space", "j", "k", "l"],
+        };
+        if !fallback_keys.contains(&norm.as_str()) {
+            return None;
+        }
+        self.resolve(scope, &norm, false, false, false)
     }
 
     /// Lists every `(command, slot, is_customized)` bound to the given keystroke across `scopes`.
@@ -1201,7 +1346,29 @@ impl ShortcutCommand {
             | Self::FullscreenJumpToIn
             | Self::FullscreenJumpToOut
             | Self::FullscreenAddMarker => C::Trimming,
-            Self::PreviewToggleCropMode | Self::PreviewResetCrop => C::Crop,
+            Self::PreviewToggleCropMode
+            | Self::PreviewResetCrop
+            | Self::PreviewCropFree
+            | Self::PreviewCrop21x9
+            | Self::PreviewCrop16x9
+            | Self::PreviewCrop3x2
+            | Self::PreviewCrop4x3
+            | Self::PreviewCrop1x1
+            | Self::PreviewCrop3x4
+            | Self::PreviewCrop2x3
+            | Self::PreviewCrop9x16
+            | Self::PreviewCropLarger
+            | Self::PreviewCropSmaller
+            | Self::PreviewMoveCropLeft
+            | Self::PreviewMoveCropRight
+            | Self::PreviewMoveCropUp
+            | Self::PreviewMoveCropDown => C::Crop,
+            Self::PreviewToggleAudioMeter | Self::FullscreenToggleAudioMeter => C::Views,
+            Self::FullscreenStepBack10
+            | Self::FullscreenStepForward10
+            | Self::FullscreenPrevItem
+            | Self::FullscreenNextItem => C::Navigation,
+            Self::FullscreenToggleAutoNext | Self::FullscreenToggleLoopQueue => C::Playback,
         }
     }
 }
@@ -1455,7 +1622,10 @@ mod tests {
     #[test]
     fn round_trips_amckeys_json_export_import() {
         let mut map = ShortcutMap::default();
-        map.set_binding(ShortcutCommand::PreviewScreenshot, KeyBinding::primary("s"));
+        map.set_binding(
+            ShortcutCommand::PreviewScreenshot,
+            KeyBinding::new("s", true, false, true),
+        );
         map.set_secondary_binding(
             ShortcutCommand::OpenFiles,
             Some(KeyBinding::new("o", true, false, true)),
@@ -1466,7 +1636,7 @@ mod tests {
         assert_eq!(restored, map);
         assert_eq!(
             restored.binding_for(ShortcutCommand::PreviewScreenshot),
-            KeyBinding::primary("s")
+            KeyBinding::new("s", true, false, true)
         );
         assert_eq!(
             restored.secondary_binding_for(ShortcutCommand::OpenFiles),
@@ -1697,6 +1867,72 @@ mod tests {
     }
 
     #[test]
+    fn swiftui_4_8_trim_and_fullscreen_defaults_resolve() {
+        let map = ShortcutMap::default();
+        let p = |key: &str, primary: bool, alt: bool, shift: bool| {
+            map.resolve(ShortcutScope::Preview, key, primary, alt, shift)
+        };
+        assert_eq!(p("l", true, false, false), Some(ShortcutCommand::PreviewToggleLoop));
+        // The earlier Rust keys stay as secondary defaults.
+        assert_eq!(p("l", false, false, true), Some(ShortcutCommand::PreviewToggleLoop));
+        assert_eq!(p("0", true, false, false), Some(ShortcutCommand::PreviewResetCrop));
+        assert_eq!(p("r", false, false, false), Some(ShortcutCommand::PreviewResetCrop));
+        assert_eq!(p("s", true, false, false), Some(ShortcutCommand::PreviewScreenshot));
+        assert_eq!(p("s", false, false, false), Some(ShortcutCommand::PreviewScreenshot));
+        assert_eq!(p("f", true, false, false), Some(ShortcutCommand::PreviewToggleFullscreen));
+        assert_eq!(p("a", true, false, false), Some(ShortcutCommand::PreviewToggleAudioMeter));
+        assert_eq!(p("1", true, false, false), Some(ShortcutCommand::PreviewCropFree));
+        assert_eq!(p("3", true, false, false), Some(ShortcutCommand::PreviewCrop16x9));
+        assert_eq!(p("9", true, false, false), Some(ShortcutCommand::PreviewCrop9x16));
+        assert_eq!(p("=", true, false, false), Some(ShortcutCommand::PreviewCropLarger));
+        assert_eq!(p("-", true, false, false), Some(ShortcutCommand::PreviewCropSmaller));
+        assert_eq!(p("left", true, false, false), Some(ShortcutCommand::PreviewMoveCropLeft));
+        assert_eq!(p("down", true, false, false), Some(ShortcutCommand::PreviewMoveCropDown));
+        assert_eq!(p("up", false, false, false), Some(ShortcutCommand::PreviewStepBack10));
+
+        let f = |key: &str, primary: bool, alt: bool, shift: bool| {
+            map.resolve(ShortcutScope::Fullscreen, key, primary, alt, shift)
+        };
+        assert_eq!(f("up", false, false, false), Some(ShortcutCommand::FullscreenStepBack10));
+        assert_eq!(f("down", false, false, false), Some(ShortcutCommand::FullscreenStepForward10));
+        assert_eq!(f("up", true, false, false), Some(ShortcutCommand::FullscreenVolumeUp));
+        assert_eq!(f("down", true, false, false), Some(ShortcutCommand::FullscreenVolumeDown));
+        assert_eq!(f("b", true, false, false), Some(ShortcutCommand::FullscreenPrevItem));
+        assert_eq!(f("n", true, false, false), Some(ShortcutCommand::FullscreenNextItem));
+        assert_eq!(f("a", false, false, false), Some(ShortcutCommand::FullscreenToggleAutoNext));
+        assert_eq!(f("l", true, false, false), Some(ShortcutCommand::FullscreenToggleLoopQueue));
+        assert_eq!(f("a", true, false, false), Some(ShortcutCommand::FullscreenToggleAudioMeter));
+        assert_eq!(f("s", true, false, false), Some(ShortcutCommand::FullscreenScreenshot));
+    }
+
+    #[test]
+    fn saved_custom_binding_wins_over_a_new_default_on_the_same_keys() {
+        let mut map = ShortcutMap::default();
+        // As if saved before Cmd/Ctrl+L became the Toggle Loop default.
+        map.overrides
+            .insert(ShortcutCommand::PreviewToggleMute, KeyBinding::primary("l"));
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "l", true, false, false),
+            Some(ShortcutCommand::PreviewToggleMute)
+        );
+        // The loop command keeps its secondary default.
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "l", false, false, true),
+            Some(ShortcutCommand::PreviewToggleLoop)
+        );
+
+        let mut map = ShortcutMap::default();
+        map.set_secondary_binding(
+            ShortcutCommand::FullscreenToggleHud,
+            Some(KeyBinding::primary("a")),
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Fullscreen, "a", true, false, false),
+            Some(ShortcutCommand::FullscreenToggleHud)
+        );
+    }
+
+    #[test]
     fn expands_shortcut_placeholders_from_current_bindings() {
         let mut map = ShortcutMap::default();
         let primary = KeyBinding::primary("o").display_label();
@@ -1713,6 +1949,41 @@ mod tests {
         assert_eq!(
             expand_shortcut_placeholders("{Nope} and { open", &map),
             "{Nope} and { open"
+        );
+    }
+
+    #[test]
+    fn bare_key_fallback_runs_the_unmodified_command() {
+        let map = ShortcutMap::default();
+        assert_eq!(
+            map.resolve_bare_key_fallback(ShortcutScope::Preview, "left", true, false, false),
+            Some(ShortcutCommand::PreviewStepBack)
+        );
+        assert_eq!(
+            map.resolve_bare_key_fallback(ShortcutScope::Preview, "space", false, false, true),
+            Some(ShortcutCommand::PreviewPlayPause)
+        );
+        assert_eq!(
+            map.resolve_bare_key_fallback(ShortcutScope::Fullscreen, "k", false, true, false),
+            Some(ShortcutCommand::FullscreenShuttlePause)
+        );
+        assert_eq!(
+            map.resolve_bare_key_fallback(ShortcutScope::Fullscreen, "down", false, true, false),
+            Some(ShortcutCommand::FullscreenStepForward10)
+        );
+        // J/K/L fall back only in the fullscreen player; other keys never do.
+        assert_eq!(
+            map.resolve_bare_key_fallback(ShortcutScope::Preview, "k", false, true, false),
+            None
+        );
+        assert_eq!(
+            map.resolve_bare_key_fallback(ShortcutScope::Fullscreen, "i", true, false, false),
+            None
+        );
+        // An unmodified key is not a fallback.
+        assert_eq!(
+            map.resolve_bare_key_fallback(ShortcutScope::Fullscreen, "left", false, false, false),
+            None
         );
     }
 }

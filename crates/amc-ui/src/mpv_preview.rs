@@ -7,6 +7,7 @@ use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
     KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot,
     QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
+    CropEditor, CropHandle, TrimEditor, crop_output_size,
     db_to_meter_fraction, format_duration, format_timecode, meter_channel_labels,
     offset_timecode_by_seconds, parse_timecode_jump,
 };
@@ -17,6 +18,8 @@ use amc_media::{
     probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,6 +30,74 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Playback rates offered for image sequences (Swift `PreviewTrimControls.commonFrameRates`).
+const IMAGE_SEQUENCE_FRAME_RATES: [f64; 11] =
+    [12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0];
+
+/// Export volume range shared with the inspector and libmpv (Swift `MediaAdjustments.audioGainRange`).
+const EXPORT_GAIN_MIN_DB: f64 = -30.0;
+const EXPORT_GAIN_MAX_DB: f64 = 24.0;
+/// Display-only waveform enlargement range for the volume line, about 1× to 16×.
+const WAVEFORM_DISPLAY_MAX_DB: f64 = 24.0;
+
+/// The trim timeline's volume line (Swift `WaveformVolumeLine`): a level in decibels on a fixed
+/// −30…+24 dB axis over the waveform. With export off it only enlarges the waveform; with export
+/// on it sets the item's volume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VolumeLine {
+    decibels: f64,
+    min_db: f64,
+    max_db: f64,
+    applies_to_export: bool,
+    /// False while loudness normalization would undo an export volume.
+    enabled: bool,
+}
+
+impl VolumeLine {
+    fn gain(decibels: f64) -> f64 {
+        10f64.powf(decibels / 20.0)
+    }
+
+    /// Vertical position as a fraction of the waveform height, from the top.
+    fn fraction(decibels: f64) -> f64 {
+        let clamped = decibels.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
+        (EXPORT_GAIN_MAX_DB - clamped) / (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB)
+    }
+
+    /// The level for a vertical position, in half-decibel steps so 0 dB is easy to hit.
+    fn decibels_at_fraction(&self, fraction: f64) -> f64 {
+        let raw = EXPORT_GAIN_MAX_DB - fraction * (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB);
+        ((raw * 2.0).round() / 2.0).clamp(self.min_db, self.max_db)
+    }
+
+    /// Level a double-click resets to: 0 dB, or the nearest end of the range.
+    fn reset_decibels(&self) -> f64 {
+        0f64.clamp(self.min_db, self.max_db)
+    }
+
+    fn label(&self) -> String {
+        if self.applies_to_export {
+            let rounded = (self.decibels * 10.0).round() / 10.0;
+            let sign = if rounded > 0.0 {
+                "+"
+            } else if rounded < 0.0 {
+                "−"
+            } else {
+                ""
+            };
+            format!("{sign}{} dB", trim_decimal(rounded.abs()))
+        } else {
+            format!("{}×", trim_decimal((Self::gain(self.decibels) * 10.0).round() / 10.0))
+        }
+    }
+}
+
+/// Formats with at most one decimal and no trailing ".0".
+fn trim_decimal(value: f64) -> String {
+    let text = format!("{value:.1}");
+    text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewTrackMenu {
@@ -59,6 +130,139 @@ impl TimelineLayer {
     }
 }
 
+/// Trim timeline section heights (Swift `TrimTimelineView`).
+const TIMELINE_FILMSTRIP_H: f32 = 72.0;
+const TIMELINE_WAVEFORM_H: f32 = 66.0;
+const TIMELINE_COMBINED_H: f32 = TIMELINE_FILMSTRIP_H + TIMELINE_WAVEFORM_H;
+const TIMELINE_COMPACT_H: f32 = 24.0;
+/// Timeline height the fixed viewport heights were sized around; a taller timeline takes
+/// its extra height from the viewport so the preview sheet keeps its overall height.
+const TIMELINE_LEGACY_H: f32 = 52.0;
+
+/// `(filmstrip, waveform)` heights of the trim timeline (Swift `TrimTimelineView.body`): a
+/// 72 px filmstrip stacked above a 66 px waveform, with the waveform spanning the combined
+/// height for audio-only clips. Compact mode (also used while the crop panel is open, as
+/// Swift's `PreviewTrimControls` does) shows only the scrub bar. The "Strip" layer (a Rust
+/// extra) shows the filmstrip alone.
+fn timeline_sections(has_video: bool, layer: TimelineLayer, compact: bool) -> (f32, f32) {
+    if compact {
+        return (0.0, 0.0);
+    }
+    let filmstrip = has_video && layer != TimelineLayer::Waveform;
+    match (filmstrip, layer) {
+        (true, TimelineLayer::Filmstrip) => (TIMELINE_FILMSTRIP_H, 0.0),
+        (true, _) => (TIMELINE_FILMSTRIP_H, TIMELINE_WAVEFORM_H),
+        (false, _) => (0.0, TIMELINE_COMBINED_H),
+    }
+}
+
+/// Waveform PNG height: its usual display height, or taller when many channel lanes
+/// need the room.
+fn waveform_image_height(channels: u32, has_video: bool) -> u32 {
+    let display = if has_video {
+        TIMELINE_WAVEFORM_H
+    } else {
+        TIMELINE_COMBINED_H
+    } as u32;
+    let lanes = if channels <= 2 {
+        48
+    } else if channels <= 4 {
+        64
+    } else {
+        84
+    };
+    display.max(lanes)
+}
+
+/// Centered caption for a timeline section whose asset is missing (Swift
+/// `TrimTimelineView.placeholderSection`).
+fn timeline_placeholder(text: &'static str, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(text)
+}
+
+/// Waveform lane names from the FFmpeg channel layout (Swift
+/// `NativeWaveformRenderer.channelNames`).
+fn waveform_channel_names(count: usize, layout: Option<&str>) -> Vec<String> {
+    let known: &[&str] = match layout.map(str::to_ascii_lowercase).as_deref() {
+        Some("mono") => &["Mono"],
+        Some("stereo") => &["Left", "Right"],
+        Some("2.1") => &["Left", "Right", "LFE"],
+        Some("3.0") => &["Left", "Right", "Center"],
+        Some("3.0(back)") => &["Left", "Right", "Back Center"],
+        Some("3.1") => &["Left", "Right", "Center", "LFE"],
+        Some("4.0") => &["Left", "Right", "Center", "Back Center"],
+        Some("quad") => &["Left", "Right", "Back Left", "Back Right"],
+        Some("quad(side)") => &["Left", "Right", "Side Left", "Side Right"],
+        Some("5.0") => &["Left", "Right", "Center", "Back Left", "Back Right"],
+        Some("5.0(side)") => &["Left", "Right", "Center", "Side Left", "Side Right"],
+        Some("5.1") => &["Left", "Right", "Center", "LFE", "Back Left", "Back Right"],
+        Some("5.1(side)") => &["Left", "Right", "Center", "LFE", "Side Left", "Side Right"],
+        Some("6.1") => &["Left", "Right", "Center", "LFE", "Back Center", "Side Left", "Side Right"],
+        Some("7.1") => &[
+            "Left", "Right", "Center", "LFE", "Back Left", "Back Right", "Side Left", "Side Right",
+        ],
+        Some("7.1(wide)") => &[
+            "Left",
+            "Right",
+            "Center",
+            "LFE",
+            "Back Left",
+            "Back Right",
+            "Front Left of Center",
+            "Front Right of Center",
+        ],
+        _ => &[],
+    };
+    if known.len() == count {
+        return known.iter().map(|name| (*name).to_string()).collect();
+    }
+    match count {
+        1 => vec!["Mono".to_string()],
+        2 => vec!["Left".to_string(), "Right".to_string()],
+        _ => (1..=count).map(|n| format!("Channel {n}")).collect(),
+    }
+}
+
+/// Clipping `(start, end)` seconds per waveform lane.
+type LaneClipRuns = Vec<Vec<(f64, f64)>>;
+
+/// Time ranges per channel where the meter track's peak, raised by `gain_db`, reaches full
+/// scale (Swift marks `peak × gain ≥ 1` with yellow caps). Runs closer than `merge_gap`
+/// seconds join, so dense clipping stays a handful of marks.
+fn clipping_runs(
+    meter: &AudioMeterTrack,
+    channels: usize,
+    gain_db: f64,
+    merge_gap: f64,
+) -> LaneClipRuns {
+    let bucket = f64::from(meter.bucket_ms.max(1)) / 1000.0;
+    (0..channels.min(MAX_METER_CHANNELS))
+        .map(|ch| {
+            let mut runs: Vec<(f64, f64)> = Vec::new();
+            for sample in &meter.samples {
+                if f64::from(sample.peak_db(ch)) + gain_db < -0.001 {
+                    continue;
+                }
+                let start = sample.timestamp_secs;
+                let end = start + bucket;
+                match runs.last_mut() {
+                    Some(last) if start - last.1 <= merge_gap + 1e-9 => last.1 = end,
+                    _ => runs.push((start, end)),
+                }
+            }
+            runs
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TimelineDragMode {
     None,
@@ -73,8 +277,67 @@ pub(crate) enum TimelineDragMode {
         orig_start: f64,
         orig_end: f64,
     },
-    /// Alt/Option+drag on either trim handle symmetrically scales In & Out around `center_secs`.
-    SymmetricTrim { center_secs: f64 },
+    /// Alt/Option+drag on either trim handle grows or shrinks In and Out evenly around the
+    /// range's center, starting from `orig_start..orig_end`.
+    SymmetricTrim {
+        orig_start: f64,
+        orig_end: f64,
+        from_start: bool,
+    },
+}
+
+/// Trim and seek position for a timeline drag at `target` seconds, through the shared frame-grid
+/// rules (Swift `TrimTimelineView` gestures with `TrimEditor`). `None` for drags that only scrub.
+pub(crate) fn trim_drag_update(
+    mode: TimelineDragMode,
+    target: f64,
+    trim: &TrimPlan,
+    editor: &TrimEditor,
+) -> Option<(TrimPlan, f64)> {
+    let current = (trim.start, trim.end);
+    let (range, seek) = match mode {
+        TimelineDragMode::None | TimelineDragMode::Scrub => return None,
+        TimelineDragMode::TrimIn => {
+            let start = editor.start(target, trim.end.unwrap_or(editor.duration()));
+            (editor.setting_in(start, trim.end), start)
+        }
+        TimelineDragMode::TrimOut => {
+            let end = editor.end(target, trim.start.unwrap_or(0.0));
+            (editor.setting_out(end, trim.start), end)
+        }
+        TimelineDragMode::PaintRange { anchor_secs } => {
+            let (start, end) = editor.select_range(anchor_secs, target);
+            (editor.setting_range(start, end, current), editor.snap(target))
+        }
+        TimelineDragMode::SlideWindow {
+            anchor_secs,
+            orig_start,
+            orig_end,
+        } => {
+            let (start, end) = editor.slid(orig_start, orig_end, target - anchor_secs);
+            (editor.setting_range(start, end, current), target)
+        }
+        TimelineDragMode::SymmetricTrim {
+            orig_start,
+            orig_end,
+            from_start,
+        } => {
+            let growth = if from_start {
+                orig_start - target
+            } else {
+                target - orig_end
+            };
+            let (start, end) = editor.symmetric(orig_start, orig_end, growth);
+            // Show the frame under the dragged handle.
+            let seek = if from_start { start } else { end };
+            (editor.setting_range(start, end, current), seek)
+        }
+    };
+    let next = TrimPlan {
+        start: range.0,
+        end: range.1,
+    };
+    Some((next, editor.clamped_time(seek)))
 }
 
 /// Generates a cached subtle studio checkerboard `RenderImage` for alpha-channel video backdrops.
@@ -100,19 +363,6 @@ pub(crate) fn alpha_checkerboard_image() -> Arc<RenderImage> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CropDragMode {
-    Move,
-    ResizeNW,
-    ResizeNE,
-    ResizeSW,
-    ResizeSE,
-    ResizeN,
-    ResizeS,
-    ResizeW,
-    ResizeE,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimecodeDisplayMode {
     Smpte,
     SourceTimecode,
@@ -125,6 +375,14 @@ impl TimecodeDisplayMode {
             amc_core::PlayerTimecodeDisplayMode::RelativeSmpte => Self::Smpte,
             amc_core::PlayerTimecodeDisplayMode::SourceTimecode => Self::SourceTimecode,
             amc_core::PlayerTimecodeDisplayMode::Frames => Self::Frames,
+        }
+    }
+
+    pub(crate) fn setting(self) -> amc_core::PlayerTimecodeDisplayMode {
+        match self {
+            Self::Smpte => amc_core::PlayerTimecodeDisplayMode::RelativeSmpte,
+            Self::SourceTimecode => amc_core::PlayerTimecodeDisplayMode::SourceTimecode,
+            Self::Frames => amc_core::PlayerTimecodeDisplayMode::Frames,
         }
     }
 
@@ -166,242 +424,33 @@ impl TimecodeDisplayMode {
     }
 }
 
-/// Computes an updated `CropRect` given a drag mode, starting rect, and normalized picture delta `(dx, dy)`.
-#[cfg(test)]
-fn apply_crop_drag(
-    mode: CropDragMode,
-    start: &CropRect,
-    dx: f64,
-    dy: f64,
-    src_aspect: f64,
-) -> CropRect {
-    apply_crop_drag_with_options(mode, start, dx, dy, src_aspect, false, false)
+/// Aspect lock stored on a saved crop (`None` = Free; legacy `Original` also reads as Free).
+fn crop_aspect_lock(crop: Option<&CropRect>) -> Option<CropAspectPreset> {
+    crop.and_then(|c| c.preset)
+        .filter(|p| *p != CropAspectPreset::Original)
 }
 
-fn apply_crop_drag_with_options(
-    mode: CropDragMode,
-    start: &CropRect,
-    dx: f64,
-    dy: f64,
-    src_aspect: f64,
-    force_lock_aspect: bool,
-    center_scale: bool,
-) -> CropRect {
-    const MIN_DIM: f64 = 0.08;
-    // Alt/Option+drag symmetrically scales around the starting crop rect center.
-    if center_scale && mode != CropDragMode::Move {
-        let cx = start.x + start.width * 0.5;
-        let cy = start.y + start.height * 0.5;
-        let max_half_w = cx.min(1.0 - cx).max(MIN_DIM * 0.5);
-        let max_half_h = cy.min(1.0 - cy).max(MIN_DIM * 0.5);
-        let sign_x = match mode {
-            CropDragMode::ResizeNW | CropDragMode::ResizeSW | CropDragMode::ResizeW => -1.0,
-            CropDragMode::ResizeNE | CropDragMode::ResizeSE | CropDragMode::ResizeE => 1.0,
-            _ => 0.0,
-        };
-        let sign_y = match mode {
-            CropDragMode::ResizeNW | CropDragMode::ResizeNE | CropDragMode::ResizeN => -1.0,
-            CropDragMode::ResizeSW | CropDragMode::ResizeSE | CropDragMode::ResizeS => 1.0,
-            _ => 0.0,
-        };
-        let mut half_w = (start.width * 0.5 + sign_x * dx).clamp(MIN_DIM * 0.5, max_half_w);
-        let mut half_h = (start.height * 0.5 + sign_y * dy).clamp(MIN_DIM * 0.5, max_half_h);
-        let locked_ratio = start.preset.and_then(|p| p.ratio()).or_else(|| {
-            force_lock_aspect.then(|| (start.width / start.height.max(0.001)) * src_aspect)
-        });
-        let mut next = start.clone();
-        if let Some(target_ratio) = locked_ratio {
-            let norm_ratio = target_ratio / src_aspect.max(0.01);
-            if sign_x != 0.0 {
-                half_h = (half_w / norm_ratio).clamp(MIN_DIM * 0.5, max_half_h);
-                half_w = (half_h * norm_ratio).clamp(MIN_DIM * 0.5, max_half_w);
-            } else {
-                half_w = (half_h * norm_ratio).clamp(MIN_DIM * 0.5, max_half_w);
-                half_h = (half_w / norm_ratio).clamp(MIN_DIM * 0.5, max_half_h);
-            }
-        } else {
-            next.preset = None;
-        }
-        next.x = (cx - half_w).clamp(0.0, 1.0 - MIN_DIM);
-        next.y = (cy - half_h).clamp(0.0, 1.0 - MIN_DIM);
-        let max_w = (1.0 - next.x).max(0.0);
-        let max_h = (1.0 - next.y).max(0.0);
-        next.width = (half_w * 2.0).clamp(MIN_DIM.min(max_w), max_w);
-        next.height = (half_h * 2.0).clamp(MIN_DIM.min(max_h), max_h);
-        return next;
-    }
-    let mut next = start.clone();
-    match mode {
-        CropDragMode::Move => {
-            next.x = (start.x + dx).clamp(0.0, (1.0 - start.width).max(0.0));
-            next.y = (start.y + dy).clamp(0.0, (1.0 - start.height).max(0.0));
-        }
-        CropDragMode::ResizeN | CropDragMode::ResizeS | CropDragMode::ResizeW | CropDragMode::ResizeE => {
-            let right0 = start.x + start.width;
-            let bottom0 = start.y + start.height;
-            let (mut x0, mut y0, mut x1, mut y1) = match mode {
-                CropDragMode::ResizeN => (
-                    start.x,
-                    (start.y + dy).clamp(0.0, (bottom0 - MIN_DIM).max(0.0)),
-                    right0,
-                    bottom0,
-                ),
-                CropDragMode::ResizeS => (
-                    start.x,
-                    start.y,
-                    right0,
-                    (bottom0 + dy).clamp((start.y + MIN_DIM).min(1.0), 1.0),
-                ),
-                CropDragMode::ResizeW => (
-                    (start.x + dx).clamp(0.0, (right0 - MIN_DIM).max(0.0)),
-                    start.y,
-                    right0,
-                    bottom0,
-                ),
-                CropDragMode::ResizeE => (
-                    start.x,
-                    start.y,
-                    (right0 + dx).clamp((start.x + MIN_DIM).min(1.0), 1.0),
-                    bottom0,
-                ),
-                _ => unreachable!(),
-            };
-            // Edge resize switches aspect to freeform unless Shift/preset locks it
-            let locked_ratio = start.preset.and_then(|p| p.ratio()).or_else(|| {
-                force_lock_aspect.then(|| (start.width / start.height.max(0.001)) * src_aspect)
-            });
-            if let Some(target_ratio) = locked_ratio {
-                let norm_ratio = target_ratio / src_aspect.max(0.01);
-                match mode {
-                    CropDragMode::ResizeN | CropDragMode::ResizeS => {
-                        let h = (y1 - y0).clamp(MIN_DIM, 1.0);
-                        let w = (h * norm_ratio).clamp(MIN_DIM, 1.0);
-                        let cx = (start.x + right0) * 0.5;
-                        x0 = (cx - w * 0.5).clamp(0.0, (1.0 - w).max(0.0));
-                        x1 = (x0 + w).min(1.0);
-                    }
-                    CropDragMode::ResizeW | CropDragMode::ResizeE => {
-                        let w = (x1 - x0).clamp(MIN_DIM, 1.0);
-                        let h = (w / norm_ratio).clamp(MIN_DIM, 1.0);
-                        let cy = (start.y + bottom0) * 0.5;
-                        y0 = (cy - h * 0.5).clamp(0.0, (1.0 - h).max(0.0));
-                        y1 = (y0 + h).min(1.0);
-                    }
-                    _ => {}
-                }
-            } else {
-                next.preset = None;
-            }
-            next.x = x0.clamp(0.0, 1.0 - MIN_DIM);
-            next.y = y0.clamp(0.0, 1.0 - MIN_DIM);
-            let max_w = (1.0 - next.x).max(0.0);
-            let max_h = (1.0 - next.y).max(0.0);
-            next.width = (x1 - x0).clamp(MIN_DIM.min(max_w), max_w);
-            next.height = (y1 - y0).clamp(MIN_DIM.min(max_h), max_h);
-        }
-        CropDragMode::ResizeNW | CropDragMode::ResizeNE | CropDragMode::ResizeSW | CropDragMode::ResizeSE => {
-            let right0 = start.x + start.width;
-            let bottom0 = start.y + start.height;
-
-            let (mut x0, mut y0, mut x1, mut y1) = match mode {
-                CropDragMode::ResizeNW => (
-                    (start.x + dx).clamp(0.0, (right0 - MIN_DIM).max(0.0)),
-                    (start.y + dy).clamp(0.0, (bottom0 - MIN_DIM).max(0.0)),
-                    right0,
-                    bottom0,
-                ),
-                CropDragMode::ResizeNE => (
-                    start.x,
-                    (start.y + dy).clamp(0.0, (bottom0 - MIN_DIM).max(0.0)),
-                    (right0 + dx).clamp((start.x + MIN_DIM).min(1.0), 1.0),
-                    bottom0,
-                ),
-                CropDragMode::ResizeSW => (
-                    (start.x + dx).clamp(0.0, (right0 - MIN_DIM).max(0.0)),
-                    start.y,
-                    right0,
-                    (bottom0 + dy).clamp((start.y + MIN_DIM).min(1.0), 1.0),
-                ),
-                CropDragMode::ResizeSE => (
-                    start.x,
-                    start.y,
-                    (right0 + dx).clamp((start.x + MIN_DIM).min(1.0), 1.0),
-                    (bottom0 + dy).clamp((start.y + MIN_DIM).min(1.0), 1.0),
-                ),
-                _ => unreachable!(),
-            };
-
-            let mut w = (x1 - x0).clamp(MIN_DIM, 1.0);
-
-            // Preserve locked aspect ratio when a preset ratio is active or Shift is held
-            let locked_ratio = start.preset.and_then(|p| p.ratio()).or_else(|| {
-                force_lock_aspect.then(|| (start.width / start.height.max(0.001)) * src_aspect)
-            });
-            if let Some(target_ratio) = locked_ratio {
-                let norm_ratio = target_ratio / src_aspect.max(0.01);
-                // Derive height from width, then clamp to available anchor room
-                let mut adj_h = w / norm_ratio;
-                let max_h = match mode {
-                    CropDragMode::ResizeNW | CropDragMode::ResizeNE => bottom0.clamp(0.0, 1.0),
-                    CropDragMode::ResizeSW | CropDragMode::ResizeSE => (1.0 - start.y).clamp(0.0, 1.0),
-                    _ => 1.0,
-                };
-                if adj_h > max_h {
-                    adj_h = max_h;
-                    w = (adj_h * norm_ratio).clamp(MIN_DIM, 1.0);
-                }
-                if adj_h < MIN_DIM {
-                    adj_h = MIN_DIM.min(max_h);
-                    w = (adj_h * norm_ratio).clamp(MIN_DIM, 1.0);
-                }
-                let max_w = match mode {
-                    CropDragMode::ResizeNW | CropDragMode::ResizeSW => right0.clamp(0.0, 1.0),
-                    CropDragMode::ResizeNE | CropDragMode::ResizeSE => (1.0 - start.x).clamp(0.0, 1.0),
-                    _ => 1.0,
-                };
-                if w > max_w {
-                    w = max_w;
-                    adj_h = (w / norm_ratio).clamp(MIN_DIM.min(max_h), max_h);
-                }
-                let h = adj_h;
-                match mode {
-                    CropDragMode::ResizeNW => {
-                        x0 = (right0 - w).max(0.0);
-                        y0 = (bottom0 - h).max(0.0);
-                        x1 = right0;
-                        y1 = bottom0;
-                    }
-                    CropDragMode::ResizeNE => {
-                        x0 = start.x;
-                        y0 = (bottom0 - h).max(0.0);
-                        x1 = (start.x + w).min(1.0);
-                        y1 = bottom0;
-                    }
-                    CropDragMode::ResizeSW => {
-                        x0 = (right0 - w).max(0.0);
-                        y0 = start.y;
-                        x1 = right0;
-                        y1 = (start.y + h).min(1.0);
-                    }
-                    CropDragMode::ResizeSE => {
-                        x0 = start.x;
-                        y0 = start.y;
-                        x1 = (start.x + w).min(1.0);
-                        y1 = (start.y + h).min(1.0);
-                    }
-                    _ => unreachable!(),
-                }
-            }
-
-            next.x = x0.clamp(0.0, 1.0 - MIN_DIM);
-            next.y = y0.clamp(0.0, 1.0 - MIN_DIM);
-            let max_w = (1.0 - next.x).max(0.0);
-            let max_h = (1.0 - next.y).max(0.0);
-            next.width = (x1 - x0).clamp(MIN_DIM.min(max_w), max_w);
-            next.height = (y1 - y0).clamp(MIN_DIM.min(max_h), max_h);
-        }
-    }
-    next
+/// Trim-view commands that edit the crop box and so only run while the crop tool is open.
+fn is_crop_tool_command(cmd: ShortcutCommand) -> bool {
+    matches!(
+        cmd,
+        ShortcutCommand::PreviewResetCrop
+            | ShortcutCommand::PreviewCropFree
+            | ShortcutCommand::PreviewCrop21x9
+            | ShortcutCommand::PreviewCrop16x9
+            | ShortcutCommand::PreviewCrop3x2
+            | ShortcutCommand::PreviewCrop4x3
+            | ShortcutCommand::PreviewCrop1x1
+            | ShortcutCommand::PreviewCrop3x4
+            | ShortcutCommand::PreviewCrop2x3
+            | ShortcutCommand::PreviewCrop9x16
+            | ShortcutCommand::PreviewCropLarger
+            | ShortcutCommand::PreviewCropSmaller
+            | ShortcutCommand::PreviewMoveCropLeft
+            | ShortcutCommand::PreviewMoveCropRight
+            | ShortcutCommand::PreviewMoveCropUp
+            | ShortcutCommand::PreviewMoveCropDown
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -429,6 +478,13 @@ pub enum MpvPreviewEvent {
     ExportGainChanged {
         item_id: QueueItemId,
         gain_db: f64,
+    },
+    /// The display-only waveform enlargement changed (saved as a setting).
+    WaveformDisplayGainChanged(f64),
+    /// The per-item loop flag changed (Swift `VideoItem.loopPlayback`).
+    LoopPlaybackChanged {
+        item_id: QueueItemId,
+        loop_playback: bool,
     },
 }
 
@@ -463,11 +519,6 @@ pub(crate) fn render_audio_meter(
             rgb(0xf59e0b) // Hot / Amber
         } else {
             rgb(0x22c55e) // Safe / Green
-        };
-        let readout = if hold_db <= METER_FLOOR_DB + 0.5 {
-            "-∞".to_string()
-        } else {
-            format!("{hold_db:+.1}")
         };
         div()
             .flex()
@@ -530,18 +581,28 @@ pub(crate) fn render_audio_meter(
                         )
                     }),
             )
+            // Per-channel sample peak and RMS readouts in dBFS (Swift `AudioMeterView`).
             .child(
                 div()
-                    .w(px(40.0))
+                    .w(px(34.0))
                     .text_right()
                     .text_xs()
                     .font_family(mono_font.clone())
-                    .text_color(if hold_db >= -1.0 {
+                    .text_color(if peak_db >= -1.0 {
                         Hsla::from(rgb(0xf87171))
                     } else {
-                        muted
+                        Hsla::from(rgb(0xe4e4e7))
                     })
-                    .child(readout),
+                    .child(meter_reading(peak_db)),
+            )
+            .child(
+                div()
+                    .w(px(34.0))
+                    .text_right()
+                    .text_xs()
+                    .font_family(mono_font.clone())
+                    .text_color(muted)
+                    .child(meter_reading(rms_db)),
             )
     };
 
@@ -557,11 +618,33 @@ pub(crate) fn render_audio_meter(
         .flex()
         .flex_col()
         .gap(px(row_gap))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_1()
+                .text_size(px(9.0))
+                .font_family(mono_font.clone())
+                .text_color(muted)
+                .child(div().child("Source dBFS"))
+                .child(div().w(px(34.0)).text_right().child("peak"))
+                .child(div().w(px(34.0)).text_right().child("RMS")),
+        )
         .children((0..ch_n).map(|ch| {
             let lbl = labels.get(ch).copied().unwrap_or("Ch");
             meter_bar(lbl, sample.rms_db(ch), sample.peak_db(ch), peak_hold_db[ch])
         }))
         .into_any_element()
+}
+
+/// A meter reading in dBFS with one decimal, or "−∞" at the meter floor (Swift
+/// `AudioMeterView.reading`).
+fn meter_reading(db: f32) -> String {
+    if !db.is_finite() || db <= METER_FLOOR_DB + 0.05 {
+        "−∞".to_string()
+    } else {
+        format!("{db:.1}")
+    }
 }
 
 /// Renders a compact broadcast stereo L/R dBFS VU meter with peak-hold ticks.
@@ -639,7 +722,8 @@ pub(crate) fn render_vertical_audio_meter(
                 .child(
                     div()
                         .w(px(20.0))
-                        .pb(px(16.0))
+                        // Leaves room for the label, peak and RMS rows under each bar.
+                        .pb(px(46.0))
                         .flex()
                         .flex_col()
                         .justify_between()
@@ -724,10 +808,32 @@ pub(crate) fn render_vertical_audio_meter(
                         )
                         .child(
                             div()
+                                .h(px(11.0))
                                 .text_size(px(9.0))
                                 .font_family(mono_font.clone())
                                 .text_color(muted)
                                 .child(lbl),
+                        )
+                        // Per-channel sample peak and RMS in dBFS (Swift `AudioMeterView`).
+                        .child(
+                            div()
+                                .h(px(11.0))
+                                .text_size(px(8.0))
+                                .font_family(mono_font.clone())
+                                .text_color(if peak_db >= -1.0 {
+                                    Hsla::from(rgb(0xf87171))
+                                } else {
+                                    Hsla::from(rgb(0xe4e4e7))
+                                })
+                                .child(meter_reading(peak_db)),
+                        )
+                        .child(
+                            div()
+                                .h(px(11.0))
+                                .text_size(px(8.0))
+                                .font_family(mono_font.clone())
+                                .text_color(muted)
+                                .child(meter_reading(rms_db)),
                         )
                 })),
         )
@@ -749,6 +855,9 @@ pub struct MpvPreviewView {
     init_error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
     filmstrip: Option<Arc<RenderImage>>,
+    /// True while the filmstrip or the waveform for the loaded clip is still being extracted.
+    filmstrip_pending: bool,
+    waveform_pending: bool,
     waveform: Option<Arc<RenderImage>>,
     audio_meter: Option<AudioMeterTrack>,
     audio_spectrum: Option<AudioSpectrumTrack>,
@@ -771,6 +880,10 @@ pub struct MpvPreviewView {
     audio_track_count: usize,
     audio_track_labels: Vec<String>,
     audio_track_channels: Vec<u32>,
+    /// FFmpeg channel layout per audio stream, for waveform lane names.
+    audio_track_layouts: Vec<Option<String>>,
+    /// Clipping runs per waveform lane, keyed by (meter generation, buckets, gain bits).
+    waveform_clip_cache: Option<((u64, usize, u64), Rc<LaneClipRuns>)>,
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
     subtitle_track_labels: Vec<String>,
@@ -785,10 +898,20 @@ pub struct MpvPreviewView {
     load_generation: u64,
     waveform_generation: u64,
     audio_asset_generation: u64,
-    waveform_display_zoom: f32,
+    /// Display-only waveform enlargement set by the volume line while export is off (0…+24 dB).
+    waveform_display_gain_db: f64,
     crop_editing: bool,
     last_adjustments: Option<MediaAdjustments>,
-    crop_drag: Option<(CropDragMode, Point<Pixels>, CropRect)>,
+    crop_drag: Option<(CropHandle, Point<Pixels>, CropRect)>,
+    /// Ratio captured when Shift is first held during a free-form crop drag.
+    crop_shift_ratio: Option<f64>,
+    /// Aspect ratio chosen in the crop controls; `None` is Free (Swift `selectedCropAspectRatio`).
+    crop_aspect: Option<CropAspectPreset>,
+    /// X / Y / W / H pixel fields of the crop controls.
+    crop_inputs: [Entity<InputState>; 4],
+    /// Pixel values last written into `crop_inputs`, so drags and shortcuts keep them current.
+    crop_input_values: Option<[i64; 4]>,
+    _crop_input_subs: Vec<Subscription>,
     crop_alt_active: bool,
     display_aspect_ratio: Option<f64>,
     compact_timeline: bool,
@@ -798,6 +921,9 @@ pub struct MpvPreviewView {
     loudness_active: bool,
     last_ffmpeg_path: Option<PathBuf>,
     has_alpha: bool,
+    /// False for audio-only media: black viewport, no crop tool, no still capture (Swift
+    /// `item.hasVideoStream`).
+    has_video: bool,
     is_stream_copy: bool,
     capturing_screenshot: bool,
     is_image_sequence: bool,
@@ -810,11 +936,15 @@ pub struct MpvPreviewView {
     active_item_id: Option<QueueItemId>,
     loaded_file: Option<PathBuf>,
     source_fps: f64,
+    /// Video frame rate for the trim grid; `None` for audio-only or unknown-rate media.
+    trim_fps: Option<f64>,
     source_dimensions: Option<(u32, u32)>,
     trim: TrimPlan,
     crop: Option<CropRect>,
     /// Tracks the latest painted bounds of the filmstrip timeline for accurate click/drag.
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Waveform section of the timeline, for mapping volume-line drags.
+    waveform_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Tracks the latest painted bounds of the video viewport for interactive crop dragging.
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     _poll_task: Option<Task<()>>,
@@ -823,7 +953,7 @@ pub struct MpvPreviewView {
 impl EventEmitter<MpvPreviewEvent> for MpvPreviewView {}
 
 impl MpvPreviewView {
-    pub fn new(window: &Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         #[cfg(target_os = "macos")]
         let (metal_host, player_res) = {
             if let Some(host) = MacMetalVideoHost::attach(window, LayerPlacement::Above, 10.0, true)
@@ -861,6 +991,22 @@ impl MpvPreviewView {
             Err(e) => (None, Some(e.to_string())),
         };
 
+        let crop_inputs = ["X", "Y", "W", "H"].map(|label| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(label))
+        });
+        // Pixel fields apply on Return and when focus leaves the field (Swift `CropControlsView`).
+        let crop_input_subs = crop_inputs
+            .iter()
+            .enumerate()
+            .map(|(field, input)| {
+                cx.subscribe_in(input, window, move |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.apply_crop_pixel_inputs(field, cx);
+                    }
+                })
+            })
+            .collect();
+
         Self {
             focus_handle: cx.focus_handle(),
             player,
@@ -871,6 +1017,8 @@ impl MpvPreviewView {
             init_error,
             current_frame: None,
             filmstrip: None,
+            filmstrip_pending: false,
+            waveform_pending: false,
             waveform: None,
             audio_meter: None,
             audio_spectrum: None,
@@ -878,7 +1026,7 @@ impl MpvPreviewView {
             show_spectrum: false,
             show_session_lufs: false,
             show_audio_meter: true,
-            loop_enabled: true,
+            loop_enabled: false,
             timecode_mode: TimecodeDisplayMode::Smpte,
             source_timecode: None,
             chapters: Vec::new(),
@@ -893,6 +1041,8 @@ impl MpvPreviewView {
             audio_track_count: 0,
             audio_track_labels: Vec::new(),
             audio_track_channels: Vec::new(),
+            audio_track_layouts: Vec::new(),
+            waveform_clip_cache: None,
             selected_audio_track: None,
             subtitle_track_count: 0,
             subtitle_track_labels: Vec::new(),
@@ -907,10 +1057,15 @@ impl MpvPreviewView {
             load_generation: 0,
             waveform_generation: 0,
             audio_asset_generation: 0,
-            waveform_display_zoom: 1.0,
+            waveform_display_gain_db: 0.0,
             crop_editing: false,
             last_adjustments: None,
             crop_drag: None,
+            crop_shift_ratio: None,
+            crop_aspect: None,
+            crop_inputs,
+            crop_input_values: None,
+            _crop_input_subs: crop_input_subs,
             crop_alt_active: false,
             display_aspect_ratio: None,
             compact_timeline: false,
@@ -920,6 +1075,7 @@ impl MpvPreviewView {
             loudness_active: false,
             last_ffmpeg_path: None,
             has_alpha: false,
+            has_video: true,
             is_stream_copy: false,
             capturing_screenshot: false,
             is_image_sequence: false,
@@ -932,10 +1088,12 @@ impl MpvPreviewView {
             active_item_id: None,
             loaded_file: None,
             source_fps: 25.0,
+            trim_fps: None,
             source_dimensions: None,
             trim: TrimPlan::default(),
             crop: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
+            waveform_bounds: Rc::new(Cell::new(Bounds::default())),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             _poll_task: None,
         }
@@ -1021,16 +1179,117 @@ impl MpvPreviewView {
         loudness_active: bool,
         cx: &mut Context<Self>,
     ) {
-        self.export_gain_db = gain_db.clamp(-24.0, 12.0);
-        self.apply_gain_to_export = !loudness_active && self.export_gain_db.abs() > 0.05;
+        self.export_gain_db = gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
+        // Export volume stays on while loudness normalization applies; the line is then dimmed
+        // and playback ignores it (Swift `loudnessOverridesVolume`).
+        self.apply_gain_to_export = self.export_gain_db.abs() > 0.05;
         self.loudness_active = loudness_active;
         self.sync_mpv_export_gain();
         cx.notify();
     }
 
+    /// Restores the saved display-only waveform enlargement (Swift `waveformVisualScale`).
+    pub fn set_waveform_display_gain(&mut self, decibels: f64) {
+        self.waveform_display_gain_db = if decibels.is_finite() {
+            decibels.clamp(0.0, WAVEFORM_DISPLAY_MAX_DB)
+        } else {
+            0.0
+        };
+    }
+
+    /// The volume line over the waveform: the export volume when it applies to export,
+    /// otherwise the display-only enlargement.
+    fn volume_line(&self) -> VolumeLine {
+        if self.apply_gain_to_export {
+            VolumeLine {
+                decibels: self.export_gain_db,
+                min_db: EXPORT_GAIN_MIN_DB,
+                max_db: EXPORT_GAIN_MAX_DB,
+                applies_to_export: true,
+                enabled: !self.loudness_active,
+            }
+        } else {
+            VolumeLine {
+                decibels: self.waveform_display_gain_db,
+                min_db: 0.0,
+                max_db: WAVEFORM_DISPLAY_MAX_DB,
+                applies_to_export: false,
+                enabled: true,
+            }
+        }
+    }
+
+    /// Vertical waveform scale: the export gain while it applies, else the display enlargement.
+    fn waveform_gain_scale(&self) -> f32 {
+        let line = self.volume_line();
+        if line.applies_to_export && !line.enabled {
+            1.0
+        } else {
+            VolumeLine::gain(line.decibels).clamp(0.03, 16.0) as f32
+        }
+    }
+
+    /// Moves the volume line while it is dragged; playback follows an export volume live.
+    fn drag_volume_line(&mut self, fraction: f64, cx: &mut Context<Self>) {
+        let line = self.volume_line();
+        if !line.enabled {
+            return;
+        }
+        let decibels = line.decibels_at_fraction(fraction);
+        if (decibels - line.decibels).abs() < 0.01 {
+            return;
+        }
+        if line.applies_to_export {
+            self.export_gain_db = decibels;
+            self.sync_mpv_export_gain();
+        } else {
+            self.waveform_display_gain_db = decibels;
+        }
+        cx.notify();
+    }
+
+    /// Saves the volume line once a drag or reset ends and redraws the waveform at the new scale.
+    fn commit_volume_line(&mut self, cx: &mut Context<Self>) {
+        if self.volume_line().applies_to_export {
+            if let Some(item_id) = self.active_item_id {
+                cx.emit(MpvPreviewEvent::ExportGainChanged {
+                    item_id,
+                    gain_db: self.export_gain_db,
+                });
+            }
+        } else {
+            cx.emit(MpvPreviewEvent::WaveformDisplayGainChanged(
+                self.waveform_display_gain_db,
+            ));
+        }
+        self.reextract_waveform(cx);
+        cx.notify();
+    }
+
+    fn finish_volume_line_drag(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.gain_dragging) {
+            self.commit_volume_line(cx);
+        }
+    }
+
+    /// Turns "Apply volume to export" on (at 0 dB) or off, like Swift's checkbox.
+    fn set_volume_applies_to_export(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on && self.loudness_active && !self.apply_gain_to_export {
+            return;
+        }
+        self.apply_gain_to_export = on;
+        self.export_gain_db = 0.0;
+        self.sync_mpv_export_gain();
+        self.reextract_waveform(cx);
+        if let Some(item_id) = self.active_item_id {
+            cx.emit(MpvPreviewEvent::ExportGainChanged { item_id, gain_db: 0.0 });
+        }
+        cx.notify();
+    }
+
     fn sync_mpv_export_gain(&self) {
         let gain_db = if self.apply_gain_to_export && !self.loudness_active {
-            self.export_gain_db.clamp(-24.0, 12.0)
+            self.export_gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB)
         } else {
             0.0
         };
@@ -1070,24 +1329,16 @@ impl MpvPreviewView {
         let Some((audio_stream_index, channels)) = self.active_audio_stream_and_channels() else {
             self.waveform_generation = self.waveform_generation.wrapping_add(1);
             self.waveform = None;
+            self.waveform_pending = false;
             cx.notify();
             return;
         };
         let log_scale = self.waveform_log_scale;
-        let gain_scale = if self.apply_gain_to_export && !self.loudness_active {
-            10.0_f64.powf(self.export_gain_db / 20.0).clamp(0.1, 8.0) as f32
-        } else {
-            self.waveform_display_zoom.clamp(1.0, 16.0)
-        };
+        let gain_scale = self.waveform_gain_scale();
         self.waveform_generation = self.waveform_generation.wrapping_add(1);
         let expected_wave_gen = self.waveform_generation;
-        let wave_h = if channels <= 2 {
-            48
-        } else if channels <= 4 {
-            64
-        } else {
-            84
-        };
+        self.waveform_pending = true;
+        let wave_h = waveform_image_height(channels, self.has_video);
         cx.spawn(async move |this, cx| {
             let wave = cx
                 .background_executor()
@@ -1106,16 +1357,17 @@ impl MpvPreviewView {
                     .and_then(|png| png_bytes_to_render_image(&png))
                 })
                 .await;
-            if let Some(img) = wave {
-                let _ = this.update(cx, |view, cx| {
-                    if view.active_item_id == Some(item_id)
-                        && view.waveform_generation == expected_wave_gen
-                    {
-                        view.waveform = Some(img);
-                        cx.notify();
+            let _ = this.update(cx, |view, cx| {
+                if view.active_item_id == Some(item_id)
+                    && view.waveform_generation == expected_wave_gen
+                {
+                    if wave.is_some() {
+                        view.waveform = wave;
                     }
-                });
-            }
+                    view.waveform_pending = false;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1243,6 +1495,40 @@ impl MpvPreviewView {
     pub fn set_audio_track_channels(&mut self, channels: Vec<u32>, cx: &mut Context<Self>) {
         self.audio_track_channels = channels;
         cx.notify();
+    }
+
+    pub fn set_audio_track_layouts(&mut self, layouts: Vec<Option<String>>) {
+        self.audio_track_layouts = layouts;
+    }
+
+    /// Names for the waveform lanes of the active audio stream.
+    fn waveform_lane_names(&self, channels: u32) -> Vec<String> {
+        let stream = self
+            .selected_audio_track
+            .and_then(|n| n.checked_sub(1))
+            .unwrap_or(0);
+        let layout = self.audio_track_layouts.get(stream).and_then(|l| l.as_deref());
+        waveform_channel_names(channels as usize, layout)
+    }
+
+    /// Where the gained audio would clip, per waveform lane, while the volume line sets the
+    /// export volume (Swift `marksWaveformClipping`). Cached across playback redraws.
+    fn waveform_clip_runs(&mut self, channels: u32) -> Rc<LaneClipRuns> {
+        let line = self.volume_line();
+        let (Some(meter), true) = (self.audio_meter.as_ref(), line.applies_to_export) else {
+            return Rc::default();
+        };
+        let gain_db = 20.0 * f64::from(self.waveform_gain_scale()).log10();
+        let key = (self.audio_asset_generation, meter.samples.len(), gain_db.to_bits());
+        if let Some((cached_key, runs)) = &self.waveform_clip_cache
+            && *cached_key == key
+        {
+            return runs.clone();
+        }
+        let merge_gap = self.state.duration.max(0.0) / 1000.0;
+        let runs = Rc::new(clipping_runs(meter, channels as usize, gain_db, merge_gap));
+        self.waveform_clip_cache = Some((key, runs.clone()));
+        runs
     }
 
     pub fn set_display_aspect_ratio(&mut self, dar: Option<f64>, cx: &mut Context<Self>) {
@@ -1374,6 +1660,15 @@ impl MpvPreviewView {
         cx.notify();
     }
 
+    /// Marks the next loaded clip as video or audio-only. Call before [`Self::load_item_at`].
+    pub fn set_has_video(&mut self, has_video: bool, cx: &mut Context<Self>) {
+        self.has_video = has_video;
+        if !has_video {
+            self.crop_editing = false;
+        }
+        cx.notify();
+    }
+
     pub fn current_position_secs(&self) -> f64 {
         self.state.position.max(0.0)
     }
@@ -1456,9 +1751,12 @@ impl MpvPreviewView {
         self.active_item_id = Some(item_id);
         self.loaded_file = Some(path.to_path_buf());
         self.capturing_screenshot = false;
-        self.source_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(25.0);
+        self.trim_fps = fps.filter(|f| f.is_finite() && *f > 0.0);
+        self.source_fps = self.trim_fps.unwrap_or(25.0);
         self.source_dimensions = dimensions;
         self.trim = trim.clone();
+        self.crop_aspect = crop_aspect_lock(crop.as_ref());
+        self.crop_input_values = None;
         self.crop = crop;
         self.timeline_drag = TimelineDragMode::None;
         self.last_drag_target = None;
@@ -1471,6 +1769,8 @@ impl MpvPreviewView {
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
+        self.filmstrip_pending = false;
+        self.waveform_pending = false;
         self.audio_meter = None;
         self.audio_spectrum = None;
         self.session_lufs = None;
@@ -1505,11 +1805,7 @@ impl MpvPreviewView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                if self.loop_enabled {
-                    let _ = guard.set_ab_loop(trim.start, trim.end);
-                } else {
-                    let _ = guard.set_ab_loop(None, None);
-                }
+                let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
             }
         }
 
@@ -1518,7 +1814,13 @@ impl MpvPreviewView {
         if let Some(ffmpeg) = ffmpeg_path {
             let clip_path = path.to_path_buf();
             let ff_strip = ffmpeg.clone();
+            let has_video = self.has_video;
+            self.filmstrip_pending = has_video;
+            self.waveform_pending = true;
             cx.spawn(async move |this, cx| {
+                if !has_video {
+                    return;
+                }
                 let strip = cx
                     .background_executor()
                     .spawn(async move {
@@ -1528,14 +1830,13 @@ impl MpvPreviewView {
                     })
                     .await;
 
-                if let Some(img) = strip {
-                    let _ = this.update(cx, |view, cx| {
-                        if view.load_generation == generation && view.active_item_id == Some(item_id) {
-                            view.filmstrip = Some(img);
-                            cx.notify();
-                        }
-                    });
-                }
+                let _ = this.update(cx, |view, cx| {
+                    if view.load_generation == generation && view.active_item_id == Some(item_id) {
+                        view.filmstrip = strip;
+                        view.filmstrip_pending = false;
+                        cx.notify();
+                    }
+                });
             })
             .detach();
 
@@ -1543,20 +1844,14 @@ impl MpvPreviewView {
             let ff_wave = ffmpeg.clone();
             self.last_ffmpeg_path = Some(ffmpeg.clone());
             let wave_log_scale = self.waveform_log_scale;
-            let wave_zoom = self.waveform_display_zoom;
+            let wave_zoom = self.waveform_gain_scale();
             let initial_channels = self
                 .audio_track_channels
                 .first()
                 .copied()
                 .unwrap_or(2)
                 .clamp(1, MAX_METER_CHANNELS as u32);
-            let wave_h = if initial_channels <= 2 {
-                48
-            } else if initial_channels <= 4 {
-                64
-            } else {
-                84
-            };
+            let wave_h = waveform_image_height(initial_channels, has_video);
             cx.spawn(async move |this, cx| {
                 let wave = cx
                     .background_executor()
@@ -1576,14 +1871,15 @@ impl MpvPreviewView {
                     })
                     .await;
 
-                if let Some(img) = wave {
-                    let _ = this.update(cx, |view, cx| {
-                        if view.load_generation == generation && view.active_item_id == Some(item_id) {
-                            view.waveform = Some(img);
-                            cx.notify();
+                let _ = this.update(cx, |view, cx| {
+                    if view.load_generation == generation && view.active_item_id == Some(item_id) {
+                        if wave.is_some() {
+                            view.waveform = wave;
                         }
-                    });
-                }
+                        view.waveform_pending = false;
+                        cx.notify();
+                    }
+                });
             })
             .detach();
 
@@ -1706,30 +2002,56 @@ impl MpvPreviewView {
             return;
         }
         self.trim = trim.clone();
+        if crop != self.crop {
+            self.crop_aspect = crop_aspect_lock(crop.as_ref());
+        }
         self.crop = crop;
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled {
-                let _ = guard.set_ab_loop(trim.start, trim.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
+            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
         }
         cx.notify();
     }
 
     fn toggle_loop(&mut self, cx: &mut Context<Self>) {
         self.loop_enabled = !self.loop_enabled;
+        self.apply_playback_loop();
+        if let Some(item_id) = self.active_item_id {
+            cx.emit(MpvPreviewEvent::LoopPlaybackChanged {
+                item_id,
+                loop_playback: self.loop_enabled,
+            });
+        }
+        cx.notify();
+    }
+
+    fn apply_playback_loop(&self) {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled {
-                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
+            let _ = guard.set_playback_loop(self.loop_enabled, self.trim.start, self.trim.end);
         }
+    }
+
+    /// Sets the loop flag of the next loaded clip (Swift `VideoItem.loopPlayback`). Call before
+    /// [`Self::load_item_at`].
+    pub fn set_loop_playback(&mut self, loop_playback: bool) {
+        self.loop_enabled = loop_playback;
+    }
+
+    /// Applies a loop change made elsewhere (the fullscreen player) to the loaded clip.
+    pub fn sync_loop_playback(
+        &mut self,
+        item_id: QueueItemId,
+        loop_playback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_item_id != Some(item_id) || self.loop_enabled == loop_playback {
+            return;
+        }
+        self.loop_enabled = loop_playback;
+        self.apply_playback_loop();
         cx.notify();
     }
 
@@ -1797,105 +2119,190 @@ impl MpvPreviewView {
             return;
         }
         let target = (rel_frac.clamp(0.0, 1.0)) * dur;
-        match self.timeline_drag {
-            TimelineDragMode::None => {}
-            TimelineDragMode::Scrub => {
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
-            TimelineDragMode::TrimIn => {
-                let eff_out = self.trim.end.unwrap_or(dur);
-                let new_in = target.clamp(0.0, (eff_out - 0.1).max(0.0));
-                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.last_drag_target = Some(new_in);
-                self.queue_seek(new_in, false, cx);
-            }
-            TimelineDragMode::TrimOut => {
-                let eff_in = self.trim.start.unwrap_or(0.0);
-                let new_out = target.clamp((eff_in + 0.1).min(dur), dur);
-                self.trim.end = if new_out >= dur - 0.02 {
-                    None
-                } else {
-                    Some(new_out)
-                };
-                self.last_drag_target = Some(new_out);
-                self.queue_seek(new_out, false, cx);
-            }
-            TimelineDragMode::PaintRange { anchor_secs } => {
-                let (lo, hi) = if target >= anchor_secs {
-                    (anchor_secs, target.max((anchor_secs + 0.1).min(dur)))
-                } else {
-                    (target.min((anchor_secs - 0.1).max(0.0)), anchor_secs)
-                };
-                self.trim.start = if lo <= 0.02 { None } else { Some(lo) };
-                self.trim.end = if hi >= dur - 0.02 { None } else { Some(hi) };
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
-            TimelineDragMode::SlideWindow {
-                anchor_secs,
-                orig_start,
-                orig_end,
-            } => {
-                let min_span = 0.1_f64.min(dur);
-                let span = (orig_end - orig_start).clamp(min_span, dur);
-                let delta = target - anchor_secs;
-                let new_start = (orig_start + delta).clamp(0.0, (dur - span).max(0.0));
-                let new_end = (new_start + span).min(dur);
-                self.trim.start = if new_start <= 0.02 {
-                    None
-                } else {
-                    Some(new_start)
-                };
-                self.trim.end = if new_end >= dur - 0.02 {
-                    None
-                } else {
-                    Some(new_end)
-                };
-                self.last_drag_target = Some(new_start);
-                self.queue_seek(new_start, false, cx);
-            }
-            TimelineDragMode::SymmetricTrim { center_secs } => {
-                let max_half = center_secs.min(dur - center_secs).max(0.05);
-                let half = (target - center_secs).abs().clamp(0.05, max_half);
-                let new_in = (center_secs - half).clamp(0.0, dur);
-                let new_out = (center_secs + half).clamp((new_in + 0.1).min(dur), dur);
-                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.trim.end = if new_out >= dur - 0.02 {
-                    None
-                } else {
-                    Some(new_out)
-                };
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
+        if let Some((trim, seek)) =
+            trim_drag_update(self.timeline_drag, target, &self.trim, &self.trim_editor())
+        {
+            self.trim = trim;
+            self.last_drag_target = Some(seek);
+            self.queue_seek(seek, false, cx);
+        } else if self.timeline_drag == TimelineDragMode::Scrub {
+            self.last_drag_target = Some(target);
+            self.queue_seek(target, false, cx);
         }
     }
 
-    fn activate_freeform_crop(&mut self, cx: &mut Context<Self>) {
+    /// Frame-grid trim rules for the loaded clip (a 0.01 s grid for audio-only media).
+    fn trim_editor(&self) -> TrimEditor {
+        TrimEditor::with_frame_rate(self.state.duration.max(0.0), self.trim_fps)
+    }
+
+    /// Crop geometry in display units for the loaded clip (DAR-aware, rotation included).
+    fn crop_editor(&self) -> CropEditor {
+        let (w, h) = self.source_dimensions.unwrap_or((1920, 1080));
+        let dar = self
+            .display_aspect_ratio
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or((w.max(1) as f64) / (h.max(1) as f64));
+        CropEditor::new(dar)
+    }
+
+    /// Ratio the crop box is locked to (`None` for Free).
+    fn crop_lock_ratio(&self) -> Option<f64> {
+        self.crop_aspect.and_then(CropAspectPreset::ratio)
+    }
+
+    /// Edits the crop starting from the current box (or the full frame) and stores it with the
+    /// chosen aspect lock; a box that ends up full-frame clears the crop (Swift `updateCrop`).
+    fn update_crop(
+        &mut self,
+        change: impl FnOnce(&CropEditor, &CropRect) -> CropRect,
+        cx: &mut Context<Self>,
+    ) {
         let Some(item_id) = self.active_item_id else {
             return;
         };
-        let next = match self.crop.clone() {
-            Some(mut c) if !c.is_full_frame() => {
-                c.preset = None;
-                Some(c)
-            }
-            _ => Some(CropRect {
-                x: 0.1,
-                y: 0.1,
-                width: 0.8,
-                height: 0.8,
-                preset: None,
-            }),
-        };
+        let editor = self.crop_editor();
+        let current = self.crop.clone().unwrap_or_else(CropRect::full_frame);
+        let mut next = change(&editor, &current);
+        next.preset = self.crop_aspect;
+        let next = (!next.is_full_frame()).then_some(next);
         self.crop = next.clone();
-        self.crop_editing = next.is_some();
         cx.emit(MpvPreviewEvent::CropChanged {
             item_id,
             crop: next,
         });
         cx.notify();
+    }
+
+    /// Locks the crop to `aspect` (`None` unlocks) and reshapes the box to match it.
+    fn select_crop_aspect(&mut self, aspect: Option<CropAspectPreset>, cx: &mut Context<Self>) {
+        self.crop_aspect = aspect;
+        let ratio = aspect.and_then(CropAspectPreset::ratio);
+        self.update_crop(
+            |editor, rect| match ratio {
+                Some(r) => editor.fitted(rect, r),
+                None => rect.clone(),
+            },
+            cx,
+        );
+    }
+
+    /// Resets the crop to the full frame and unlocks the aspect ratio.
+    fn reset_crop(&mut self, cx: &mut Context<Self>) {
+        self.crop_aspect = None;
+        if let Some(item_id) = self.active_item_id {
+            self.crop = None;
+            cx.emit(MpvPreviewEvent::CropChanged {
+                item_id,
+                crop: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Scales the crop box around its center, keeping a locked aspect ratio.
+    fn scale_crop(&mut self, factor: f64, cx: &mut Context<Self>) {
+        let lock = self.crop_lock_ratio();
+        self.update_crop(|editor, rect| editor.scaled(rect, factor, lock), cx);
+    }
+
+    /// Moves the crop box by a normalized delta.
+    fn move_crop(&mut self, dx: f64, dy: f64, cx: &mut Context<Self>) {
+        self.update_crop(|editor, rect| editor.moved(rect, dx, dy), cx);
+    }
+
+    /// Centers the crop box; with no crop yet, starts from an 80% box in the chosen ratio.
+    fn center_crop(&mut self, cx: &mut Context<Self>) {
+        let lock = self.crop_lock_ratio();
+        self.update_crop(
+            |editor, rect| {
+                let mut r = rect.clone();
+                if r.is_full_frame() {
+                    let start = lock.map(|ratio| editor.fitted(&r, ratio)).unwrap_or(r);
+                    r = editor.scaled(&start, 0.8, lock);
+                }
+                editor.centered(&r)
+            },
+            cx,
+        );
+    }
+
+    /// Pixel grid the crop fields edit, oriented as the preview shows it.
+    fn crop_pixel_frame(&self) -> (u32, u32) {
+        let (w, h) = self.source_dimensions.unwrap_or((1920, 1080));
+        (w.max(1), h.max(1))
+    }
+
+    /// Current crop (or full frame) in whole pixels: `[x, y, width, height]`.
+    fn crop_pixel_rect(&self) -> [i64; 4] {
+        let (w, h) = self.crop_pixel_frame();
+        let r = self.crop.clone().unwrap_or_else(CropRect::full_frame);
+        [
+            (r.x * w as f64).round() as i64,
+            (r.y * h as f64).round() as i64,
+            (r.width * w as f64).round() as i64,
+            (r.height * h as f64).round() as i64,
+        ]
+    }
+
+    /// Writes the current crop into the X/Y/W/H fields when it changed since the last write.
+    fn sync_crop_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let values = self.crop_pixel_rect();
+        if self.crop_input_values == Some(values) {
+            return;
+        }
+        self.crop_input_values = Some(values);
+        for (input, value) in self.crop_inputs.iter().zip(values) {
+            input.update(cx, |state, cx| state.set_value(value.to_string(), window, cx));
+        }
+    }
+
+    /// Applies the typed pixel values. Values are clamped to the frame; with an aspect-ratio
+    /// lock, the edited dimension wins and the other follows (Swift `applyPixelInputs`).
+    fn apply_crop_pixel_inputs(&mut self, edited_field: usize, cx: &mut Context<Self>) {
+        let typed: Vec<Option<i64>> = self
+            .crop_inputs
+            .iter()
+            .map(|input| input.read(cx).value().trim().parse::<i64>().ok())
+            .collect();
+        let current = self.crop_pixel_rect();
+        let (Some(x), Some(y), Some(w), Some(h)) = (typed[0], typed[1], typed[2], typed[3]) else {
+            // Invalid text: show the applied values again.
+            self.crop_input_values = None;
+            cx.notify();
+            return;
+        };
+        if [x, y, w, h] == current {
+            return;
+        }
+        let (fw, fh) = self.crop_pixel_frame();
+        let lock = self.crop_lock_ratio();
+        let typed_rect = CropRect {
+            x: x as f64 / fw as f64,
+            y: y as f64 / fh as f64,
+            width: w as f64 / fw as f64,
+            height: h as f64 / fh as f64,
+            preset: None,
+        };
+        self.update_crop(
+            move |editor, rect| {
+                let mut next = editor.clamped(&typed_rect);
+                if let Some(ratio) = lock {
+                    if edited_field >= 2 {
+                        next = editor.matching(&next, ratio, edited_field == 2);
+                    } else {
+                        // Only the position changed; keep the locked size.
+                        next.width = rect.width;
+                        next.height = rect.height;
+                        next = editor.clamped(&next);
+                    }
+                }
+                next
+            },
+            cx,
+        );
+        // Show the values actually applied (clamped or ratio-adjusted).
+        self.crop_input_values = None;
     }
 
     fn picture_rect_in_viewport(&self, vp_w: f32, vp_h: f32) -> (f32, f32, f32, f32) {
@@ -1917,10 +2324,14 @@ impl MpvPreviewView {
 
     fn finish_crop_drag(&mut self, cx: &mut Context<Self>) {
         self.crop_alt_active = false;
+        self.crop_shift_ratio = None;
         if self.crop_drag.take().is_some()
             && let Some(item_id) = self.active_item_id
         {
-            let crop = self.crop.clone().filter(|c| !c.is_full_frame());
+            let crop = self.crop.clone().filter(|c| !c.is_full_frame()).map(|mut c| {
+                c.preset = self.crop_aspect;
+                c
+            });
             self.crop = crop.clone();
             cx.emit(MpvPreviewEvent::CropChanged { item_id, crop });
             cx.notify();
@@ -1954,12 +2365,15 @@ impl MpvPreviewView {
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
+        self.filmstrip_pending = false;
+        self.waveform_pending = false;
         self.keyframes = KeyframeIndex::default();
         self.audio_meter = None;
         self.audio_spectrum = None;
         self.session_lufs = None;
         self.trim = TrimPlan::default();
         self.crop = None;
+        self.crop_aspect = None;
         self.crop_editing = false;
         self.show_more_controls = false;
         self.open_track_menu = None;
@@ -1967,6 +2381,8 @@ impl MpvPreviewView {
         self.audio_track_count = 0;
         self.audio_track_labels.clear();
         self.audio_track_channels.clear();
+        self.audio_track_layouts.clear();
+        self.waveform_clip_cache = None;
         self.subtitle_track_count = 0;
         self.subtitle_track_labels.clear();
         self.selected_audio_track = None;
@@ -2027,33 +2443,18 @@ impl MpvPreviewView {
         let Some(item_id) = self.active_item_id else {
             return;
         };
-        let pos = self.state.position.max(0.0);
-        let mut next = self.trim.clone();
-        next.start = if pos <= 0.02 { None } else { Some(pos) };
-        if let (Some(s), Some(e)) = (next.start, next.end)
-            && e <= s + 0.05
-        {
-            next.end = None;
-        }
-        self.apply_trim(item_id, next, cx);
+        let editor = self.trim_editor();
+        let (start, end) = editor.setting_in(editor.snap(self.state.position), self.trim.end);
+        self.apply_trim(item_id, TrimPlan { start, end }, cx);
     }
 
     fn set_trim_out(&mut self, cx: &mut Context<Self>) {
         let Some(item_id) = self.active_item_id else {
             return;
         };
-        let pos = self.state.position.max(0.0);
-        if pos <= 0.05 {
-            return;
-        }
-        let mut next = self.trim.clone();
-        next.end = Some(pos);
-        if let (Some(s), Some(e)) = (next.start, next.end)
-            && s >= e - 0.05
-        {
-            next.start = None;
-        }
-        self.apply_trim(item_id, next, cx);
+        let editor = self.trim_editor();
+        let (start, end) = editor.setting_out(editor.snap(self.state.position), self.trim.start);
+        self.apply_trim(item_id, TrimPlan { start, end }, cx);
     }
 
     fn clear_trim(&mut self, cx: &mut Context<Self>) {
@@ -2068,32 +2469,9 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled {
-                let _ = guard.set_ab_loop(trim.start, trim.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
+            let _ = guard.set_playback_loop(self.loop_enabled, trim.start, trim.end);
         }
         cx.emit(MpvPreviewEvent::TrimChanged { item_id, trim });
-        cx.notify();
-    }
-
-    fn select_crop_aspect(&mut self, aspect: CropAspectPreset, cx: &mut Context<Self>) {
-        let Some(item_id) = self.active_item_id else {
-            return;
-        };
-        let (src_w, src_h) = self.source_dimensions.unwrap_or((1920, 1080));
-        let next = if aspect == CropAspectPreset::Original {
-            None
-        } else {
-            CropRect::centered_for_aspect(src_w, src_h, aspect)
-        };
-        self.crop = next.clone();
-        self.crop_editing = next.is_some();
-        cx.emit(MpvPreviewEvent::CropChanged {
-            item_id,
-            crop: next,
-        });
         cx.notify();
     }
 
@@ -2119,11 +2497,10 @@ impl MpvPreviewView {
         let dur = (self.state.duration > 0.0).then_some(self.state.duration);
         let snapped = self.keyframes.snap_trim_lossless(&self.trim, dur);
         self.trim = snapped.clone();
-        if self.loop_enabled
-            && let Some(player) = &self.player
+        if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_ab_loop(snapped.start, snapped.end);
+            let _ = guard.set_playback_loop(self.loop_enabled, snapped.start, snapped.end);
         }
         cx.emit(MpvPreviewEvent::TrimChanged {
             item_id,
@@ -2156,53 +2533,6 @@ impl MpvPreviewView {
         cx.notify();
     }
 
-    fn scale_crop(&mut self, factor: f64, cx: &mut Context<Self>) {
-        let Some(item_id) = self.active_item_id else {
-            return;
-        };
-        let Some(mut crop) = self.crop.clone() else {
-            return;
-        };
-        let center_x = crop.x + crop.width * 0.5;
-        let center_y = crop.y + crop.height * 0.5;
-        let max_scale = (1.0 / crop.width.max(0.01)).min(1.0 / crop.height.max(0.01));
-        let min_scale = (0.1 / crop.width.max(0.01)).max(0.1 / crop.height.max(0.01));
-        let applied = factor.clamp(min_scale.min(max_scale), max_scale);
-        let new_w = (crop.width * applied).clamp(0.1, 1.0);
-        let new_h = (crop.height * applied).clamp(0.1, 1.0);
-        crop.width = new_w;
-        crop.height = new_h;
-        crop.x = (center_x - new_w * 0.5).clamp(0.0, (1.0 - new_w).max(0.0));
-        crop.y = (center_y - new_h * 0.5).clamp(0.0, (1.0 - new_h).max(0.0));
-        let next = if crop.is_full_frame() { None } else { Some(crop) };
-        self.crop = next.clone();
-        self.crop_editing = next.is_some();
-        cx.emit(MpvPreviewEvent::CropChanged {
-            item_id,
-            crop: next,
-        });
-        cx.notify();
-    }
-
-    fn center_crop(&mut self, cx: &mut Context<Self>) {
-        let Some(item_id) = self.active_item_id else {
-            return;
-        };
-        let Some(mut crop) = self.crop.clone() else {
-            return;
-        };
-        crop.x = ((1.0 - crop.width) * 0.5).max(0.0);
-        crop.y = ((1.0 - crop.height) * 0.5).max(0.0);
-        let next = Some(crop);
-        self.crop = next.clone();
-        self.crop_editing = next.is_some();
-        cx.emit(MpvPreviewEvent::CropChanged {
-            item_id,
-            crop: next,
-        });
-        cx.notify();
-    }
-
     fn clear_trim_in(&mut self, cx: &mut Context<Self>) {
         let Some(item_id) = self.active_item_id else {
             return;
@@ -2221,61 +2551,15 @@ impl MpvPreviewView {
         self.apply_trim(item_id, next, cx);
     }
 
-    fn adjust_crop_pixels(&mut self, dx_px: i32, dy_px: i32, dw_px: i32, dh_px: i32, cx: &mut Context<Self>) {
-        let (sw, sh) = self.source_dimensions.unwrap_or((1920, 1080));
-        let sw_f = sw.max(1) as f64;
-        let sh_f = sh.max(1) as f64;
-        let mut rect = self.crop.clone().unwrap_or_else(CropRect::full_frame);
-        rect.x = (rect.x + dx_px as f64 / sw_f).clamp(0.0, (1.0 - rect.width).max(0.0));
-        rect.y = (rect.y + dy_px as f64 / sh_f).clamp(0.0, (1.0 - rect.height).max(0.0));
-        // Preserve active aspect-ratio lock when nudging a single axis (Swift CropControlsView parity).
-        let locked_ratio = rect.preset.and_then(|p| p.ratio());
-        let max_w = (1.0 - rect.x).max(0.0);
-        let max_h = (1.0 - rect.y).max(0.0);
-        let min_w = 0.08_f64.min(max_w);
-        let min_h = 0.08_f64.min(max_h);
-        if let Some(ratio) = locked_ratio
-            && (dw_px != 0) ^ (dh_px != 0)
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The crop pixel fields own typed text, selection and cursor keys while focused.
+        if self
+            .crop_inputs
+            .iter()
+            .any(|input| input.focus_handle(cx).is_focused(window))
         {
-            if dw_px != 0 {
-                let mut new_w_px =
-                    (rect.width * sw_f + dw_px as f64).clamp(sw_f * min_w, sw_f * max_w);
-                let mut new_h_px = new_w_px / ratio;
-                if new_h_px > sh_f * max_h {
-                    new_h_px = sh_f * max_h;
-                    new_w_px = new_h_px * ratio;
-                }
-                rect.width = (new_w_px / sw_f).clamp(min_w, max_w);
-                rect.height = (new_h_px / sh_f).clamp(min_h, max_h);
-            } else {
-                let mut new_h_px =
-                    (rect.height * sh_f + dh_px as f64).clamp(sh_f * min_h, sh_f * max_h);
-                let mut new_w_px = new_h_px * ratio;
-                if new_w_px > sw_f * max_w {
-                    new_w_px = sw_f * max_w;
-                    new_h_px = new_w_px / ratio;
-                }
-                rect.width = (new_w_px / sw_f).clamp(min_w, max_w);
-                rect.height = (new_h_px / sh_f).clamp(min_h, max_h);
-            }
-        } else {
-            rect.width = (rect.width + dw_px as f64 / sw_f).clamp(min_w, max_w);
-            rect.height = (rect.height + dh_px as f64 / sh_f).clamp(min_h, max_h);
-            if dw_px != 0 || dh_px != 0 {
-                rect.preset = None;
-            }
+            return;
         }
-        self.crop = Some(rect.clone());
-        if let Some(item_id) = self.active_item_id {
-            cx.emit(MpvPreviewEvent::CropChanged {
-                item_id,
-                crop: Some(rect),
-            });
-        }
-        cx.notify();
-    }
-
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
@@ -2297,6 +2581,7 @@ impl MpvPreviewView {
                     self.tc_jump_buffer.clear();
                     if let Some(target) = parse_timecode_jump(
                         &expr,
+                        self.timecode_mode.setting(),
                         self.state.position,
                         self.state.duration,
                         self.source_fps,
@@ -2333,13 +2618,41 @@ impl MpvPreviewView {
             return;
         }
 
-        if let Some(cmd) = self.shortcuts.resolve(
-            ShortcutScope::Preview,
-            &event.keystroke.key,
-            primary,
-            alt,
-            shift,
-        ) {
+        let key = event.keystroke.key.as_str();
+        // Crop commands act only while the crop tool is open (Swift `PreviewPlayerView.perform`).
+        let resolved = self
+            .shortcuts
+            .resolve(ShortcutScope::Preview, key, primary, alt, shift)
+            .filter(|cmd| !is_crop_tool_command(*cmd) || self.crop_editing)
+            // Audio-only clips have no crop tool or still capture (Swift hides and disables them).
+            .filter(|cmd| {
+                self.has_video
+                    || !matches!(
+                        cmd,
+                        ShortcutCommand::PreviewToggleCropMode | ShortcutCommand::PreviewScreenshot
+                    )
+            });
+        // Shift+←/→ step 10 frames (a Rust addition kept from earlier releases).
+        if resolved.is_none() && shift && !primary && !alt {
+            let nk = amc_core::normalize_key(key);
+            if nk == "left" || nk == "right" {
+                let step = 10.0 / self.source_fps.max(1.0);
+                if nk == "left" {
+                    self.seek_absolute((self.state.position - step).max(0.0), cx);
+                } else {
+                    let dur = self.state.duration.max(0.0);
+                    self.seek_absolute((self.state.position + step).min(dur), cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // Arrows and Space with modifiers that do nothing here run what the bare key runs.
+        let resolved = resolved.or_else(|| {
+            self.shortcuts
+                .resolve_bare_key_fallback(ShortcutScope::Preview, key, primary, alt, shift)
+        });
+        if let Some(cmd) = resolved {
             match cmd {
                 ShortcutCommand::PreviewPlayPause => self.toggle_pause(cx),
                 ShortcutCommand::PreviewStepBack => self.step_frame(false, cx),
@@ -2366,7 +2679,10 @@ impl MpvPreviewView {
                     self.seek_absolute(target, cx);
                 }
                 ShortcutCommand::PreviewShuttleReverse => self.shuttle_jkl(-1, cx),
-                ShortcutCommand::PreviewShuttlePause => self.shuttle_jkl(0, cx),
+                // K toggles play/pause like Swift's trim view (pauses a shuttle, resumes at 1×).
+                ShortcutCommand::PreviewShuttlePause => {
+                    self.shuttle_jkl(if self.state.paused { 1 } else { 0 }, cx)
+                }
                 ShortcutCommand::PreviewShuttleForward => self.shuttle_jkl(1, cx),
                 ShortcutCommand::PreviewSlowReverse => self.set_slow_shuttle(-0.5, cx),
                 ShortcutCommand::PreviewSlowForward => self.set_slow_shuttle(0.5, cx),
@@ -2381,27 +2697,43 @@ impl MpvPreviewView {
                     cx.notify();
                 }
                 ShortcutCommand::PreviewToggleCropMode => {
-                    if self.crop.is_some() {
-                        self.crop_editing = !self.crop_editing;
-                        cx.notify();
-                    } else {
-                        self.crop_editing = true;
-                        self.select_crop_aspect(CropAspectPreset::Ratio16x9, cx);
-                    }
+                    // Swift `PreviewPlayerView.perform(.trimToggleCrop)`: only opens or closes the
+                    // crop controls; the frame stays uncropped until the box is edited.
+                    self.crop_editing = !self.crop_editing;
+                    cx.notify();
                 }
-                ShortcutCommand::PreviewResetCrop => {
-                    if let Some(item_id) = self.active_item_id
-                        && self.crop.is_some()
-                    {
-                        self.crop = None;
-                        self.crop_editing = false;
-                        cx.emit(MpvPreviewEvent::CropChanged {
-                            item_id,
-                            crop: None,
-                        });
-                        cx.notify();
-                    }
+                ShortcutCommand::PreviewResetCrop => self.reset_crop(cx),
+                ShortcutCommand::PreviewCropFree => self.select_crop_aspect(None, cx),
+                ShortcutCommand::PreviewCrop21x9 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio21x9), cx)
                 }
+                ShortcutCommand::PreviewCrop16x9 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio16x9), cx)
+                }
+                ShortcutCommand::PreviewCrop3x2 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio3x2), cx)
+                }
+                ShortcutCommand::PreviewCrop4x3 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio4x3), cx)
+                }
+                ShortcutCommand::PreviewCrop1x1 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio1x1), cx)
+                }
+                ShortcutCommand::PreviewCrop3x4 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio3x4), cx)
+                }
+                ShortcutCommand::PreviewCrop2x3 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio2x3), cx)
+                }
+                ShortcutCommand::PreviewCrop9x16 => {
+                    self.select_crop_aspect(Some(CropAspectPreset::Ratio9x16), cx)
+                }
+                ShortcutCommand::PreviewCropLarger => self.scale_crop(1.05, cx),
+                ShortcutCommand::PreviewCropSmaller => self.scale_crop(0.95, cx),
+                ShortcutCommand::PreviewMoveCropLeft => self.move_crop(-0.01, 0.0, cx),
+                ShortcutCommand::PreviewMoveCropRight => self.move_crop(0.01, 0.0, cx),
+                ShortcutCommand::PreviewMoveCropUp => self.move_crop(0.0, -0.01, cx),
+                ShortcutCommand::PreviewMoveCropDown => self.move_crop(0.0, 0.01, cx),
                 ShortcutCommand::PreviewPrevKeyframe => self.jump_prev_keyframe(cx),
                 ShortcutCommand::PreviewNextKeyframe => self.jump_next_keyframe(cx),
                 ShortcutCommand::PreviewSnapTrimKeyframes => self.snap_trim_to_keyframes(cx),
@@ -2421,87 +2753,32 @@ impl MpvPreviewView {
                     }
                 }
                 ShortcutCommand::PreviewToggleMute => self.toggle_mute(cx),
+                ShortcutCommand::PreviewToggleAudioMeter => {
+                    self.show_audio_meter = !self.show_audio_meter;
+                    cx.notify();
+                }
                 _ => return,
             }
             cx.stop_propagation();
             return;
         }
 
-        if primary && !alt && !shift {
-            let nk = amc_core::normalize_key(&event.keystroke.key);
-            if nk == "a" {
-                self.show_audio_meter = !self.show_audio_meter;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            // SwiftUI CropControlsView: Ctrl/Cmd+0 resets crop, Ctrl/Cmd+1..7 selects aspect preset
-            if self.crop.is_some() {
-                if nk == "0" {
-                    if let Some(item_id) = self.active_item_id {
-                        self.crop = None;
-                        self.crop_editing = false;
-                        cx.emit(MpvPreviewEvent::CropChanged {
-                            item_id,
-                            crop: None,
-                        });
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                if let Ok(digit) = nk.parse::<usize>()
-                    && (1..=CropAspectPreset::ALL.len()).contains(&digit)
-                {
-                    self.select_crop_aspect(CropAspectPreset::ALL[digit - 1], cx);
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-        }
         if primary || alt {
             return;
         }
-        let norm_key = amc_core::normalize_key(&event.keystroke.key);
-        match norm_key.as_str() {
-            "=" | "+" if self.crop.is_some() => {
-                self.scale_crop(1.06, cx);
-            }
-            "-" if self.crop.is_some() => {
-                self.scale_crop(0.94, cx);
-            }
-            "left" if shift => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                self.seek_absolute((self.state.position - step).max(0.0), cx);
-            }
-            "right" if shift => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                let dur = self.state.duration.max(0.0);
-                self.seek_absolute((self.state.position + step).min(dur), cx);
-            }
-            // SwiftUI PreviewPlayerView: Up steps -10 frames, Down steps +10 frames
-            "up" => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                self.seek_absolute((self.state.position - step).max(0.0), cx);
-            }
-            "down" => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                let dur = self.state.duration.max(0.0);
-                self.seek_absolute((self.state.position + step).min(dur), cx);
-            }
+        match amc_core::normalize_key(key).as_str() {
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
             "end" => {
                 let target = self.trim.end.unwrap_or(self.state.duration);
                 self.seek_absolute(target, cx);
             }
             _ => {
-                // Zero-friction direct timecode typing (SwiftUI PreviewTrimControls parity)
+                // Number keys, +, -, ., : and ; start timecode entry (Swift `handleKeyCommand`).
                 if let Some(ch) = event.keystroke.key_char.as_deref()
                     && ch.len() == 1
                     && ch
                         .chars()
                         .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ':' | ';'))
-                    && !(self.crop.is_some() && matches!(ch, "+" | "-"))
                 {
                     self.tc_jump_active = true;
                     self.tc_jump_buffer = ch.to_string();
@@ -2743,14 +3020,11 @@ impl MpvPreviewView {
         self._poll_task = Some(task);
     }
 
-    /// Enters interactive crop editing mode (activating a 16:9 crop if none is currently set).
+    /// Opens the crop controls without changing the crop (Swift `PreviewPlayerView` opens them in
+    /// Free mode with a full-frame box; nothing is cropped until the box is edited).
     pub fn enter_crop_mode(&mut self, cx: &mut Context<Self>) {
         self.crop_editing = true;
-        if self.crop.is_none() || self.crop.as_ref().is_some_and(CropRect::is_full_frame) {
-            self.select_crop_aspect(CropAspectPreset::Ratio16x9, cx);
-        } else {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     /// Renders the interactive visual crop overlay box positioned accurately inside the letterboxed viewport.
@@ -2760,10 +3034,16 @@ impl MpvPreviewView {
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let crop = self.crop.as_ref()?;
-        if crop.is_full_frame() {
+        if !self.has_video {
             return None;
         }
+        // While editing, an uncropped frame shows a full-frame box whose handles start a crop.
+        let full_frame = CropRect::full_frame();
+        let crop = match self.crop.as_ref() {
+            Some(c) if !c.is_full_frame() => c,
+            _ if self.crop_editing => &full_frame,
+            _ => return None,
+        };
         let (pic_x, pic_y, pic_w, pic_h) = self.picture_rect_in_viewport(viewport_w, viewport_h);
 
         let cx0 = pic_x + (crop.x as f32) * pic_w;
@@ -2782,7 +3062,7 @@ impl MpvPreviewView {
         let dim = rgba(0x00000099);
         let editing = self.crop_editing;
         let handle_size = px(11.0);
-        let corner_handle = |mode: CropDragMode, cx: &mut Context<Self>| {
+        let corner_handle = |mode: CropHandle, cx: &mut Context<Self>| {
             div()
                 .w(handle_size)
                 .h(handle_size)
@@ -2796,9 +3076,8 @@ impl MpvPreviewView {
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         this.focus_handle.focus(window, cx);
                         cx.stop_propagation();
-                        if let Some(c) = this.crop.clone() {
-                            this.crop_drag = Some((mode, ev.position, c));
-                        }
+                        let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
+                        this.crop_drag = Some((mode, ev.position, c));
                     }),
                 )
         };
@@ -2867,9 +3146,8 @@ impl MpvPreviewView {
                                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                     this.focus_handle.focus(window, cx);
                                     cx.stop_propagation();
-                                    if let Some(c) = this.crop.clone() {
-                                        this.crop_drag = Some((CropDragMode::Move, ev.position, c));
-                                    }
+                                    let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
+                                    this.crop_drag = Some((CropHandle::Move, ev.position, c));
                                 }),
                             )
                         })
@@ -2963,28 +3241,28 @@ impl MpvPreviewView {
                                     .absolute()
                                     .top(px(-5.0))
                                     .left(px(-5.0))
-                                    .child(corner_handle(CropDragMode::ResizeNW, cx)),
+                                    .child(corner_handle(CropHandle::TopLeft, cx)),
                             )
                             .child(
                                 div()
                                     .absolute()
                                     .top(px(-5.0))
                                     .right(px(-5.0))
-                                    .child(corner_handle(CropDragMode::ResizeNE, cx)),
+                                    .child(corner_handle(CropHandle::TopRight, cx)),
                             )
                             .child(
                                 div()
                                     .absolute()
                                     .bottom(px(-5.0))
                                     .left(px(-5.0))
-                                    .child(corner_handle(CropDragMode::ResizeSW, cx)),
+                                    .child(corner_handle(CropHandle::BottomLeft, cx)),
                             )
                             .child(
                                 div()
                                     .absolute()
                                     .bottom(px(-5.0))
                                     .right(px(-5.0))
-                                    .child(corner_handle(CropDragMode::ResizeSE, cx)),
+                                    .child(corner_handle(CropHandle::BottomRight, cx)),
                             )
                             .child(
                                 div()
@@ -3005,7 +3283,7 @@ impl MpvPreviewView {
                                             this.focus_handle.focus(window, cx);
                                             cx.stop_propagation();
                                             let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
-                                            this.crop_drag = Some((CropDragMode::ResizeN, ev.position, c));
+                                            this.crop_drag = Some((CropHandle::Top, ev.position, c));
                                             cx.notify();
                                         }),
                                     ),
@@ -3029,7 +3307,7 @@ impl MpvPreviewView {
                                             this.focus_handle.focus(window, cx);
                                             cx.stop_propagation();
                                             let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
-                                            this.crop_drag = Some((CropDragMode::ResizeS, ev.position, c));
+                                            this.crop_drag = Some((CropHandle::Bottom, ev.position, c));
                                             cx.notify();
                                         }),
                                     ),
@@ -3053,7 +3331,7 @@ impl MpvPreviewView {
                                             this.focus_handle.focus(window, cx);
                                             cx.stop_propagation();
                                             let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
-                                            this.crop_drag = Some((CropDragMode::ResizeW, ev.position, c));
+                                            this.crop_drag = Some((CropHandle::Left, ev.position, c));
                                             cx.notify();
                                         }),
                                     ),
@@ -3077,7 +3355,7 @@ impl MpvPreviewView {
                                             this.focus_handle.focus(window, cx);
                                             cx.stop_propagation();
                                             let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
-                                            this.crop_drag = Some((CropDragMode::ResizeE, ev.position, c));
+                                            this.crop_drag = Some((CropHandle::Right, ev.position, c));
                                             cx.notify();
                                         }),
                                     ),
@@ -3130,30 +3408,34 @@ impl Render for MpvPreviewView {
             None
         };
 
-        let active_crop_preset = match self.crop.as_ref() {
-            None => Some(CropAspectPreset::Original),
-            Some(c) if c.is_full_frame() => Some(CropAspectPreset::Original),
-            Some(c) => c.preset,
-        };
-        let is_freeform_crop = self
-            .crop
-            .as_ref()
-            .is_some_and(|c| !c.is_full_frame() && c.preset.is_none());
-
         let has_crop = self.crop.as_ref().is_some_and(|c| !c.is_full_frame());
-        let show_crop_panel = self.crop_editing || has_crop;
-        let meter_channels = if self.show_audio_meter {
-            self.audio_meter
-                .as_ref()
-                .map(|m| m.channel_count())
-                .unwrap_or(0)
+        // Swift shows the crop controls only while the crop tool is open.
+        let show_crop_panel = self.crop_editing && self.has_video;
+        if show_crop_panel {
+            self.sync_crop_inputs(window, cx);
+        }
+        // Swift minimizes the trim timeline while the crop controls are open.
+        let compact_timeline = self.compact_timeline || show_crop_panel;
+        let (filmstrip_h, waveform_h) =
+            timeline_sections(self.has_video, self.timeline_layer, compact_timeline);
+        let timeline_h = if compact_timeline {
+            TIMELINE_COMPACT_H
         } else {
-            0
+            filmstrip_h + waveform_h
         };
         let viewport_h = if show_crop_panel || self.show_more_controls {
             348.0_f32
         } else {
             408.0_f32
+        } - (timeline_h - TIMELINE_LEGACY_H).max(0.0);
+        // One lane per channel in the waveform image, labelled like Swift, with yellow caps
+        // where an export volume would clip.
+        let (wave_lane_names, wave_clip_runs) = match self.active_audio_stream_and_channels() {
+            Some((_, channels)) if waveform_h > 0.0 && self.waveform.is_some() => (
+                self.waveform_lane_names(channels),
+                self.waveform_clip_runs(channels),
+            ),
+            _ => (Vec::new(), Rc::default()),
         };
         let viewport_w = (viewport_h * (16.0 / 9.0)).round();
         let recorded_vp = self.viewport_bounds.get();
@@ -3170,20 +3452,29 @@ impl Render for MpvPreviewView {
         let viewport_bounds_drag = self.viewport_bounds.clone();
         let timeline_bounds_paint = self.timeline_bounds.clone();
         let timeline_bounds_click = self.timeline_bounds.clone();
+        let waveform_bounds_paint = self.waveform_bounds.clone();
+        let waveform_bounds_drag = self.waveform_bounds.clone();
 
-        let trim_summary = if has_trim {
-            let s = self.trim.start.unwrap_or(0.0);
-            let e = self.trim.end.unwrap_or(dur);
-            let eff = (e - s).max(0.0);
-            format!(
-                "In {} → Out {} ({})",
-                format_duration(s),
-                format_duration(e),
-                format_duration(eff)
+        // In / Out jump buttons show the trim points in the current timecode mode (Swift
+        // `PreviewTrimControls.controlButtons`).
+        let trim_in_secs = self.trim.start.unwrap_or(0.0);
+        let trim_out_secs = self.trim.end.unwrap_or(dur);
+        let format_tc = |secs: f64| {
+            self.timecode_mode.format_position_with_source(
+                secs,
+                self.source_fps,
+                self.source_timecode.as_deref(),
             )
-        } else {
-            "Keys: Space · J/K/L · I/O · Shift+L loop · T TC · S shot · ←/→".to_string()
         };
+        let trim_in_tc = format_tc(trim_in_secs);
+        let trim_out_tc = format_tc(trim_out_secs);
+        let trim_length = has_trim.then(|| format_duration((trim_out_secs - trim_in_secs).max(0.0)));
+        let tc_jump_tip = format!(
+            "Jump to timecode ({}) — e.g. 5.1, +10, ..15, 01:00:05:00",
+            self.shortcuts
+                .binding_for(ShortcutCommand::PreviewJumpTimecode)
+                .display_label()
+        );
 
         let has_spectrum = self.audio_spectrum.is_some();
         let show_spectrum = self.show_spectrum && has_spectrum;
@@ -3485,18 +3776,28 @@ impl Render for MpvPreviewView {
                                 let (_, _, pic_w, pic_h) = this.picture_rect_in_viewport(vp_w, vp_h);
                                 let dx = (f32::from(ev.position.x - start_pos.x) / pic_w) as f64;
                                 let dy = (f32::from(ev.position.y - start_pos.y) / pic_h) as f64;
-                                let (sw, sh) = this.source_dimensions.unwrap_or((1920, 1080));
-                                let src_aspect = (sw.max(1) as f64) / (sh.max(1) as f64);
-                                let updated = apply_crop_drag_with_options(
-                                    mode,
+                                let editor = this.crop_editor();
+                                // A locked ratio wins; on a free box, Shift keeps the ratio the
+                                // box had when Shift was first held (Swift `CropOverlayView`).
+                                let lock = this.crop_lock_ratio().or_else(|| {
+                                    if ev.modifiers.shift {
+                                        Some(*this.crop_shift_ratio.get_or_insert_with(|| {
+                                            editor.display_aspect_ratio_of(&start_crop)
+                                        }))
+                                    } else {
+                                        this.crop_shift_ratio = None;
+                                        None
+                                    }
+                                });
+                                let updated = editor.resized(
                                     &start_crop,
+                                    mode,
                                     dx,
                                     dy,
-                                    src_aspect,
-                                    ev.modifiers.shift,
                                     ev.modifiers.alt,
+                                    lock,
                                 );
-                                this.crop_alt_active = ev.modifiers.alt && mode != CropDragMode::Move;
+                                this.crop_alt_active = ev.modifiers.alt && mode != CropHandle::Move;
                                 this.crop = Some(updated);
                                 cx.notify();
                             }))
@@ -3526,6 +3827,7 @@ impl Render for MpvPreviewView {
                                     .is_some_and(|e| e.eq_ignore_ascii_case("ivf"));
                                 #[cfg(target_os = "macos")]
                                 let hide_metal = self.loaded_file.is_none()
+                                    || !self.has_video
                                     || self.init_error.is_some()
                                     || self.capturing_screenshot
                                     || self.native_layer_suppressed
@@ -3598,7 +3900,7 @@ impl Render for MpvPreviewView {
                                 .absolute()
                                 .inset_0()
                             })
-                            .when(self.has_alpha && self.current_frame.is_some(), |el| {
+                            .when(self.has_alpha && self.has_video && self.current_frame.is_some(), |el| {
                                 el.child(
                                     img(alpha_checkerboard_image())
                                         .absolute()
@@ -3607,8 +3909,12 @@ impl Render for MpvPreviewView {
                                         .object_fit(ObjectFit::Cover),
                                 )
                             })
-                            .when_some(self.current_frame.clone(), |el, frame| {
+                            .when_some(self.current_frame.clone().filter(|_| self.has_video), |el, frame| {
                                 el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                            })
+                            // Audio-only clips play over a black viewport (Swift `playbackBackground`).
+                            .when(!self.has_video && self.loaded_file.is_some(), |el| {
+                                el.child(div().absolute().inset_0().bg(rgb(0x000000)))
                             })
                             .when(self.capturing_screenshot, |el| {
                                 el.child(
@@ -3637,7 +3943,7 @@ impl Render for MpvPreviewView {
                             .when(
                                 self.init_error.is_some()
                                     || self.loaded_file.is_none()
-                                    || (!self.native_metal && self.current_frame.is_none())
+                                    || (!self.native_metal && self.has_video && self.current_frame.is_none())
                                     || self
                                         .loaded_file
                                         .as_ref()
@@ -3749,7 +4055,7 @@ impl Render for MpvPreviewView {
                                         .gap_1()
                                         .when(self.tc_jump_active, |row| {
                                             let buf = if self.tc_jump_buffer.is_empty() {
-                                                "Type TC / +10 / f120 (Enter)".to_string()
+                                                "5.1, +10, or ..15 (Enter)".to_string()
                                             } else {
                                                 format!("Jump: {}", self.tc_jump_buffer)
                                             };
@@ -3793,7 +4099,7 @@ impl Render for MpvPreviewView {
                                                     cx.notify();
                                                 }))
                                                 .tooltip(design::tooltip(
-                                                    "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
+                                                    tc_jump_tip.clone(),
                                                 ))
                                                 .child("Go"),
                                         )
@@ -3987,7 +4293,7 @@ impl Render for MpvPreviewView {
                                     .gap_1p5()
                                     .when(self.tc_jump_active, |row| {
                                         let buf = if self.tc_jump_buffer.is_empty() {
-                                            "Type TC / +10 / f120 (Enter)".to_string()
+                                            "5.1, +10, or ..15 (Enter)".to_string()
                                         } else {
                                             format!("Jump: {}", self.tc_jump_buffer)
                                         };
@@ -4044,7 +4350,7 @@ impl Render for MpvPreviewView {
                                                 cx.notify();
                                             }))
                                             .tooltip(design::tooltip(
-                                                "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
+                                                tc_jump_tip.clone(),
                                             ))
                                             .child(icon(
                                                 AmcIcon::Clock,
@@ -4089,13 +4395,7 @@ impl Render for MpvPreviewView {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(if self.compact_timeline {
-                        24.0
-                    } else if meter_channels > 4 {
-                        62.0
-                    } else {
-                        52.0
-                    }))
+                    .h(px(timeline_h))
                     .rounded(design::radius::SM)
                     .overflow_hidden()
                     .bg(design::surface::WELL)
@@ -4118,7 +4418,7 @@ impl Render for MpvPreviewView {
                                 let anchor = frac * dur;
                                 if dur > 0.0 && (ev.modifiers.control || ev.modifiers.platform) {
                                     this.begin_timeline_drag(TimelineDragMode::PaintRange {
-                                        anchor_secs: anchor,
+                                        anchor_secs: this.trim_editor().snap(anchor),
                                     });
                                 } else if dur > 0.0
                                     && ev.modifiers.shift
@@ -4145,31 +4445,14 @@ impl Render for MpvPreviewView {
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                         if this.gain_dragging {
                             if ev.pressed_button != Some(MouseButton::Left) {
-                                this.gain_dragging = false;
-                                this.reextract_waveform(cx);
-                                cx.notify();
+                                this.finish_volume_line_drag(cx);
                                 return;
                             }
-                            let bounds = timeline_bounds_click.get();
+                            let bounds = waveform_bounds_drag.get();
                             let h = f32::from(bounds.size.height).max(1.0);
                             let rel_y =
                                 (f32::from(ev.position.y) - f32::from(bounds.origin.y)).clamp(0.0, h);
-                            let frac = (rel_y / h) as f64;
-                            // Inverse of top_frac = 0.90 - norm * 0.80, snapped to 0.5 dB steps
-                            let norm = ((0.90 - frac) / 0.80).clamp(0.0, 1.0);
-                            let raw_db = -24.0 + norm * 36.0;
-                            let snapped = (raw_db * 2.0).round() / 2.0;
-                            if (snapped - this.export_gain_db).abs() > 0.01 {
-                                this.export_gain_db = snapped.clamp(-24.0, 12.0);
-                                this.sync_mpv_export_gain();
-                                if let Some(id) = this.active_item_id {
-                                    cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                        item_id: id,
-                                        gain_db: this.export_gain_db,
-                                    });
-                                }
-                                cx.notify();
-                            }
+                            this.drag_volume_line((rel_y / h) as f64, cx);
                             return;
                         }
                         if this.timeline_drag == TimelineDragMode::None {
@@ -4189,134 +4472,202 @@ impl Render for MpvPreviewView {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if this.gain_dragging {
-                                this.gain_dragging = false;
-                                this.reextract_waveform(cx);
-                                cx.notify();
-                            }
+                            this.finish_volume_line_drag(cx);
                             this.finish_timeline_drag(cx);
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if this.gain_dragging {
-                                this.gain_dragging = false;
-                                this.reextract_waveform(cx);
-                                cx.notify();
-                            }
+                            this.finish_volume_line_drag(cx);
                             this.finish_timeline_drag(cx);
                         }),
                     )
-                    // Background filmstrip image
-                    .when(
-                        matches!(
-                            self.timeline_layer,
-                            TimelineLayer::Both | TimelineLayer::Filmstrip
-                        ),
-                        |el| {
-                            el.when_some(self.filmstrip.clone(), |el, strip| {
-                                el.child(img(strip).size_full().object_fit(ObjectFit::Fill))
-                            })
-                        },
-                    )
-                    // Audio waveform overlay
-                    .when(
-                        matches!(
-                            self.timeline_layer,
-                            TimelineLayer::Both | TimelineLayer::Waveform
-                        ),
-                        |el| {
-                            el.when_some(self.waveform.clone(), |el, wave| {
-                                let alpha = if self.timeline_layer == TimelineLayer::Both {
-                                    0.65
-                                } else {
-                                    0.95
-                                };
-                                el.child(
+                    // Filmstrip stacked above the waveform (Swift `TrimTimelineView`); the
+                    // waveform spans the whole height for audio-only clips and while cropping.
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .when(filmstrip_h > 0.0, |col| {
+                                col.child(
                                     div()
-                                        .absolute()
-                                        .inset_0()
-                                        .opacity(alpha)
-                                        .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
+                                        .relative()
+                                        .w_full()
+                                        .h(px(filmstrip_h))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .when(waveform_h > 0.0, |strip| {
+                                            strip
+                                                .border_b(design::HAIRLINE)
+                                                .border_color(design::ring::SUBTLE)
+                                        })
+                                        // Swift tints thumbnail slots orange while they generate.
+                                        .when(self.filmstrip.is_none() && self.filmstrip_pending, |strip| {
+                                            strip.bg(rgba(0xf59e0b26))
+                                        })
+                                        .when_some(self.filmstrip.clone(), |strip, image| {
+                                            strip.child(img(image).size_full().object_fit(ObjectFit::Fill))
+                                        })
+                                        .when(self.filmstrip.is_none() && !self.filmstrip_pending, |strip| {
+                                            strip.child(timeline_placeholder("No thumbnails", theme_muted))
+                                        }),
                                 )
-                                // Interactive Horizontal Export Volume Gain overlay line (drag vertically in 0.5 dB steps; double-click resets to 0 dB)
-                                .when(self.apply_gain_to_export && !self.loudness_active, |w| {
-                                    // Map -24..+12 dB to top fraction 0.90..0.10 (0 dB ~ 0.37)
-                                    let norm = ((self.export_gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
-                                    let top_frac = (0.90 - norm * 0.80) as f32;
-                                    let clipping = self.export_gain_db > 0.05;
-                                    w.child(
-                                        div()
-                                            .id("mpv-gain-line-drag")
-                                            .absolute()
-                                            .left_0()
-                                            .right_0()
-                                            .top(relative((top_frac - 0.06).max(0.0)))
-                                            .h(px(12.0))
-                                            .cursor_ns_resize()
-                                            .flex()
-                                            .items_center()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if ev.click_count >= 2 {
-                                                        this.export_gain_db = 0.0;
-                                                        this.sync_mpv_export_gain();
-                                                        this.reextract_waveform(cx);
-                                                        if let Some(id) = this.active_item_id {
-                                                            cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                                                item_id: id,
-                                                                gain_db: 0.0,
-                                                            });
-                                                        }
-                                                    } else {
-                                                        this.gain_dragging = true;
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .h(px(2.0))
-                                                    .bg(if clipping {
-                                                        rgba(0xfbbf24ee)
-                                                    } else {
-                                                        rgba(0x38bdf8ee)
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .right_2()
-                                            .top(relative((top_frac - 0.14).max(0.02)))
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .bg(if clipping {
-                                                rgba(0xf59e0bdd)
-                                            } else {
-                                                rgba(0x0284c7dd)
-                                            })
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(if clipping {
-                                                rgb(0x111216)
-                                            } else {
-                                                rgb(0xffffff)
-                                            })
-                                            .child(if clipping {
-                                                format!("{:+.1} dB ⚠", self.export_gain_db)
-                                            } else {
-                                                format!("{:+.1} dB", self.export_gain_db)
-                                            }),
-                                    )
-                                })
                             })
-                        },
+                            .when(waveform_h > 0.0, |col| {
+                                let wave_text = self.waveform.is_none().then_some(if self.waveform_pending {
+                                    "Generating waveform…"
+                                } else {
+                                    "Waveform unavailable"
+                                });
+                                col.child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(waveform_h))
+                                        .flex_shrink_0()
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    waveform_bounds_paint.set(bounds);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                        .when_some(self.waveform.clone(), |wave_el, wave| {
+                                            wave_el
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .opacity(0.95)
+                                                        .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
+                                                )
+                                                .children({
+                                                    let lanes = wave_lane_names.len().max(1) as f32;
+                                                    let mono = theme_mono.clone();
+                                                    wave_lane_names.iter().enumerate().map(move |(lane, name)| {
+                                                        // Clear of the 10 px In handle at the left edge.
+                                                        div()
+                                                            .absolute()
+                                                            .left(px(14.0))
+                                                            .top(relative(lane as f32 / lanes))
+                                                            .mt(px(2.0))
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .font_family(mono.clone())
+                                                            .text_color(rgb(0x808080))
+                                                            .child(name.clone())
+                                                    }).collect::<Vec<_>>()
+                                                })
+                                                .children({
+                                                    let lanes = wave_lane_names.len().max(1) as f32;
+                                                    let dur = self.state.duration.max(0.001);
+                                                    let mut caps = Vec::new();
+                                                    for (lane, runs) in wave_clip_runs.iter().enumerate() {
+                                                        let lane_top = lane as f32 / lanes;
+                                                        let lane_bottom = (lane + 1) as f32 / lanes;
+                                                        for &(start, end) in runs {
+                                                            let left = (start / dur).clamp(0.0, 1.0) as f32;
+                                                            let width = ((end - start) / dur).clamp(0.0, 1.0) as f32;
+                                                            let cap = || {
+                                                                div()
+                                                                    .absolute()
+                                                                    .left(relative(left))
+                                                                    .w(relative(width))
+                                                                    .min_w(px(1.0))
+                                                                    .h(px(2.0))
+                                                                    .bg(rgb(0xffd91a))
+                                                            };
+                                                            caps.push(cap().top(relative(lane_top)));
+                                                            caps.push(cap().top(relative(lane_bottom)).mt(px(-2.0)));
+                                                        }
+                                                    }
+                                                    caps
+                                                })
+                                                // Volume line (Swift `VolumeLineLayer`): solid while it sets the export
+                                                // volume, dashed while it only enlarges the waveform, dimmed while
+                                                // loudness normalization applies. Drag in 0.5 dB steps; double-click
+                                                // resets it.
+                                            .child({
+                                                let line = self.volume_line();
+                                                let top_frac = VolumeLine::fraction(line.decibels) as f32;
+                                                let color = if line.applies_to_export && line.enabled {
+                                                    rgba(0xffffffff)
+                                                } else {
+                                                    rgba(0xffffff8c)
+                                                };
+                                                let stroke = div()
+                                                    .w_full()
+                                                    .h_0()
+                                                    .border_t(px(if self.gain_dragging { 2.0 } else { 1.0 }))
+                                                    .border_color(color);
+                                                let stroke = if line.applies_to_export {
+                                                    stroke
+                                                } else {
+                                                    stroke.border_dashed()
+                                                };
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .child(
+                                                        div()
+                                                            .id("mpv-gain-line-drag")
+                                                            .absolute()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .top(relative(top_frac))
+                                                            .mt(px(-5.0))
+                                                            .h(px(10.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .when(line.enabled, |band| {
+                                                                band.cursor_ns_resize().on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if ev.click_count >= 2 {
+                                                                            let line = this.volume_line();
+                                                                            this.gain_dragging = false;
+                                                                            this.drag_volume_line(
+                                                                                VolumeLine::fraction(line.reset_decibels()),
+                                                                                cx,
+                                                                            );
+                                                                            this.commit_volume_line(cx);
+                                                                        } else {
+                                                                            this.gain_dragging = true;
+                                                                        }
+                                                                        cx.notify();
+                                                                    }),
+                                                                )
+                                                            })
+                                                            .child(stroke),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .right(px(10.0))
+                                                            .top(relative(top_frac.clamp(0.0, 1.0)))
+                                                            .mt(px(-7.0))
+                                                            .px(px(4.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(color)
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0x000000))
+                                                            .child(line.label()),
+                                                    )
+                                            })
+                                        })
+                                        .when_some(wave_text, |wave_el, text| {
+                                            wave_el.child(timeline_placeholder(text, theme_muted))
+                                        }),
+                                )
+                            }),
                     )
                     // Bounds recorder canvas (transparent)
                     .child(
@@ -4397,11 +4748,11 @@ impl Render for MpvPreviewView {
                                         cx.stop_propagation();
                                         let dur = this.state.duration.max(0.0);
                                         if ev.modifiers.alt && dur > 0.0 {
-                                            let s = this.trim.start.unwrap_or(0.0);
-                                            let e = this.trim.end.unwrap_or(dur);
                                             this.begin_timeline_drag(
                                                 TimelineDragMode::SymmetricTrim {
-                                                    center_secs: (s + e) * 0.5,
+                                                    orig_start: this.trim.start.unwrap_or(0.0),
+                                                    orig_end: this.trim.end.unwrap_or(dur),
+                                                    from_start: true,
                                                 },
                                             );
                                         } else {
@@ -4450,11 +4801,11 @@ impl Render for MpvPreviewView {
                                         cx.stop_propagation();
                                         let dur = this.state.duration.max(0.0);
                                         if ev.modifiers.alt && dur > 0.0 {
-                                            let s = this.trim.start.unwrap_or(0.0);
-                                            let e = this.trim.end.unwrap_or(dur);
                                             this.begin_timeline_drag(
                                                 TimelineDragMode::SymmetricTrim {
-                                                    center_secs: (s + e) * 0.5,
+                                                    orig_start: this.trim.start.unwrap_or(0.0),
+                                                    orig_end: this.trim.end.unwrap_or(dur),
+                                                    from_start: false,
                                                 },
                                             );
                                         } else {
@@ -4543,7 +4894,8 @@ impl Render for MpvPreviewView {
             )
             // Clean Icon-Only Studio Primary Controls Bar (Transport + Trim + Tools)
             .child({
-                let icon_btn = |id: &'static str, active: bool, tip: &'static str| {
+                let key_hint = |cmd: ShortcutCommand| self.shortcuts.binding_for(cmd).display_label();
+                let icon_btn = |id: &'static str, active: bool, tip: SharedString| {
                     div()
                         .id(id)
                         .w(px(28.0))
@@ -4582,7 +4934,7 @@ impl Render for MpvPreviewView {
                             .flex_wrap()
                             .gap_1p5()
                             .child(
-                                icon_btn("mpv-back-1f", false, "Step back 1 frame (←)")
+                                icon_btn("mpv-back-1f", false, format!("Step back 1 frame ({})", key_hint(ShortcutCommand::PreviewStepBack)).into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.step_frame(false, cx);
                                     }))
@@ -4619,7 +4971,7 @@ impl Render for MpvPreviewView {
                                     )),
                             )
                             .child(
-                                icon_btn("mpv-fwd-1f", false, "Step forward 1 frame (→)")
+                                icon_btn("mpv-fwd-1f", false, format!("Step forward 1 frame ({})", key_hint(ShortcutCommand::PreviewStepForward)).into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.step_frame(true, cx);
                                     }))
@@ -4633,7 +4985,7 @@ impl Render for MpvPreviewView {
                                     .bg(design::ring::DEFAULT),
                             )
                             .child(
-                                icon_btn("trim-set-in", self.trim.start.is_some(), "Set Trim In (I)")
+                                icon_btn("trim-set-in", self.trim.start.is_some(), format!("Set Trim In ({})", key_hint(ShortcutCommand::PreviewSetIn)).into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_trim_in(cx);
                                     }))
@@ -4648,7 +5000,7 @@ impl Render for MpvPreviewView {
                                     )),
                             )
                             .child(
-                                icon_btn("trim-set-out", self.trim.end.is_some(), "Set Trim Out (O)")
+                                icon_btn("trim-set-out", self.trim.end.is_some(), format!("Set Trim Out ({})", key_hint(ShortcutCommand::PreviewSetOut)).into())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_trim_out(cx);
                                     }))
@@ -4667,20 +5019,60 @@ impl Render for MpvPreviewView {
                                     icon_btn(
                                         "trim-clear",
                                         false,
-                                        "Clear trim points (Alt+X / Shift+X)",
+                                        format!("Clear trim points ({})", key_hint(ShortcutCommand::PreviewClearTrim)).into(),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clear_trim(cx);
                                     }))
                                     .child(icon(AmcIcon::Close, 13.0, rgb(0xa1a1aa))),
                                 )
-                                .child(
+                            })
+                            .child(
+                                div()
+                                    .id("trim-jump-in")
+                                    .ml_1()
+                                    .px_1()
+                                    .rounded(design::radius::XS)
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_family(theme_mono.clone())
+                                    .text_color(rgb(0x38bdf8))
+                                    .tooltip(design::tooltip(format!(
+                                        "Jump to trim start ({})",
+                                        key_hint(ShortcutCommand::PreviewJumpToIn)
+                                    )))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.seek_absolute(trim_in_secs, cx);
+                                    }))
+                                    .child(format!("⇤ {trim_in_tc}")),
+                            )
+                            .child(
+                                div()
+                                    .id("trim-jump-out")
+                                    .px_1()
+                                    .rounded(design::radius::XS)
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_family(theme_mono.clone())
+                                    .text_color(rgb(0x38bdf8))
+                                    .tooltip(design::tooltip(format!(
+                                        "Jump to trim end ({})",
+                                        key_hint(ShortcutCommand::PreviewJumpToOut)
+                                    )))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.seek_absolute(trim_out_secs, cx);
+                                    }))
+                                    .child(format!("{trim_out_tc} ⇥")),
+                            )
+                            .when_some(trim_length, |el, length| {
+                                el.child(
                                     div()
-                                        .ml_1()
                                         .text_xs()
                                         .font_family(theme_mono.clone())
                                         .text_color(rgb(0xfbbf24))
-                                        .child(trim_summary.clone()),
+                                        .child(format!("({length})")),
                                 )
                             }),
                     )
@@ -4691,7 +5083,7 @@ impl Render for MpvPreviewView {
                             .items_center()
                             .flex_wrap()
                             .gap_1p5()
-                            .child(
+                            .when(self.has_video, |el| el.child(
                                 div()
                                     .id("mpv-crop-toggle")
                                     .w(px(28.0))
@@ -4717,9 +5109,10 @@ impl Render for MpvPreviewView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .tooltip(design::tooltip(
-                                        "Crop tool (C · R to reset · ⌘1–7 aspect ratios)",
-                                    ))
+                                    .tooltip(design::tooltip(format!(
+                                        "Toggle crop controls ({})",
+                                        key_hint(ShortcutCommand::PreviewToggleCropMode)
+                                    )))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.crop_editing {
                                             this.crop_editing = false;
@@ -4739,7 +5132,7 @@ impl Render for MpvPreviewView {
                                             rgb(0xd4d4d8)
                                         },
                                     )),
-                            )
+                            ))
                             .child(
                                 div()
                                     .id("mpv-mute")
@@ -4788,7 +5181,7 @@ impl Render for MpvPreviewView {
                                 icon_btn(
                                     "mpv-loop-toggle",
                                     self.loop_enabled,
-                                    "Loop trim range (Shift+L)",
+                                    format!("Loop playback ({})", key_hint(ShortcutCommand::PreviewToggleLoop)).into(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_loop(cx);
@@ -4808,7 +5201,7 @@ impl Render for MpvPreviewView {
                                     icon_btn(
                                         "mpv-meter-toggle",
                                         self.show_audio_meter,
-                                        "Show / hide audio level meter (⌘A)",
+                                        format!("Show / hide audio level meter ({})", key_hint(ShortcutCommand::PreviewToggleAudioMeter)).into(),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_audio_meter = !this.show_audio_meter;
@@ -4830,9 +5223,17 @@ impl Render for MpvPreviewView {
                                     icon_btn(
                                         "mpv-snapshot",
                                         self.capturing_screenshot,
-                                        "Capture full-resolution still frame (S)",
+                                        if self.has_video {
+                                            format!("Capture full-resolution still frame ({})", key_hint(ShortcutCommand::PreviewScreenshot)).into()
+                                        } else {
+                                            "Screenshot capture is unavailable for audio-only clips".into()
+                                        },
                                     )
+                                    .when(!self.has_video, |b| b.opacity(0.4).cursor_default())
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.has_video {
+                                            return;
+                                        }
                                         let ts = this.state.position.max(0.0);
                                         this.capturing_screenshot = true;
                                         cx.emit(MpvPreviewEvent::TakeScreenshot {
@@ -4857,7 +5258,7 @@ impl Render for MpvPreviewView {
                                         icon_btn(
                                             "mpv-reveal-still",
                                             false,
-                                            "Reveal last captured still frame in file manager",
+                                            "Reveal last captured still frame in file manager".into(),
                                         )
                                         .on_click(move |_, _, _| {
                                             crate::reveal_path_on_disk(&still_path);
@@ -4875,7 +5276,7 @@ impl Render for MpvPreviewView {
                                     icon_btn(
                                         "mpv-fullscreen",
                                         false,
-                                        "Open Fullscreen Player (F)",
+                                        format!("Open Fullscreen Player ({})", key_hint(ShortcutCommand::PreviewToggleFullscreen)).into(),
                                     )
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(MpvPreviewEvent::OpenFullscreen { item_id: id });
@@ -4887,7 +5288,7 @@ impl Render for MpvPreviewView {
                                 icon_btn(
                                     "mpv-more-tools",
                                     self.show_more_controls,
-                                    "More tools: keyframes, waveform display, gain, volume & chapters",
+                                    "More tools: keyframes, waveform display, gain, volume & chapters".into(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_more_controls = !this.show_more_controls;
@@ -4905,8 +5306,84 @@ impl Render for MpvPreviewView {
                             ),
                     )
             })
-            // Clean Dedicated Crop Tool Panel (visible whenever Crop tool is active or crop is set)
+            // Waveform controls under the timeline (Swift `PreviewTrimControls.waveformControls`).
+            .when(self.waveform.is_some() && !show_crop_panel, |el| {
+                let export_on = self.apply_gain_to_export;
+                let export_blocked = !export_on && self.loudness_active;
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Checkbox::new("trim-volume-to-export")
+                                .small()
+                                .label("Apply volume to export")
+                                .checked(export_on)
+                                .disabled(export_blocked)
+                                .tooltip(if self.loudness_active {
+                                    "Loudness normalization sets this item's export level, so a volume change would have no effect. Turn it off for this item under Adjustments to use the volume line."
+                                } else {
+                                    "When on, dragging the line over the waveform changes this item's export volume, and playback follows it. When off, the line only enlarges the waveform. Double-click the line to reset it."
+                                })
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.set_volume_applies_to_export(*checked, cx);
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("trim-waveform-log-scale")
+                                .small()
+                                .label("Log scale")
+                                .checked(self.waveform_log_scale)
+                                .tooltip("Show the waveform in decibels, so quiet passages stay visible. Playback and export are unchanged.")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.waveform_log_scale = *checked;
+                                    this.reextract_waveform(cx);
+                                    cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(*checked));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Crop controls (Swift `CropControlsView`): aspect ratio, X/Y/W/H pixel fields,
+            // Reset / Center / Done, and the output size with the re-encode note.
             .when(show_crop_panel, |el| {
+                let (frame_w, frame_h) = self.crop_pixel_frame();
+                let output_label = self.crop.as_ref().filter(|c| !c.is_full_frame()).map(|c| {
+                    let (ow, oh, square) =
+                        crop_output_size(c, frame_w, frame_h, self.display_aspect_ratio);
+                    if square {
+                        format!("Output {ow} × {oh} (square pixels)")
+                    } else {
+                        format!("Output {ow} × {oh}")
+                    }
+                });
+                let aspect_button = |id: SharedString,
+                                     label: &'static str,
+                                     tip: &'static str,
+                                     aspect: Option<CropAspectPreset>,
+                                     active: bool,
+                                     cx: &mut Context<Self>| {
+                    let btn = Button::new(id).xsmall().label(label).tooltip(tip);
+                    let btn = if active { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_crop_aspect(aspect, cx);
+                    }))
+                };
+                let pixel_field = |label: &'static str, input: &Entity<InputState>| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .text_xs()
+                                .text_color(theme_muted)
+                                .child(label),
+                        )
+                        .child(div().w(px(56.0)).child(Input::new(input).xsmall()))
+                };
                 el.child(
                     div()
                         .w_full()
@@ -4915,11 +5392,7 @@ impl Render for MpvPreviewView {
                         .rounded(design::radius::MD)
                         .bg(design::surface::SUBSURFACE)
                         .border(design::HAIRLINE)
-                        .border_color(if self.crop_editing {
-                            design::chip::AMBER.border
-                        } else {
-                            design::ring::DEFAULT
-                        })
+                        .border_color(design::chip::AMBER.border)
                         .flex()
                         .flex_col()
                         .gap_1p5()
@@ -4927,286 +5400,104 @@ impl Render for MpvPreviewView {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .flex_wrap()
                                 .gap_1()
+                                .child(aspect_button(
+                                    "crop-aspect-free".into(),
+                                    "Free",
+                                    "Free aspect ratio",
+                                    None,
+                                    self.crop_aspect.is_none(),
+                                    cx,
+                                ))
+                                .children(CropAspectPreset::ALL.iter().copied().map(|aspect| {
+                                    aspect_button(
+                                        SharedString::from(format!("crop-aspect-{aspect:?}")),
+                                        aspect.label(),
+                                        aspect.display_name(),
+                                        Some(aspect),
+                                        self.crop_aspect == Some(aspect),
+                                        cx,
+                                    )
+                                }))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if self.crop_editing {
-                                                    rgb(0xfde68a)
-                                                } else {
-                                                    rgb(0x7dd3fc)
-                                                })
-                                                .mr_1()
-                                                .child("Crop:"),
-                                        )
-                                        .child({
-                                            let btn = Button::new("crop-freeform")
-                                                .xsmall()
-                                                .label("Free");
-                                            let btn = if is_freeform_crop
-                                                || (self.crop_editing && active_crop_preset.is_none())
-                                            {
-                                                btn.primary()
-                                            } else {
-                                                btn.ghost()
-                                            };
-                                            btn.on_click(cx.listener(|this, _, _, cx| {
-                                                this.activate_freeform_crop(cx);
-                                            }))
-                                        })
-                                        .children(CropAspectPreset::ALL.iter().copied().map(
-                                            |aspect| {
-                                                let active = active_crop_preset == Some(aspect);
-                                                let btn = Button::new(SharedString::from(format!(
-                                                    "crop-{:?}",
-                                                    aspect
-                                                )))
-                                                .xsmall()
-                                                .label(aspect.label());
-                                                let btn = if active {
-                                                    btn.primary()
-                                                } else {
-                                                    btn.ghost()
-                                                };
-                                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_crop_aspect(aspect, cx);
-                                                }))
-                                            },
-                                        )),
+                                        .mx_1()
+                                        .h(px(16.0))
+                                        .w(px(1.0))
+                                        .bg(design::ring::DEFAULT),
+                                )
+                                .child(pixel_field("X", &self.crop_inputs[0]))
+                                .child(pixel_field("Y", &self.crop_inputs[1]))
+                                .child(pixel_field("W", &self.crop_inputs[2]))
+                                .child(pixel_field("H", &self.crop_inputs[3]))
+                                .child(
+                                    div()
+                                        .mx_1()
+                                        .h(px(16.0))
+                                        .w(px(1.0))
+                                        .bg(design::ring::DEFAULT),
                                 )
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .when(has_crop, |row| {
-                                            row.child(
-                                                Button::new("crop-center")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Center")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.center_crop(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("crop-reset-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Reset")
-                                                    .tooltip("Reset crop to full frame (R)")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.crop = None;
-                                                        this.crop_editing = false;
-                                                        if let Some(item_id) = this.active_item_id {
-                                                            cx.emit(MpvPreviewEvent::CropChanged {
-                                                                item_id,
-                                                                crop: None,
-                                                            });
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        })
-                                        .when(self.crop_editing, |row| {
-                                            row.child(
-                                                Button::new("crop-done-btn")
-                                                    .primary()
-                                                    .xsmall()
-                                                    .label("Done")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.crop_editing = false;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
+                                    Button::new("crop-reset-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Reset")
+                                        .tooltip("Reset crop")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_crop(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("crop-center")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Center")
+                                        .tooltip("Center the crop box in the frame")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.center_crop(cx);
+                                        })),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("crop-done-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Done")
+                                        .tooltip("Exit crop mode")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.crop_editing = false;
+                                            cx.notify();
+                                        })),
                                 ),
                         )
-                        .when(has_crop, |box_el| {
-                            box_el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .when_some(
-                                        self.crop.as_ref().and_then(|c| {
-                                            self.source_dimensions.map(|d| (c.clone(), d))
-                                        }),
-                                        |row, (c, (sw, sh))| {
-                                            let px_x = (c.x * sw as f64).round() as i32;
-                                            let px_y = (c.y * sh as f64).round() as i32;
-                                            let px_w = (c.width * sw as f64).round() as i32;
-                                            let px_h = (c.height * sh as f64).round() as i32;
-                                            let anamorphic =
-                                                self.display_aspect_ratio.is_some_and(|dar| {
-                                                    let sar = (sw.max(1) as f64) / (sh.max(1) as f64);
-                                                    (dar - sar).abs() > 0.03
-                                                });
-                                            let dims_label = if anamorphic {
-                                                format!("X:{px_x} Y:{px_y} · {px_w}×{px_h} (sq px)")
-                                            } else {
-                                                format!("X:{px_x} Y:{px_y} · {px_w}×{px_h}")
-                                            };
-                                            row.child(
-                                                div()
-                                                    .px_2()
-                                                    .py(px(1.0))
-                                                    .rounded(design::radius::XS)
-                                                    .bg(design::surface::WELL)
-                                                    .border(design::HAIRLINE)
-                                                    .border_color(design::ring::SUBTLE)
-                                                    .text_xs()
-                                                    .font_family(theme_mono.clone())
-                                                    .text_color(rgb(0xfde68a))
-                                                    .child(dims_label),
-                                            )
-                                            .child(
-                                                Button::new("crop-x-dec")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("X−")
-                                                    .tooltip("Nudge X −16px (Shift+Click: −2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(-step, 0, 0, 0, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("crop-x-inc")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("X+")
-                                                    .tooltip("Nudge X +16px (Shift+Click: +2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(step, 0, 0, 0, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("crop-y-dec")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Y−")
-                                                    .tooltip("Nudge Y −16px (Shift+Click: −2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(0, -step, 0, 0, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("crop-y-inc")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Y+")
-                                                    .tooltip("Nudge Y +16px (Shift+Click: +2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(0, step, 0, 0, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("crop-w-dec")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("W−")
-                                                    .tooltip("Shrink width −16px (Shift+Click: −2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(0, 0, -step, 0, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("crop-w-inc")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("W+")
-                                                    .tooltip("Expand width +16px (Shift+Click: +2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(0, 0, step, 0, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("crop-h-dec")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("H−")
-                                                    .tooltip("Shrink height −16px (Shift+Click: −2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(0, 0, 0, -step, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("crop-h-inc")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("H+")
-                                                    .tooltip("Expand height +16px (Shift+Click: +2px)")
-                                                    .on_click(cx.listener(
-                                                        |this, ev: &ClickEvent, _, cx| {
-                                                            let step =
-                                                                if ev.modifiers().shift { 2 } else { 16 };
-                                                            this.adjust_crop_pixels(0, 0, 0, step, cx);
-                                                        },
-                                                    )),
-                                            )
-                                        },
-                                    )
-                                    .child(
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme_muted)
+                                .child(icon(AmcIcon::Info, 11.0, theme_muted))
+                                .when_some(output_label, |row, label| {
+                                    row.child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme_muted)
-                                            .ml_1()
-                                            .child("Drag corners/edges on video · Shift locks ratio · Alt scales from center"),
-                                    ),
-                            )
-                        })
-                        .when(self.is_stream_copy && has_crop, |box_el| {
-                            box_el.child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(design::radius::XS)
-                                    .bg(rgba(0xf59e0b22))
-                                    .border(design::HAIRLINE)
-                                    .border_color(rgba(0xf59e0b88))
-                                    .text_xs()
-                                    .text_color(rgb(0xfcd34d))
-                                    .child("⚠ Crop requires re-encoding (ignored in Stream Copy preset)"),
-                            )
-                        }),
+                                            .font_family(theme_mono.clone())
+                                            .child(label),
+                                    )
+                                    .child("·")
+                                })
+                                .child(
+                                    div()
+                                        .when(self.is_stream_copy && has_crop, |d| {
+                                            d.text_color(rgb(0xfcd34d))
+                                        })
+                                        .child(
+                                            "Note: Crop requires re-encoding and will not work with Stream Copy preset.",
+                                        ),
+                                ),
+                        ),
                 )
             })
             // Collapsible Pro / Secondary Controls Drawer (keeps main bar clean like SwiftUI)
@@ -5373,81 +5664,6 @@ impl Render for MpvPreviewView {
                                 cx.notify();
                             }))
                         })
-                        .child({
-                            let b = Button::new("mpv-wave-log-scale")
-                                .xsmall()
-                                .label(if self.waveform_log_scale { "Log dB" } else { "Lin" })
-                                .tooltip("Toggle logarithmic dB vs linear waveform scale");
-                            let b = if self.waveform_log_scale {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.waveform_log_scale;
-                                this.waveform_log_scale = next;
-                                this.reextract_waveform(cx);
-                                cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(next));
-                                cx.notify();
-                            }))
-                        })
-                        .child({
-                            let gain_on = self.apply_gain_to_export && !self.loudness_active;
-                            let b = Button::new("mpv-export-gain-toggle")
-                                .xsmall()
-                                .disabled(self.loudness_active)
-                                .label(if gain_on {
-                                    format!("Gain {:+.1}dB", self.export_gain_db)
-                                } else {
-                                    "Gain".to_string()
-                                })
-                                .tooltip(if self.loudness_active {
-                                    "Disabled while Loudness Normalization is active"
-                                } else {
-                                    "Apply audio gain line to export & live preview"
-                                });
-                            let b = if gain_on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                if this.loudness_active {
-                                    return;
-                                }
-                                this.apply_gain_to_export = !this.apply_gain_to_export;
-                                let emitted = if this.apply_gain_to_export {
-                                    this.export_gain_db
-                                } else {
-                                    0.0
-                                };
-                                this.sync_mpv_export_gain();
-                                this.reextract_waveform(cx);
-                                if let Some(id) = this.active_item_id {
-                                    cx.emit(MpvPreviewEvent::ExportGainChanged {
-                                        item_id: id,
-                                        gain_db: emitted,
-                                    });
-                                }
-                                cx.notify();
-                            }))
-                        })
-                        .when(!(self.apply_gain_to_export && !self.loudness_active), |row| {
-                            let z = self.waveform_display_zoom;
-                            let btn = Button::new("mpv-wave-zoom")
-                                .xsmall()
-                                .label(format!("Wave {z:.0}×"))
-                                .tooltip("Display-only waveform vertical zoom (1×–16×)");
-                            let btn = if z > 1.01 { btn.outline() } else { btn.ghost() };
-                            row.child(btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.waveform_display_zoom =
-                                    match this.waveform_display_zoom as u32 {
-                                        1 => 2.0,
-                                        2 => 4.0,
-                                        4 => 8.0,
-                                        8 => 16.0,
-                                        _ => 1.0,
-                                    };
-                                this.reextract_waveform(cx);
-                                cx.notify();
-                            })))
-                        })
                         .when(self.apply_gain_to_export && !self.loudness_active, |row| {
                             row.child(
                                 Button::new("mpv-gain-dec")
@@ -5456,7 +5672,7 @@ impl Render for MpvPreviewView {
                                     .label("−1dB")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_gain_db =
-                                            (this.export_gain_db - 1.0).clamp(-24.0, 12.0);
+                                            (this.export_gain_db - 1.0).clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
                                         this.sync_mpv_export_gain();
                                         this.reextract_waveform(cx);
                                         if let Some(id) = this.active_item_id {
@@ -5493,7 +5709,7 @@ impl Render for MpvPreviewView {
                                     .label("+1dB")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_gain_db =
-                                            (this.export_gain_db + 1.0).clamp(-24.0, 12.0);
+                                            (this.export_gain_db + 1.0).clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
                                         this.sync_mpv_export_gain();
                                         this.reextract_waveform(cx);
                                         if let Some(id) = this.active_item_id {
@@ -5522,14 +5738,14 @@ impl Render for MpvPreviewView {
                                             .child("Seq FPS:"),
                                     )
                                     .children(
-                                        [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0]
+                                        IMAGE_SEQUENCE_FRAME_RATES
                                             .into_iter()
                                             .map(|fps| {
-                                                let active = (cur_fps - fps).abs() < 0.05;
-                                                let lbl = if (fps - fps.round()).abs() < 0.01 {
+                                                let active = (cur_fps - fps).abs() < 0.01;
+                                                let lbl = if (fps - fps.round()).abs() < 0.001 {
                                                     format!("{:.0}", fps)
                                                 } else {
-                                                    format!("{fps:.2}")
+                                                    format!("{fps:.3}").trim_end_matches('0').to_string()
                                                 };
                                                 let b = Button::new(SharedString::from(format!(
                                                     "mpv-seqfps-{lbl}"
@@ -5841,74 +6057,193 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn crop_drag_move_and_locked_aspect_resize_clamp_safely() {
-        let start = CropRect::centered_for_aspect(1920, 1080, CropAspectPreset::Ratio1x1).unwrap();
-        let moved = apply_crop_drag(CropDragMode::Move, &start, 10.0, -5.0, 16.0 / 9.0);
-        assert!((moved.x + moved.width - 1.0).abs() < 1e-6);
-        assert!((moved.y - 0.0).abs() < 1e-6);
-
-        let resized = apply_crop_drag(CropDragMode::ResizeSE, &start, -0.2, -0.1, 16.0 / 9.0);
-        assert!(resized.width >= 0.08 && resized.height >= 0.08);
-        assert!(resized.x + resized.width <= 1.0 + 1e-6);
-        assert!(resized.y + resized.height <= 1.0 + 1e-6);
-        // Preserves 1:1 aspect ratio in pixel space
-        let px_aspect = (resized.width * 1920.0) / (resized.height * 1080.0);
-        assert!((px_aspect - 1.0).abs() < 0.02);
-
-        // Edge resize adjusts single edge cleanly
-        let free = CropRect {
-            x: 0.1,
-            y: 0.1,
-            width: 0.8,
-            height: 0.8,
-            preset: None,
+    fn trim_drags_snap_to_frames_through_the_trim_editor() {
+        let editor = TrimEditor::with_frame_rate(10.0, Some(25.0));
+        let close = |got: Option<f64>, want: f64| {
+            let got = got.expect("expected a stored point");
+            assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
         };
-        let edge_e = apply_crop_drag(CropDragMode::ResizeE, &free, -0.2, 0.0, 16.0 / 9.0);
-        assert!((edge_e.width - 0.6).abs() < 1e-6);
-        assert!((edge_e.height - 0.8).abs() < 1e-6);
+        let untrimmed = TrimPlan::default();
 
-        // Alt/Option center-scaling preserves crop center symmetrically
-        let centered = apply_crop_drag_with_options(
-            CropDragMode::ResizeSE,
-            &free,
-            -0.1,
-            -0.1,
-            16.0 / 9.0,
-            false,
-            true,
+        // Handles snap to the grid and stop one frame from the other point.
+        let (trim, seek) =
+            trim_drag_update(TimelineDragMode::TrimIn, 2.013, &untrimmed, &editor).unwrap();
+        close(trim.start, 2.0);
+        assert_eq!(trim.end, None);
+        assert!((seek - 2.0).abs() < 1e-9);
+        let bounded = TrimPlan {
+            start: Some(2.0),
+            end: Some(5.0),
+        };
+        let (trim, _) =
+            trim_drag_update(TimelineDragMode::TrimOut, 1.0, &bounded, &editor).unwrap();
+        close(trim.start, 2.0);
+        close(trim.end, 2.04);
+        // Within half a frame of either end counts as untrimmed.
+        let (trim, _) =
+            trim_drag_update(TimelineDragMode::TrimIn, 0.015, &bounded, &editor).unwrap();
+        assert_eq!(trim.start, None);
+        let (trim, _) =
+            trim_drag_update(TimelineDragMode::TrimOut, 9.99, &bounded, &editor).unwrap();
+        assert_eq!(trim.end, None);
+
+        // Painting a range works right to left and keeps at least one frame.
+        let paint = TimelineDragMode::PaintRange { anchor_secs: 6.0 };
+        let (trim, _) = trim_drag_update(paint, 3.987, &bounded, &editor).unwrap();
+        close(trim.start, 4.0);
+        close(trim.end, 6.0);
+        let (trim, _) = trim_drag_update(paint, 6.001, &bounded, &editor).unwrap();
+        close(trim.start, 6.0);
+        close(trim.end, 6.04);
+
+        // Alt-dragging the out handle grows both ends evenly, stopping at the media start.
+        let symmetric = TimelineDragMode::SymmetricTrim {
+            orig_start: 2.0,
+            orig_end: 5.0,
+            from_start: false,
+        };
+        let (trim, seek) = trim_drag_update(symmetric, 8.0, &bounded, &editor).unwrap();
+        assert_eq!(trim.start, None);
+        close(trim.end, 7.0);
+        assert!((seek - 7.0).abs() < 1e-9);
+
+        // Sliding keeps the length.
+        let slide = TimelineDragMode::SlideWindow {
+            anchor_secs: 3.0,
+            orig_start: 2.0,
+            orig_end: 5.0,
+        };
+        let (trim, _) = trim_drag_update(slide, 9.0, &bounded, &editor).unwrap();
+        close(trim.start, 7.0);
+        assert_eq!(trim.end, None);
+
+        assert!(trim_drag_update(TimelineDragMode::Scrub, 1.0, &bounded, &editor).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn volume_line_maps_a_fixed_axis_in_half_decibel_steps() {
+        assert!((VolumeLine::fraction(24.0) - 0.0).abs() < 1e-9);
+        assert!((VolumeLine::fraction(-30.0) - 1.0).abs() < 1e-9);
+        assert!((VolumeLine::fraction(0.0) - 24.0 / 54.0).abs() < 1e-9);
+        assert!((VolumeLine::fraction(99.0) - 0.0).abs() < 1e-9);
+
+        let export = VolumeLine {
+            decibels: 3.5,
+            min_db: EXPORT_GAIN_MIN_DB,
+            max_db: EXPORT_GAIN_MAX_DB,
+            applies_to_export: true,
+            enabled: true,
+        };
+        assert_eq!(export.decibels_at_fraction(VolumeLine::fraction(0.2)), 0.0);
+        assert_eq!(export.decibels_at_fraction(VolumeLine::fraction(-7.3)), -7.5);
+        assert_eq!(export.decibels_at_fraction(1.2), EXPORT_GAIN_MIN_DB);
+        assert_eq!(export.label(), "+3.5 dB");
+        assert_eq!(VolumeLine { decibels: -2.0, ..export }.label(), "−2 dB");
+        assert_eq!(VolumeLine { decibels: 0.02, ..export }.label(), "0 dB");
+        assert_eq!(export.reset_decibels(), 0.0);
+
+        // Display-only enlargement: 0…+24 dB, labelled as a factor.
+        let display = VolumeLine {
+            decibels: 12.0,
+            min_db: 0.0,
+            max_db: WAVEFORM_DISPLAY_MAX_DB,
+            applies_to_export: false,
+            enabled: true,
+        };
+        assert_eq!(display.decibels_at_fraction(VolumeLine::fraction(-10.0)), 0.0);
+        assert_eq!(display.label(), "4×");
+        assert_eq!(VolumeLine { decibels: 0.0, ..display }.label(), "1×");
+        assert_eq!(VolumeLine { decibels: 3.0, ..display }.label(), "1.4×");
+    }
+
+    #[::core::prelude::v1::test]
+    fn meter_readings_show_one_decimal_or_minus_infinity() {
+        assert_eq!(meter_reading(-12.345), "-12.3");
+        assert_eq!(meter_reading(0.0), "0.0");
+        assert_eq!(meter_reading(METER_FLOOR_DB), "−∞");
+        assert_eq!(meter_reading(f32::NEG_INFINITY), "−∞");
+    }
+
+    #[::core::prelude::v1::test]
+    fn timeline_stacks_filmstrip_above_waveform_like_swift() {
+        use TimelineLayer::*;
+        // Video: 72 px filmstrip above a 66 px waveform.
+        assert_eq!(timeline_sections(true, Both, false), (72.0, 66.0));
+        // Audio-only: the waveform spans the combined 138 px.
+        assert_eq!(timeline_sections(false, Both, false), (0.0, 138.0));
+        // Rust layer toggle: waveform alone spans the height; the filmstrip alone keeps 72 px,
+        // and audio-only clips fall back to the waveform.
+        assert_eq!(timeline_sections(true, Waveform, false), (0.0, 138.0));
+        assert_eq!(timeline_sections(true, Filmstrip, false), (72.0, 0.0));
+        assert_eq!(timeline_sections(false, Filmstrip, false), (0.0, 138.0));
+        // Compact mode (and the open crop panel) is only the scrub bar.
+        assert_eq!(timeline_sections(true, Both, true), (0.0, 0.0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn waveform_lanes_use_swift_channel_names() {
+        assert_eq!(waveform_channel_names(1, Some("mono")), vec!["Mono"]);
+        assert_eq!(waveform_channel_names(2, Some("Stereo")), vec!["Left", "Right"]);
+        assert_eq!(
+            waveform_channel_names(6, Some("5.1(side)")),
+            vec!["Left", "Right", "Center", "LFE", "Side Left", "Side Right"]
         );
-        let orig_cx = free.x + free.width * 0.5;
-        let orig_cy = free.y + free.height * 0.5;
-        let new_cx = centered.x + centered.width * 0.5;
-        let new_cy = centered.y + centered.height * 0.5;
-        assert!((orig_cx - new_cx).abs() < 1e-6);
-        assert!((orig_cy - new_cy).abs() < 1e-6);
-        assert!((centered.width - 0.6).abs() < 1e-6);
-        assert!((centered.height - 0.6).abs() < 1e-6);
+        // Unknown layouts, or a layout that disagrees with the channel count, fall back.
+        assert_eq!(waveform_channel_names(2, None), vec!["Left", "Right"]);
+        assert_eq!(waveform_channel_names(1, Some("stereo")), vec!["Mono"]);
+        assert_eq!(
+            waveform_channel_names(3, Some("weird")),
+            vec!["Channel 1", "Channel 2", "Channel 3"]
+        );
+    }
 
-        // Regression: dragging near x0=0.92 / y0=0.92 (where 1.0_f64 - 0.92 < 0.08 in IEEE-754)
-        // and extreme small/edge crops must never panic in f64::clamp.
-        let edge_crop = CropRect {
-            x: 0.95,
-            y: 0.95,
-            width: 0.04,
-            height: 0.04,
-            preset: Some(CropAspectPreset::Ratio1x1),
+    #[::core::prelude::v1::test]
+    fn clipping_runs_mark_peaks_that_reach_full_scale_after_gain() {
+        let peaks = [-20.0_f32, -5.0, -5.5, -30.0, -5.0, -2.0];
+        let samples = peaks
+            .iter()
+            .enumerate()
+            .map(|(idx, &peak)| {
+                let mut sample = AudioMeterSample {
+                    timestamp_secs: idx as f64 * 0.05,
+                    channels: 2,
+                    ..AudioMeterSample::default()
+                };
+                sample.channel_peak_db[0] = peak;
+                sample
+            })
+            .collect();
+        let meter = AudioMeterTrack {
+            bucket_ms: 50,
+            channels: 2,
+            samples,
         };
-        for mode in [
-            CropDragMode::ResizeN,
-            CropDragMode::ResizeS,
-            CropDragMode::ResizeW,
-            CropDragMode::ResizeE,
-            CropDragMode::ResizeNW,
-            CropDragMode::ResizeNE,
-            CropDragMode::ResizeSW,
-            CropDragMode::ResizeSE,
-        ] {
-            let r = apply_crop_drag_with_options(mode, &edge_crop, 0.5, 0.5, 16.0 / 9.0, true, false);
-            assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.width <= 1.0 + 1e-6 && r.y + r.height <= 1.0 + 1e-6);
-            let c = apply_crop_drag_with_options(mode, &edge_crop, 0.5, 0.5, 16.0 / 9.0, false, true);
-            assert!(c.x >= 0.0 && c.y >= 0.0 && c.x + c.width <= 1.0 + 1e-6 && c.y + c.height <= 1.0 + 1e-6);
-        }
+        let close = |runs: &[(f64, f64)], expected: &[(f64, f64)]| {
+            runs.len() == expected.len()
+                && runs
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9)
+        };
+        // +5 dB clips the -5 dB buckets (and louder); the quiet right channel never clips.
+        let runs = clipping_runs(&meter, 2, 5.0, 0.0);
+        assert!(close(&runs[0], &[(0.05, 0.10), (0.20, 0.30)]), "{runs:?}");
+        assert!(runs[1].is_empty());
+        // +6 dB also clips the -5.5 dB bucket, joining the first run.
+        let runs = clipping_runs(&meter, 2, 6.0, 0.0);
+        assert!(close(&runs[0], &[(0.05, 0.15), (0.20, 0.30)]), "{runs:?}");
+        // A merge gap joins runs separated by a short quiet stretch.
+        let runs = clipping_runs(&meter, 2, 5.0, 0.1);
+        assert!(close(&runs[0], &[(0.05, 0.30)]), "{runs:?}");
+        // No gain: nothing here reaches full scale.
+        assert!(clipping_runs(&meter, 2, 0.0, 0.0)[0].is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn waveform_images_match_their_display_height() {
+        assert_eq!(waveform_image_height(2, true), 66);
+        assert_eq!(waveform_image_height(8, true), 84);
+        assert_eq!(waveform_image_height(2, false), 138);
+        assert_eq!(waveform_image_height(8, false), 138);
     }
 }

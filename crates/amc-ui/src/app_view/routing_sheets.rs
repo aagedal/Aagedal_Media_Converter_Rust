@@ -1,6 +1,170 @@
 use super::*;
 
+/// Raw positions of the enabled (visible) output tracks, top to bottom.
+fn enabled_output_order(tracks: &[amc_core::AudioTrackRoute]) -> Vec<usize> {
+    tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.enabled)
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Output order after shifting each selected output one step up (`-1`) or down (`1`).
+/// Selected outputs at the edge, or blocked by another selected output, stay put
+/// (Swift `AudioRoutingConfig.shiftTracks`).
+fn shifted_output_order(order: &[usize], selected: &HashSet<usize>, step: isize) -> Vec<usize> {
+    let mut next = order.to_vec();
+    if step != -1 && step != 1 {
+        return next;
+    }
+    let len = next.len();
+    let indices: Vec<usize> = if step < 0 {
+        (0..len).collect()
+    } else {
+        (0..len).rev().collect()
+    };
+    for index in indices {
+        if !selected.contains(&next[index]) {
+            continue;
+        }
+        let Some(neighbour) = index.checked_add_signed(step).filter(|&n| n < len) else {
+            continue;
+        };
+        if !selected.contains(&next[neighbour]) {
+            next.swap(index, neighbour);
+        }
+    }
+    next
+}
+
+/// Output order after moving `moving` as one block, in its current relative order, into
+/// gap `insertion` (0 = before the first output, `order.len()` = after the last)
+/// (Swift `AudioRoutingConfig.moveTracks`).
+fn moved_output_order(order: &[usize], moving: &HashSet<usize>, insertion: usize) -> Vec<usize> {
+    let clamped = insertion.min(order.len());
+    let (block, mut rest): (Vec<usize>, Vec<usize>) =
+        order.iter().copied().partition(|pos| moving.contains(pos));
+    if block.is_empty() {
+        return order.to_vec();
+    }
+    let target = order[..clamped]
+        .iter()
+        .filter(|pos| !moving.contains(pos))
+        .count();
+    rest.splice(target..target, block);
+    rest
+}
+
+/// Writes `new_order` (a permutation of the enabled tracks' raw positions) back into those
+/// same slots, so hidden (disabled) tracks keep their positions. Returns the old → new raw
+/// position of every moved track, or `None` when the order did not change.
+fn apply_output_order<T: Clone>(tracks: &mut [T], new_order: &[usize]) -> Option<HashMap<usize, usize>> {
+    let mut slots = new_order.to_vec();
+    slots.sort_unstable();
+    if slots == new_order
+        || slots.windows(2).any(|w| w[0] == w[1])
+        || slots.last().is_some_and(|&last| last >= tracks.len())
+    {
+        return None;
+    }
+    let original: Vec<T> = slots.iter().map(|&pos| tracks[pos].clone()).collect();
+    let mut remap = HashMap::new();
+    for (&slot, &from) in slots.iter().zip(new_order) {
+        let source = slots.binary_search(&from).expect("new_order is a permutation of slots");
+        tracks[slot] = original[source].clone();
+        remap.insert(from, slot);
+    }
+    Some(remap)
+}
+
+/// Drag payload for reordering Audio Routing output tracks (raw track positions).
+#[derive(Clone)]
+pub(super) struct DraggedAudioOutputs {
+    item_id: QueueItemId,
+    grabbed: usize,
+    tracks: HashSet<usize>,
+    label: String,
+}
+
+struct AudioOutputDragGhost {
+    label: String,
+}
+
+impl Render for AudioOutputDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(design::radius::PILL)
+            .bg(rgba(0x2563ebd9))
+            .shadow(design::shadow::popover())
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(0xffffff))
+            .child(self.label.clone())
+    }
+}
+
+fn audio_output_drop_line() -> Div {
+    div()
+        .absolute()
+        .left(px(4.0))
+        .right(px(4.0))
+        .h(px(3.0))
+        .rounded(design::radius::PILL)
+        .bg(rgb(0x3b82f6))
+}
+
 impl ConverterAppView {
+    /// Reorders the visible output tracks. Like Swift, a change clears the channel
+    /// operation, and the selection follows the moved tracks.
+    pub(super) fn reorder_audio_outputs(
+        &mut self,
+        item_id: QueueItemId,
+        reorder: impl FnOnce(&[usize]) -> Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut remap = None;
+        self.mutate_audio_routing(
+            item_id,
+            |r| {
+                let order = enabled_output_order(&r.tracks);
+                remap = apply_output_order(&mut r.tracks, &reorder(&order));
+                if remap.is_some() {
+                    r.channel_operation = None;
+                }
+            },
+            cx,
+        );
+        if let Some(remap) = remap {
+            let moved = |pos: usize| remap.get(&pos).copied().unwrap_or(pos);
+            self.routing.audio_selected_tracks = self
+                .routing
+                .audio_selected_tracks
+                .iter()
+                .map(|&pos| moved(pos))
+                .collect();
+            self.routing.audio_last_clicked_track =
+                self.routing.audio_last_clicked_track.map(moved);
+        }
+    }
+
+    /// Shifts the selected output tracks one step up (`-1`) or down (`1`) (⌘↑ / ⌘↓).
+    pub(super) fn shift_selected_audio_outputs(
+        &mut self,
+        item_id: QueueItemId,
+        step: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.routing.audio_selected_tracks.clone();
+        self.reorder_audio_outputs(
+            item_id,
+            |order| shifted_output_order(order, &selected, step),
+            cx,
+        );
+    }
+
     pub(super) fn mutate_audio_routing(
         &mut self,
         item_id: QueueItemId,
@@ -217,6 +381,20 @@ impl ConverterAppView {
             .map(|(idx, t)| (idx, t.clone()))
             .collect();
         let enabled_count = enabled_routes.len();
+        let output_order: Vec<usize> = enabled_routes.iter().map(|(pos, _)| *pos).collect();
+        // Only visible outputs count as selected; a removed track can linger in the set.
+        let selected_outputs: HashSet<usize> = output_order
+            .iter()
+            .copied()
+            .filter(|pos| self.routing.audio_selected_tracks.contains(pos))
+            .collect();
+        let can_shift_up = shifted_output_order(&output_order, &selected_outputs, -1) != output_order;
+        let can_shift_down = shifted_output_order(&output_order, &selected_outputs, 1) != output_order;
+        let drop_insertion = cx
+            .has_active_drag()
+            .then_some(self.routing.audio_drop_insertion)
+            .flatten();
+        let view_handle = cx.entity().downgrade();
 
         div()
             .id("audio-routing-sheet-backdrop")
@@ -228,6 +406,13 @@ impl ConverterAppView {
             .flex()
             .items_center()
             .justify_center()
+            // A drag released anywhere but the output list drops nothing; forget its gap.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.routing.audio_drop_insertion = None;
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -743,6 +928,24 @@ impl ConverterAppView {
                                     .flex()
                                     .flex_col()
                                     .gap_2()
+                                    // Rows and the end zone track the insertion gap while
+                                    // dragging; the drop lands here so gaps between rows work too.
+                                    .on_drop(cx.listener(
+                                        move |this, drag: &DraggedAudioOutputs, _, cx| {
+                                            let insertion = this.routing.audio_drop_insertion.take();
+                                            if drag.item_id == item_id
+                                                && let Some(gap) = insertion
+                                            {
+                                                let moving = drag.tracks.clone();
+                                                this.reorder_audio_outputs(
+                                                    item_id,
+                                                    |order| moved_output_order(order, &moving, gap),
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .w_full()
@@ -769,19 +972,14 @@ impl ConverterAppView {
                                             ),
                                     )
                                     // Multi-select bulk output track toolbar (Swift AudioRoutingView parity)
-                                    .when(!mute_all && !self.routing.audio_selected_tracks.is_empty(), |el| {
-                                        let sel_count = self.routing.audio_selected_tracks.len();
+                                    .when(!mute_all && !selected_outputs.is_empty(), |el| {
+                                        let sel_count = selected_outputs.len();
                                         let sel_vec: Vec<usize> = {
-                                            let mut v: Vec<usize> = self
-                                                .routing.audio_selected_tracks
-                                                .iter()
-                                                .copied()
-                                                .collect();
+                                            let mut v: Vec<usize> =
+                                                selected_outputs.iter().copied().collect();
                                             v.sort_unstable();
                                             v
                                         };
-                                        let sel_up = sel_vec.clone();
-                                        let sel_dn = sel_vec.clone();
                                         let sel_copy = sel_vec.clone();
                                         let sel_aac = sel_vec.clone();
                                         let sel_preset = sel_vec.clone();
@@ -820,24 +1018,13 @@ impl ConverterAppView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .label("↑")
-                                                                .tooltip("Move selected tracks up")
+                                                                .disabled(!can_shift_up)
+                                                                .tooltip(format!(
+                                                                    "Move selected tracks up ({})",
+                                                                    amc_core::KeyBinding::primary("up").display_label()
+                                                                ))
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    let mut next_sel = HashSet::new();
-                                                                    this.mutate_audio_routing(
-                                                                        item_id,
-                                                                        |r| {
-                                                                            for &pos in &sel_up {
-                                                                                if pos > 0 {
-                                                                                    r.move_up(pos);
-                                                                                    next_sel.insert(pos - 1);
-                                                                                } else {
-                                                                                    next_sel.insert(pos);
-                                                                                }
-                                                                            }
-                                                                        },
-                                                                        cx,
-                                                                    );
-                                                                    this.routing.audio_selected_tracks = next_sel;
+                                                                    this.shift_selected_audio_outputs(item_id, -1, cx);
                                                                 })),
                                                         )
                                                         .child(
@@ -845,25 +1032,13 @@ impl ConverterAppView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .label("↓")
-                                                                .tooltip("Move selected tracks down")
+                                                                .disabled(!can_shift_down)
+                                                                .tooltip(format!(
+                                                                    "Move selected tracks down ({})",
+                                                                    amc_core::KeyBinding::primary("down").display_label()
+                                                                ))
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    let mut next_sel = HashSet::new();
-                                                                    this.mutate_audio_routing(
-                                                                        item_id,
-                                                                        |r| {
-                                                                            let len = r.tracks.len();
-                                                                            for &pos in sel_dn.iter().rev() {
-                                                                                if pos + 1 < len {
-                                                                                    r.move_down(pos);
-                                                                                    next_sel.insert(pos + 1);
-                                                                                } else {
-                                                                                    next_sel.insert(pos);
-                                                                                }
-                                                                            }
-                                                                        },
-                                                                        cx,
-                                                                    );
-                                                                    this.routing.audio_selected_tracks = next_sel;
+                                                                    this.shift_selected_audio_outputs(item_id, 1, cx);
                                                                 })),
                                                         )
                                                         .child(
@@ -1055,14 +1230,30 @@ impl ConverterAppView {
                                                     .mca_audio_element
                                                     .map(|e| format!("El: {}", e.short_label()))
                                                     .unwrap_or_else(|| "El: Auto".to_string());
-                                                let total_tracks = routing.tracks.len();
-                                                let is_row_selected = self
-                                                    .routing.audio_selected_tracks
-                                                    .contains(&raw_pos);
+                                                let is_row_selected = selected_outputs.contains(&raw_pos);
+                                                // Dragging a selected row carries the whole selection;
+                                                // an unselected row is selected and moves alone (Swift).
+                                                let drag_payload = DraggedAudioOutputs {
+                                                    item_id,
+                                                    grabbed: raw_pos,
+                                                    tracks: if is_row_selected {
+                                                        selected_outputs.clone()
+                                                    } else {
+                                                        HashSet::from([raw_pos])
+                                                    },
+                                                    label: if is_row_selected && selected_outputs.len() > 1 {
+                                                        format!("{} tracks", selected_outputs.len())
+                                                    } else {
+                                                        label.clone()
+                                                    },
+                                                };
+                                                let drag_view = view_handle.clone();
+                                                let range_order = output_order.clone();
                                                 div()
                                                     .id(SharedString::from(format!(
                                                         "ar-out-row-{raw_pos}"
                                                     )))
+                                                    .relative()
                                                     .w_full()
                                                     .px_3()
                                                     .py_2p5()
@@ -1090,7 +1281,8 @@ impl ConverterAppView {
                                                             } else {
                                                                 (raw_pos, anchor)
                                                             };
-                                                            for idx in lo..=hi {
+                                                            // Only visible outputs; hidden tracks sit between them.
+                                                            for &idx in range_order.iter().filter(|&&idx| (lo..=hi).contains(&idx)) {
                                                                 this.routing.audio_selected_tracks.insert(idx);
                                                             }
                                                         } else if mods.platform || mods.control {
@@ -1110,6 +1302,46 @@ impl ConverterAppView {
                                                         }
                                                         cx.notify();
                                                     }))
+                                                    .on_drag(drag_payload, move |d, _, _, cx| {
+                                                        let grabbed = d.grabbed;
+                                                        drag_view
+                                                            .update(cx, |this, cx| {
+                                                                this.routing.audio_drop_insertion = None;
+                                                                if !this.routing.audio_selected_tracks.contains(&grabbed) {
+                                                                    this.routing.audio_selected_tracks =
+                                                                        HashSet::from([grabbed]);
+                                                                    this.routing.audio_last_clicked_track = Some(grabbed);
+                                                                }
+                                                                cx.notify();
+                                                            })
+                                                            .ok();
+                                                        let label = d.label.clone();
+                                                        cx.new(|_| AudioOutputDragGhost { label })
+                                                    })
+                                                    .on_drag_move(cx.listener(
+                                                        move |this, ev: &DragMoveEvent<DraggedAudioOutputs>, _, cx| {
+                                                            if !ev.bounds.contains(&ev.event.position) {
+                                                                return;
+                                                            }
+                                                            let gap = if ev.event.position.y < ev.bounds.center().y {
+                                                                display_idx
+                                                            } else {
+                                                                display_idx + 1
+                                                            };
+                                                            if this.routing.audio_drop_insertion != Some(gap) {
+                                                                this.routing.audio_drop_insertion = Some(gap);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .when(drop_insertion == Some(display_idx), |row| {
+                                                        row.child(audio_output_drop_line().top(px(-5.5)))
+                                                    })
+                                                    .when(
+                                                        drop_insertion == Some(enabled_count)
+                                                            && display_idx + 1 == enabled_count,
+                                                        |row| row.child(audio_output_drop_line().bottom(px(-5.5))),
+                                                    )
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -1287,7 +1519,7 @@ impl ConverterAppView {
                                                                     },
                                                                 )),
                                                             )
-                                                            .when(total_tracks > 1, |row| {
+                                                            .when(enabled_count > 1, |row| {
                                                                 row.child(
                                                                     Button::new(
                                                                         SharedString::from(format!(
@@ -1296,13 +1528,14 @@ impl ConverterAppView {
                                                                     )
                                                                     .ghost()
                                                                     .xsmall()
-                                                                    .disabled(raw_pos == 0)
+                                                                    .disabled(display_idx == 0)
                                                                     .label("↑")
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
-                                                                            this.mutate_audio_routing(
+                                                                            let only = HashSet::from([raw_pos]);
+                                                                            this.reorder_audio_outputs(
                                                                                 item_id,
-                                                                                |r| r.move_up(raw_pos),
+                                                                                |order| shifted_output_order(order, &only, -1),
                                                                                 cx,
                                                                             );
                                                                         },
@@ -1316,19 +1549,14 @@ impl ConverterAppView {
                                                                     )
                                                                     .ghost()
                                                                     .xsmall()
-                                                                    .disabled(
-                                                                        raw_pos + 1 >= total_tracks,
-                                                                    )
+                                                                    .disabled(display_idx + 1 >= enabled_count)
                                                                     .label("↓")
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
-                                                                            this.mutate_audio_routing(
+                                                                            let only = HashSet::from([raw_pos]);
+                                                                            this.reorder_audio_outputs(
                                                                                 item_id,
-                                                                                |r| {
-                                                                                    r.move_down(
-                                                                                        raw_pos,
-                                                                                    )
-                                                                                },
+                                                                                |order| shifted_output_order(order, &only, 1),
                                                                                 cx,
                                                                             );
                                                                         },
@@ -1374,6 +1602,26 @@ impl ConverterAppView {
                                                     )
                                             },
                                         ))
+                                    })
+                                    // Drop zone below the last row, for moving tracks to the end.
+                                    .when(!mute_all && enabled_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id("ar-out-drop-end")
+                                                .w_full()
+                                                .h(px(32.0))
+                                                .flex_shrink_0()
+                                                .on_drag_move(cx.listener(
+                                                    move |this, ev: &DragMoveEvent<DraggedAudioOutputs>, _, cx| {
+                                                        if ev.bounds.contains(&ev.event.position)
+                                                            && this.routing.audio_drop_insertion != Some(enabled_count)
+                                                        {
+                                                            this.routing.audio_drop_insertion = Some(enabled_count);
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                        )
                                     }),
                             ),
                     )
@@ -3051,4 +3299,62 @@ impl ConverterAppView {
             )
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(items: &[usize]) -> HashSet<usize> {
+        items.iter().copied().collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn shifting_moves_each_selected_output_past_an_unselected_neighbour() {
+        let order = [0, 1, 2, 3];
+        assert_eq!(shifted_output_order(&order, &set(&[1, 2]), -1), vec![1, 2, 0, 3]);
+        assert_eq!(shifted_output_order(&order, &set(&[1, 2]), 1), vec![0, 3, 1, 2]);
+        assert_eq!(shifted_output_order(&order, &set(&[0, 2]), -1), vec![0, 2, 1, 3]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn shifting_keeps_outputs_packed_against_the_edge_in_place() {
+        let order = [0, 1, 2, 3];
+        // Packed at the top: nothing moves, and the selected block keeps its order.
+        assert_eq!(shifted_output_order(&order, &set(&[0, 1]), -1), order.to_vec());
+        assert_eq!(shifted_output_order(&order, &set(&[2, 3]), 1), order.to_vec());
+        // Only the unblocked output moves.
+        assert_eq!(shifted_output_order(&order, &set(&[0, 2]), -1), vec![0, 2, 1, 3]);
+        assert_eq!(shifted_output_order(&order, &set(&[9]), 1), order.to_vec());
+        assert_eq!(shifted_output_order(&order, &set(&[1]), 2), order.to_vec());
+    }
+
+    #[::core::prelude::v1::test]
+    fn moving_drops_the_selection_as_one_block_into_the_gap() {
+        let order = [0, 1, 2, 3, 4];
+        // Gaps count positions in the current list, moving tracks included.
+        assert_eq!(moved_output_order(&order, &set(&[1, 3]), 0), vec![1, 3, 0, 2, 4]);
+        assert_eq!(moved_output_order(&order, &set(&[1, 3]), 5), vec![0, 2, 4, 1, 3]);
+        assert_eq!(moved_output_order(&order, &set(&[0]), 3), vec![1, 2, 0, 3, 4]);
+        assert_eq!(moved_output_order(&order, &set(&[4]), 1), vec![0, 4, 1, 2, 3]);
+        // Dropping next to itself is a no-op; out-of-range gaps clamp to the end.
+        assert_eq!(moved_output_order(&order, &set(&[2]), 2), order.to_vec());
+        assert_eq!(moved_output_order(&order, &set(&[2]), 3), order.to_vec());
+        assert_eq!(moved_output_order(&order, &set(&[0]), 99), vec![1, 2, 3, 4, 0]);
+        assert_eq!(moved_output_order(&order, &set(&[]), 0), order.to_vec());
+    }
+
+    #[::core::prelude::v1::test]
+    fn applying_an_order_leaves_hidden_tracks_in_their_slots() {
+        // Raw slots 1 and 3 are hidden (disabled); outputs are 0, 2 and 4.
+        let mut tracks = vec!["a", "hidden1", "c", "hidden3", "e"];
+        let remap = apply_output_order(&mut tracks, &[4, 0, 2]).expect("order changed");
+        assert_eq!(tracks, vec!["e", "hidden1", "a", "hidden3", "c"]);
+        assert_eq!(remap, HashMap::from([(4, 0), (0, 2), (2, 4)]));
+        // Unchanged or malformed orders leave the tracks alone.
+        assert_eq!(apply_output_order(&mut tracks, &[0, 2, 4]), None);
+        assert_eq!(apply_output_order(&mut tracks, &[2, 2, 0]), None);
+        assert_eq!(apply_output_order(&mut tracks, &[9, 0]), None);
+        assert_eq!(tracks, vec!["e", "hidden1", "a", "hidden3", "c"]);
+    }
 }

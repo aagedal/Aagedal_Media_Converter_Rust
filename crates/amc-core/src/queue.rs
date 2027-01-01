@@ -265,6 +265,9 @@ pub struct QueueItem {
     pub analytics_status: FollowUpStatus,
     pub subtitle_status: FollowUpStatus,
     pub upload_status: FollowUpStatus,
+    /// Per-item preview loop: the trim range, or the whole file when untrimmed. Off by default
+    /// (Swift `VideoItem.loopPlayback`).
+    pub loop_playback: bool,
 }
 
 impl QueueItem {
@@ -315,6 +318,7 @@ impl QueueItem {
             analytics_status: FollowUpStatus::Idle,
             subtitle_status: FollowUpStatus::Idle,
             upload_status: FollowUpStatus::Idle,
+            loop_playback: false,
         }
     }
 

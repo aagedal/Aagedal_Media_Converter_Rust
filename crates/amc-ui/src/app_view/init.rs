@@ -398,6 +398,13 @@ impl ConverterAppView {
                     this.save_settings_safely();
                     cx.notify();
                 }
+                MpvPreviewEvent::WaveformDisplayGainChanged(decibels) => {
+                    this.settings.trim_waveform_display_gain_db = *decibels;
+                    this.save_settings_safely();
+                }
+                MpvPreviewEvent::LoopPlaybackChanged { item_id, loop_playback } => {
+                    this.set_item_loop_playback(*item_id, *loop_playback, cx);
+                }
                 MpvPreviewEvent::ExportGainChanged { item_id, gain_db } => {
                     if let Some(item) = this.find_item_mut(*item_id) {
                         let adj = item.adjustments.get_or_insert_with(MediaAdjustments::default);

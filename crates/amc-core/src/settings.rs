@@ -1208,6 +1208,10 @@ pub struct AppSettings {
     /// Name of the active saved shortcut preset; `None` means the built-in defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_shortcut_preset: Option<String>,
+    /// Display-only waveform enlargement set by the trim timeline's volume line while export
+    /// volume is off, in dB (0…+24; Swift `waveformVisualScale`).
+    #[serde(default)]
+    pub trim_waveform_display_gain_db: f64,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1413,6 +1417,7 @@ impl Default for AppSettings {
             window_x: None,
             window_y: None,
             active_shortcut_preset: None,
+            trim_waveform_display_gain_db: 0.0,
         }
     }
 }
