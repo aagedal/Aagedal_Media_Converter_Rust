@@ -2,7 +2,7 @@ use crate::design;
 use crate::icons::{AmcIcon, icon};
 use crate::mpv_preview::{
     TimecodeDisplayMode, mpv_bgra_frame_to_render_image, png_bytes_to_render_image,
-    render_stereo_audio_meter,
+    render_audio_meter, render_stereo_audio_meter,
 };
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
@@ -11,10 +11,11 @@ use amc_core::{
     PresetOptions, QueueItemId, StitchingTimeline, TimelineEditHistory, TimelineMarker, TrimPlan,
     analyze_conformance, check_stream_copy_compatibility, format_duration, format_timecode,
 };
-use amc_core::merge::StreamCopyEdit;
+use amc_core::merge::{AudioMeterGroup, StreamCopyEdit};
 use amc_media::{
     CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
-    extract_audio_meter_track_with_channels, extract_filmstrip_png,
+    extract_audio_meter_track_for_stream, extract_audio_meter_track_with_channels,
+    extract_filmstrip_png,
     extract_waveform_png_with_scale, probe_file, probe_keyframes,
     run_conformance_merge_with_options, run_merge_reporting,
 };
@@ -444,6 +445,13 @@ pub struct MergeView {
     stream_copy_trims_aligned: bool,
     /// Output names for the open group's clip rows.
     group_output_names: GroupOutputNames,
+    /// Channel count of each audio stream per clip, probed for the source meter.
+    clip_audio_layouts: HashMap<PathBuf, Vec<Option<u32>>>,
+    /// Audio stream (0-based) chosen for preview playback and metering; `None` = the first.
+    meter_stream: Option<usize>,
+    /// Per-stream source meters for clips whose audio isn't a single stereo stream.
+    clip_stream_meters: HashMap<(PathBuf, usize), AudioMeterTrack>,
+    stream_meters_requested: HashSet<(PathBuf, usize)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -574,6 +582,10 @@ impl MergeView {
             keyframe_scan_in_flight: None,
             stream_copy_trims_aligned: false,
             group_output_names: GroupOutputNames::default(),
+            clip_audio_layouts: HashMap::new(),
+            meter_stream: None,
+            clip_stream_meters: HashMap::new(),
+            stream_meters_requested: HashSet::new(),
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -821,6 +833,9 @@ impl MergeView {
         self.clip_audio_meters.retain(|p, _| active_paths.contains(p));
         self.clip_keyframes.retain(|p, _| active_paths.contains(p));
         self.visuals_requested.retain(|p| active_paths.contains(p));
+        self.clip_audio_layouts.retain(|p, _| active_paths.contains(p));
+        self.clip_stream_meters.retain(|(p, _), _| active_paths.contains(p));
+        self.stream_meters_requested.retain(|(p, _)| active_paths.contains(p));
         self.selected_clip_id = self.clips.first().map(|c| c.id);
         self.playhead = 0.0;
         self.loaded_clip_index = None;
@@ -911,6 +926,30 @@ impl MergeView {
                 })
                 .detach();
 
+                // Probe the audio stream layout so the meter can show multi-mono and
+                // multichannel tracks (Swift SourceAudioMeterPanel).
+                if let Some(ffprobe) = self.binaries.ffprobe.clone() {
+                    let path_probe_bg = path.clone();
+                    let path_probe_key = path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let layout = cx
+                            .background_executor()
+                            .spawn(async move {
+                                probe_file(&ffprobe, &path_probe_bg).ok().map(|m| {
+                                    m.audio_streams.iter().map(|a| a.channels).collect::<Vec<_>>()
+                                })
+                            })
+                            .await;
+                        if let Some(layout) = layout {
+                            let _ = this.update(cx, |view, cx| {
+                                view.clip_audio_layouts.insert(path_probe_key, layout);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+
                 // Extract per-clip source stereo dBFS audio meter track for live playback VU meter
                 let ff_meter = ffmpeg.clone();
                 let path_meter_bg = path.clone();
@@ -938,6 +977,256 @@ impl MergeView {
                 .detach();
             }
         }
+    }
+
+    /// What the source meter shows for `path`: `None` for a single stereo (or unknown)
+    /// stream, which the stereo meter covers; otherwise the streams' meter groups and the
+    /// selected stream.
+    fn meter_layout_for(&self, path: &Path) -> Option<(Vec<AudioMeterGroup>, usize)> {
+        let layout = self.clip_audio_layouts.get(path)?;
+        if layout.len() <= 1 && layout.first().copied().flatten().unwrap_or(2) <= 2 {
+            return None;
+        }
+        let stream = self.meter_stream.filter(|&s| s < layout.len()).unwrap_or(0);
+        Some((AudioMeterGroup::groups(layout), stream))
+    }
+
+    /// The streams (index, channels) the meter needs for `path` right now.
+    fn metered_streams_for(&self, path: &Path) -> Vec<(usize, u32)> {
+        let Some((groups, stream)) = self.meter_layout_for(path) else {
+            return Vec::new();
+        };
+        let layout = &self.clip_audio_layouts[path];
+        let channels = |t: usize| layout.get(t).copied().flatten().unwrap_or(2).clamp(1, 8);
+        match groups.iter().find(|g| g.tracks.contains(&stream)) {
+            Some(g) if g.is_multi_mono() => g.tracks.iter().map(|&t| (t, 1)).collect(),
+            _ => vec![(stream, channels(stream))],
+        }
+    }
+
+    /// mpv's 1-based audio track for `path` given the chosen stream, or `None` (automatic)
+    /// when the clip doesn't have it.
+    fn preview_audio_track_for(&self, path: &Path) -> Option<usize> {
+        let stream = self.meter_stream?;
+        let count = self.clip_audio_layouts.get(path)?.len();
+        (stream < count).then_some(stream + 1)
+    }
+
+    /// Extracts the meters the clip under the playhead needs, one stream after another so a
+    /// card with eight mono tracks doesn't start eight decoders at once.
+    fn ensure_stream_meters(&mut self, cx: &mut Context<Self>) {
+        if !self.show_audio_meter {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            return;
+        };
+        let Some(loc) = StitchingTimeline::location_at(&self.clips, self.playhead) else {
+            return;
+        };
+        let Some(path) = self.clips.get(loc.clip_index).map(|c| c.path.clone()) else {
+            return;
+        };
+        let needed: Vec<(usize, u32)> = self
+            .metered_streams_for(&path)
+            .into_iter()
+            .filter(|&(t, _)| self.stream_meters_requested.insert((path.clone(), t)))
+            .collect();
+        if needed.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for (stream, channels) in needed {
+                let ff = ffmpeg.clone();
+                let p = path.clone();
+                let meter = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_audio_meter_track_for_stream(&ff, &p, Some(stream), Some(channels), 30).ok()
+                    })
+                    .await;
+                let Some(meter) = meter else {
+                    continue;
+                };
+                let key = (path.clone(), stream);
+                if this
+                    .update(cx, |view, cx| {
+                        view.clip_stream_meters.insert(key, meter);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Chooses the audio stream to preview and meter (a meter group or a mono bar).
+    fn select_meter_stream(&mut self, stream: usize, cx: &mut Context<Self>) {
+        self.meter_stream = Some(stream);
+        let track = self
+            .loaded_clip_path
+            .as_deref()
+            .and_then(|p| self.preview_audio_track_for(p));
+        if let Some(player) = &self.player
+            && let Ok(p) = player.lock()
+        {
+            let _ = p.set_audio_track(track);
+        }
+        cx.notify();
+    }
+
+    /// The source meter for clips with several audio streams or more than two channels:
+    /// mono tracks side by side (click one to hear it) or every channel of the chosen
+    /// stream, with a picker for the other streams. `None` leaves it to the stereo meter.
+    fn render_stream_meter(
+        &self,
+        path: &Path,
+        source_time: f64,
+        mono_font: SharedString,
+        border: Hsla,
+        muted: Hsla,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let (groups, stream) = self.meter_layout_for(path)?;
+        let groups = groups.as_slice();
+        let layout = self.clip_audio_layouts.get(path).cloned().unwrap_or_default();
+        let sample_for = |t: usize| {
+            self.clip_stream_meters
+                .get(&(path.to_path_buf(), t))
+                .and_then(|m| m.sample_at(source_time))
+        };
+        let selected_group = groups.iter().find(|g| g.tracks.contains(&stream));
+        let multi_mono = selected_group.filter(|g| g.is_multi_mono());
+        let meter: AnyElement = match multi_mono {
+            Some(group) => div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(design::radius::SM)
+                .bg(design::surface::WELL)
+                .border(design::HAIRLINE)
+                .border_color(design::ring::SUBTLE)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(group.tracks.iter().map(|&t| {
+                    let sample = sample_for(t).unwrap_or_default();
+                    let peak = sample.peak_db(0);
+                    let frac = amc_core::db_to_meter_fraction(peak);
+                    let fill = if peak >= -1.0 {
+                        rgb(0xef4444)
+                    } else if peak >= -9.0 {
+                        rgb(0xf59e0b)
+                    } else {
+                        rgb(0x22c55e)
+                    };
+                    let active = t == stream;
+                    div()
+                        .id(SharedString::from(format!("mono-meter-{t}")))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .tooltip(design::tooltip(format!("Listen to track {}", t + 1)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_meter_stream(t, cx)))
+                        .child(
+                            div()
+                                .w(px(18.0))
+                                .text_xs()
+                                .font_family(mono_font.clone())
+                                .text_color(if active { Hsla::from(rgb(0x93c5fd)) } else { muted })
+                                .child(format!("{}", t + 1)),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .h(px(5.0))
+                                .rounded(px(3.0))
+                                .overflow_hidden()
+                                .bg(design::surface::CANVAS)
+                                .border(design::HAIRLINE)
+                                .border_color(if active { design::ring::SELECTED } else { design::ring::SUBTLE })
+                                .when(frac > 0.005, |el| {
+                                    el.child(div().absolute().left_0().top_0().bottom_0().w(relative(frac)).bg(fill))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .text_right()
+                                .text_xs()
+                                .font_family(mono_font.clone())
+                                .text_color(muted)
+                                .child(if peak <= METER_FLOOR_DB + 0.5 {
+                                    "-∞".to_string()
+                                } else {
+                                    format!("{peak:+.1}")
+                                }),
+                        )
+                }))
+                .into_any_element(),
+            None => {
+                let channels = layout.get(stream).copied().flatten().unwrap_or(2).clamp(1, 8) as usize;
+                let sample = sample_for(stream).unwrap_or_default();
+                let holds = sample.channel_peak_db;
+                render_audio_meter(sample, channels, &holds, mono_font.clone(), border, muted)
+            }
+        };
+        let total_channels = layout.get(stream).copied().flatten().unwrap_or(0);
+        let caption = if multi_mono.is_some() {
+            Some(format!("Preview: track {} · click a mono meter to listen to it", stream + 1))
+        } else if total_channels > 8 {
+            Some(format!("Channels 1–8 of {total_channels}"))
+        } else {
+            None
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(meter)
+            .when_some(caption, |el, text| {
+                el.child(div().text_xs().text_color(muted).child(text))
+            })
+            .when(groups.len() > 1, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child("Track:"))
+                        .children(groups.iter().map(|g| {
+                            let id = g.id();
+                            let active = g.tracks.contains(&stream);
+                            let label = if g.is_multi_mono() {
+                                format!("Mono tracks ({})", g.tracks.len())
+                            } else {
+                                match layout.get(id).copied().flatten() {
+                                    Some(ch) => format!("Track {} · {ch} ch", id + 1),
+                                    None => format!("Track {}", id + 1),
+                                }
+                            };
+                            let btn = Button::new(SharedString::from(format!("meter-group-{id}")))
+                                .xsmall()
+                                .label(label)
+                                .tooltip("Audio track for preview playback and metering");
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if !active {
+                                    this.select_meter_stream(id, cx);
+                                }
+                            }))
+                        })),
+                )
+            })
+            .into_any_element()
+            .into()
     }
 
     fn cycle_waveform_gain_scale(&mut self, cx: &mut Context<Self>) {
@@ -1611,6 +1900,9 @@ impl MergeView {
                 self.pending_seek_source_time = Some(loc.source_time);
                 let _ = p.load_file_at(&clip_path, Some(loc.source_time));
                 let _ = p.set_paused(true);
+                if self.meter_stream.is_some() {
+                    let _ = p.set_audio_track(self.preview_audio_track_for(&clip_path));
+                }
             } else {
                 self.pending_seek_source_time = None;
                 let _ = p.seek_absolute(loc.source_time);
@@ -3044,6 +3336,7 @@ fn nearest_merge_fps(fps: f64) -> u32 {
 impl Render for MergeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_stream_copy_keyframes(cx);
+        self.ensure_stream_meters(cx);
         if let Some(probe) = self.group_lock_probe.clone() {
             let locked = probe(cx);
             if locked && !self.group_locked && self.is_playing {
@@ -4170,6 +4463,21 @@ impl Render for MergeView {
                                     // Live Source Audio Meter panel (Swift SourceAudioMeterPanel parity)
                                     .when(self.show_audio_meter, |el| {
                                         let active_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
+                                        // Several streams or more than two channels: per-stream meter.
+                                        let stream_meter = active_loc.as_ref().and_then(|loc| {
+                                            let clip = self.clips.get(loc.clip_index)?;
+                                            self.render_stream_meter(
+                                                &clip.path,
+                                                loc.source_time,
+                                                theme_mono.clone(),
+                                                theme_border,
+                                                theme_muted,
+                                                cx,
+                                            )
+                                        });
+                                        if let Some(meter) = stream_meter {
+                                            return el.child(meter);
+                                        }
                                         let sample = active_loc
                                             .and_then(|loc| {
                                                 let clip = self.clips.get(loc.clip_index)?;

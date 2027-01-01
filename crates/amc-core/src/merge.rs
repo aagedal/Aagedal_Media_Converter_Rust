@@ -2492,10 +2492,59 @@ impl MergePlan {
     }
 }
 
+/// Audio streams as the timeline's source meter shows them (Swift `SourceAudioMeterGroup`):
+/// every mono stream together in one multi-mono group, placed at the first mono stream,
+/// and each other stream on its own. `tracks` are 0-based audio stream indices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioMeterGroup {
+    pub tracks: Vec<usize>,
+}
+
+impl AudioMeterGroup {
+    pub fn id(&self) -> usize {
+        self.tracks[0]
+    }
+
+    pub fn is_multi_mono(&self) -> bool {
+        self.tracks.len() > 1
+    }
+
+    /// Groups streams by their channel counts (`None` when unknown).
+    pub fn groups(channel_counts: &[Option<u32>]) -> Vec<Self> {
+        let mono: Vec<usize> = (0..channel_counts.len())
+            .filter(|&i| channel_counts[i] == Some(1))
+            .collect();
+        (0..channel_counts.len())
+            .filter_map(|i| {
+                if channel_counts[i] == Some(1) {
+                    (mono.first() == Some(&i)).then(|| Self { tracks: mono.clone() })
+                } else {
+                    Some(Self { tracks: vec![i] })
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn audio_meter_groups_gather_mono_streams_at_the_first_one() {
+        let groups = AudioMeterGroup::groups(&[Some(2), Some(1), Some(1), Some(6), Some(1), None]);
+        let tracks: Vec<Vec<usize>> = groups.iter().map(|g| g.tracks.clone()).collect();
+        assert_eq!(tracks, vec![vec![0], vec![1, 2, 4], vec![3], vec![5]]);
+        assert!(groups[1].is_multi_mono());
+        assert_eq!(groups[1].id(), 1);
+        assert!(!groups[0].is_multi_mono());
+
+        // A single mono stream is an ordinary one-track group.
+        let single = AudioMeterGroup::groups(&[Some(1), Some(2)]);
+        assert!(!single[0].is_multi_mono());
+        assert!(AudioMeterGroup::groups(&[]).is_empty());
+    }
 
     fn sample_clip(name: &str, dur: f64) -> MergeClip {
         MergeClip {
