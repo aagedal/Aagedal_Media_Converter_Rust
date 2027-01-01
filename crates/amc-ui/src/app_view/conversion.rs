@@ -263,6 +263,35 @@ impl ConverterAppView {
     }
 
     pub(super) fn open_watch_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        self.pick_watch_folder(false, cx);
+    }
+
+    /// Swift Watch Mode toggle (toolbar eye, ⌥W): turns watch mode on or off in one step.
+    /// With no usable watch folder it asks for one first, then starts watching.
+    pub(super) fn toggle_watch_mode_or_pick_folder(&mut self, cx: &mut Context<Self>) {
+        let has_folder = self
+            .settings
+            .watch_folder_path
+            .as_ref()
+            .is_some_and(|dir| dir.is_dir());
+        if self.settings.watch_folder_enabled || has_folder {
+            let was_enabled = self.settings.watch_folder_enabled;
+            self.toggle_watch_folder(cx);
+            if self.settings.watch_folder_enabled != was_enabled {
+                self.status_notice = Some(match &self.settings.watch_folder_path {
+                    Some(dir) if self.settings.watch_folder_enabled => {
+                        format!("Watching {}", dir.display())
+                    }
+                    _ => "Watch Mode off".to_string(),
+                });
+                cx.notify();
+            }
+        } else {
+            self.pick_watch_folder(true, cx);
+        }
+    }
+
+    fn pick_watch_folder(&mut self, enable_after: bool, cx: &mut Context<Self>) {
         let current = self.settings.watch_folder_path.clone();
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -280,6 +309,13 @@ impl ConverterAppView {
 
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
+                    if enable_after {
+                        // `toggle_watch_folder` seeds the scanner, saves and starts watching.
+                        view.settings.watch_folder_path = Some(dir);
+                        view.settings.watch_folder_enabled = false;
+                        view.toggle_watch_folder(cx);
+                        return;
+                    }
                     if let Ok(mut guard) = view.watch_scanner.lock() {
                         let opts = WatchPollOptions {
                             include_subfolders: view.settings.watch_folder_include_subfolders,
@@ -1168,6 +1204,9 @@ impl ConverterAppView {
         self.pending_auto_clear_done = false;
         self.pending_quit_after_followups = false;
         self.is_converting = true;
+        // The preset is locked while encoding (Swift `.disabled(isConverting)`).
+        self.show_preset_drawer = false;
+        self.show_preset_quick_select = false;
         self.batch_started_at = Some(std::time::Instant::now());
         self.batch_start_progress =
             QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0;

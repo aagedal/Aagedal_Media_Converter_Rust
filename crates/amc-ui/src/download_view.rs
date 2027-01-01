@@ -471,6 +471,28 @@ impl DownloadView {
         self.cancel_job(id, cx);
     }
 
+    /// Flips "auto-encode after download" on a running or scheduled job (Swift ⌘E on a
+    /// pending download row). Returns the new value, or `None` when no pending job matches.
+    pub fn toggle_job_auto_encode(&mut self, id: Uuid, cx: &mut Context<Self>) -> Option<bool> {
+        if let Some(item) = self.scheduled.items.iter_mut().find(|i| i.id == id) {
+            item.options.auto_encode = !item.options.auto_encode;
+            let on = item.options.auto_encode;
+            if self.scheduled_storage_warning.is_none() {
+                let _ = self.scheduled.save_default();
+            }
+            cx.notify();
+            return Some(on);
+        }
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.status == DownloadStatus::Running)?;
+        job.options.auto_encode = !job.options.auto_encode;
+        let on = job.options.auto_encode;
+        cx.notify();
+        Some(on)
+    }
+
     fn emit_settings(&self, cx: &mut Context<Self>) {
         cx.emit(DownloadEvent::SettingsChanged {
             quality: self.quality,

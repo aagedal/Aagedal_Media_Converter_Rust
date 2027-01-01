@@ -434,8 +434,51 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    /// Swift `RandomTips.randomTip(excluding:)` (⌃R): shows a different, random tip.
+    pub(super) fn show_random_tip(&mut self, cx: &mut Context<Self>) {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let seed = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        self.tip_index = random_tip_index(self.tip_index, WORKFLOW_TIPS.len(), seed);
+        cx.notify();
+    }
+
+    /// Opens (or leaves) the Capture page, like the toolbar capture button (Swift ⌘⇧C).
+    pub(super) fn open_capture_page(&mut self, cx: &mut Context<Self>) {
+        self.show_tools_menu = false;
+        if self.active_page == ActivePage::Capture {
+            self.active_page = ActivePage::Queue;
+        } else {
+            self.close_active_sheet_if_open(cx);
+            let bins = self.binaries.clone();
+            let cap_cfg = self.settings.capture.clone();
+            self.capture_view.update(cx, |cv, cx| {
+                cv.sync_config(bins, cap_cfg, cx);
+                cv.refresh_devices(cx);
+            });
+            self.active_page = ActivePage::Capture;
+        }
+        cx.notify();
+    }
+
+    /// Clips the queue keyboard commands act on (Swift `selection`): the multi-selection
+    /// when two or more clips are selected (as the batch bar shows), otherwise the primary
+    /// selected clip, if any.
+    pub(super) fn selected_queue_item_ids(&self) -> Vec<QueueItemId> {
+        if self.selected_item_ids.len() >= 2 {
+            self.selected_item_ids.iter().copied().collect()
+        } else {
+            self.selected_item_id.into_iter().collect()
+        }
+    }
+
     pub(super) fn batch_toggle_mute_selected(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<QueueItemId> = self.selected_item_ids.iter().copied().collect();
+        let ids = self.selected_queue_item_ids();
+        if ids.len() == 1 {
+            self.toggle_mute_for_item(ids[0], cx);
+            return;
+        }
         if ids.is_empty() {
             return;
         }
@@ -463,6 +506,7 @@ impl ConverterAppView {
             if next_muted { "Muted" } else { "Unmuted" },
             ids.len()
         ));
+        self.persist_last_session();
         cx.notify();
     }
 
@@ -490,11 +534,13 @@ impl ConverterAppView {
 
     pub(super) fn batch_reset_selected(&mut self, cx: &mut Context<Self>) {
         let clear_edits = self.settings.reset_clears_edits;
-        let ids: Vec<QueueItemId> = self.selected_item_ids.iter().copied().collect();
+        let ids = self.selected_queue_item_ids();
         let mut reset_count = 0usize;
         for id in ids {
+            // Swift `handleFileReset` leaves waiting and converting clips alone, so the
+            // clear-edits policy never wipes the trim/crop of a clip that hasn't run yet.
             if let Some(item) = self.find_item_mut(id)
-                && item.status != ConversionStatus::Converting
+                && item.status.is_terminal()
             {
                 Self::reset_item_with_policy(item, clear_edits);
                 reset_count += 1;
@@ -502,8 +548,134 @@ impl ConverterAppView {
         }
         if reset_count > 0 {
             self.status_notice = Some(format!("Reset {reset_count} selected clip(s)."));
+            self.persist_last_session();
             cx.notify();
         }
+    }
+
+    /// Swift `handleToggleUploadShortcut` (⌘U): flips upload on the selected clips; turning
+    /// it off also clears source-file upload. Does nothing until upload is configured.
+    pub(super) fn toggle_upload_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_queue_item_ids();
+        if ids.is_empty() || !self.upload_configured_or_notice(cx) {
+            return;
+        }
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                item.auto_upload = !item.auto_upload;
+                if !item.auto_upload {
+                    item.upload_source_file = false;
+                }
+            }
+        }
+        self.notice_for_selection_toggle("Upload", &ids, |i| i.auto_upload);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift `handleToggleSourceUploadShortcut` (⌘⌥U): flips source-file upload on the
+    /// selected clips; turning it on also turns upload on.
+    pub(super) fn toggle_source_upload_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_queue_item_ids();
+        if ids.is_empty() || !self.upload_configured_or_notice(cx) {
+            return;
+        }
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                item.upload_source_file = !item.upload_source_file;
+                if item.upload_source_file {
+                    item.auto_upload = true;
+                }
+            }
+        }
+        self.notice_for_selection_toggle("Source file upload", &ids, |i| i.upload_source_file);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift `handleToggleSubtitlesShortcut` (⌘⌥T): flips post-encode transcription.
+    pub(super) fn toggle_transcription_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_queue_item_ids();
+        if ids.is_empty() {
+            return;
+        }
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                item.auto_transcribe = !item.auto_transcribe;
+            }
+        }
+        self.notice_for_selection_toggle("Transcription", &ids, |i| i.auto_transcribe);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift `handleToggleAutoEncodeShortcut` (⌘E): flips auto-encode-after-download on the
+    /// selected clips that are still downloading or scheduled.
+    pub(super) fn toggle_auto_encode_selected(&mut self, cx: &mut Context<Self>) {
+        let job_ids: Vec<uuid::Uuid> = self
+            .selected_queue_item_ids()
+            .into_iter()
+            .filter_map(|id| self.find_item(id))
+            .filter(|i| i.is_downloading())
+            .filter_map(|i| i.download.as_ref().map(|d| d.job_id))
+            .collect();
+        if job_ids.is_empty() {
+            return;
+        }
+        let mut states = Vec::new();
+        for job_id in job_ids {
+            if let Some(on) = self
+                .download_view
+                .update(cx, |dv, cx| dv.toggle_job_auto_encode(job_id, cx))
+            {
+                states.push(on);
+            }
+        }
+        if let Some(&first) = states.first() {
+            self.status_notice = Some(if states.len() == 1 {
+                format!("Auto-encode {} for this download.", if first { "on" } else { "off" })
+            } else {
+                format!("Toggled auto-encode for {} downloads.", states.len())
+            });
+            cx.notify();
+        }
+    }
+
+    /// Swift `onDeselectAll` (⌥D): clears the queue selection.
+    pub(super) fn deselect_all_queue_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_item_ids.clear();
+        self.selected_item_id = None;
+        self.selected_group_id = None;
+        self.inline_comment_item_id = None;
+        self.clear_inspector_inputs(window, cx);
+        cx.notify();
+    }
+
+    fn upload_configured_or_notice(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.rclone.is_ready() && self.binaries.rclone.is_some() {
+            return true;
+        }
+        self.status_notice =
+            Some("Upload isn't configured. Set it up in Settings › Upload.".to_string());
+        cx.notify();
+        false
+    }
+
+    fn notice_for_selection_toggle(
+        &mut self,
+        what: &str,
+        ids: &[QueueItemId],
+        flag: impl Fn(&QueueItem) -> bool,
+    ) {
+        let on = ids
+            .iter()
+            .filter(|id| self.find_item(**id).is_some_and(&flag))
+            .count();
+        self.status_notice = Some(if ids.len() == 1 {
+            format!("{what} {}.", if on == 1 { "on" } else { "off" })
+        } else {
+            format!("{what} on for {on} of {} selected clips.", ids.len())
+        });
     }
 
     pub fn enqueue_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -861,6 +1033,79 @@ impl ConverterAppView {
             }
         })
         .detach();
+    }
+
+    /// Removes the selected clips (or asks before deleting the selected group). Returns
+    /// whether anything was handled (Swift `removeSelected`, ⌫ / ⌘⌫).
+    pub(super) fn remove_selected_from_queue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.selected_item_ids.len() > 1 {
+            self.batch_remove_selected(window, cx);
+            return true;
+        } else if let Some(gid) = self.selected_group_id {
+            self.confirm_action = Some(ConfirmAction::DeleteGroup(gid));
+            cx.notify();
+            return true;
+        } else if let Some(sel_id) = self.selected_item_id {
+            if let Some(pos) = self.items.iter().position(|i| i.id == sel_id)
+                && self.items[pos].status != ConversionStatus::Converting
+            {
+                self.push_queue_undo_snapshot();
+                let removed = self.items.remove(pos);
+                if let Some(dl) = removed.download {
+                    self.download_view
+                        .update(cx, |dv, cx| dv.cancel_job_or_scheduled(dl.job_id, cx));
+                }
+                self.thumbnails.remove(&sel_id);
+                self.selected_item_ids.remove(&sel_id);
+                if self.inline_comment_item_id == Some(sel_id) {
+                    self.inline_comment_item_id = None;
+                    self.inline_rename_item_id = None;
+                    self.inline_rename_group_id = None;
+                    self.context_menu = None;
+                    self.confirm_action = None;
+                    self.tc_sheet_error = None;
+                }
+                self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                let next_id = self
+                    .items
+                    .get(pos)
+                    .or_else(|| self.items.last())
+                    .map(|i| i.id);
+                if let Some(nid) = next_id {
+                    self.selected_item_ids.insert(nid);
+                    self.select_item(nid, window, cx);
+                } else {
+                    self.selected_item_id = None;
+                    self.clear_inspector_inputs(window, cx);
+                }
+                self.persist_last_session();
+                cx.notify();
+                return true;
+            } else if let Some(g_idx) = self
+                .groups
+                .iter()
+                .position(|g| g.items.iter().any(|c| c.id == sel_id))
+                && self.groups[g_idx].effective_status() != ConversionStatus::Converting
+            {
+                self.push_queue_undo_snapshot();
+                self.groups[g_idx].items.retain(|c| c.id != sel_id);
+                self.thumbnails.remove(&sel_id);
+                self.selected_item_ids.remove(&sel_id);
+                self.selected_item_id = None;
+                if self.mpv_preview.read(cx).active_item_id() == Some(sel_id) {
+                    self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                }
+                self.clear_inspector_inputs(window, cx);
+                self.persist_last_session();
+                cx.notify();
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn batch_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1440,6 +1685,65 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    /// New Encoding Group (Swift `.createEncodingGroup` without item IDs, ⌘N): appends an
+    /// empty group with the default group preset / merge / sequential-naming settings,
+    /// selects it and shows the "New group created" toast with a "Scroll to group" action.
+    pub(super) fn create_empty_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut grp = EncodingGroup::new("New Group", Vec::new());
+        grp.preset = self.settings.default_group_preset;
+        grp.concat_enabled = self.settings.default_group_merge;
+        grp.sequential_naming_enabled =
+            self.settings.default_group_sequential_naming && !grp.concat_enabled;
+        let gid = grp.id;
+        let name = grp.name.clone();
+        if !self.is_converting {
+            self.push_queue_undo_snapshot();
+        }
+        self.groups.push(grp);
+        self.selected_item_ids.clear();
+        self.inline_comment_item_id = None;
+        self.select_group(gid, window, cx);
+        self.show_group_created_toast(gid, name, cx);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Shows the bottom-right "New group created" toast; it dismisses itself after 5 s
+    /// like Swift's `GroupCreatedOverlay`.
+    pub(super) fn show_group_created_toast(
+        &mut self,
+        gid: EncodingGroupId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.group_created_toast = Some((gid, name));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.group_created_toast.as_ref().is_some_and(|(id, _)| *id == gid) {
+                    view.group_created_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Scrolls `queue-scroll-pane` so the card of group `gid` is visible.
+    pub(super) fn scroll_queue_to_group(&self, gid: EncodingGroupId) {
+        let mut child_idx = usize::from(self.selected_item_ids.len() >= 2);
+        for g in &self.groups {
+            if self.queue_filter.matches(g.effective_status()) && self.group_matches_queue_search(g)
+            {
+                if g.id == gid {
+                    self.queue_scroll_handle.scroll_to_item(child_idx);
+                    return;
+                }
+                child_idx += 1;
+            }
+        }
+    }
+
     pub(super) fn create_group_from_queue_or_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_converting {
             return;
@@ -1471,7 +1775,7 @@ impl ConverterAppView {
             let gid = grp.id;
             self.groups.push(grp);
             self.select_group(gid, window, cx);
-            self.group_created_toast = Some((gid, name.clone()));
+            self.show_group_created_toast(gid, name.clone(), cx);
             self.persist_last_session();
             self.status_notice = Some(format!(
                 "Created encoding group \"{name}\" from {waiting_count} waiting clip(s)."
@@ -1831,6 +2135,16 @@ impl ConverterAppView {
     }
 
     pub(super) fn select_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
+        // Swift disables the toolbar preset picker while encoding
+        // (`ConversionToolbarView` `.disabled(isConverting)`); block every entry point here.
+        if self.is_converting {
+            if preset != self.selected_preset {
+                self.status_notice =
+                    Some("The preset can't be changed while encoding.".to_string());
+                cx.notify();
+            }
+            return;
+        }
         let prev = self.selected_preset;
         self.selected_preset = preset;
         self.settings.default_preset = preset;
@@ -2210,4 +2524,13 @@ impl ConverterAppView {
         cx.notify();
     }
 
+}
+
+/// Picks a tip index other than `current` from `seed` (Swift `randomTip(excluding:)`).
+pub(super) fn random_tip_index(current: usize, len: usize, seed: u64) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let offset = 1 + (seed % (len as u64 - 1)) as usize;
+    (current % len + offset) % len
 }

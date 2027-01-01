@@ -84,13 +84,15 @@ impl ConverterAppView {
                             AmcIcon::Layers,
                             rgb(0x60a5fa),
                             tr(lang, UiKey::ActionNewGroup).into(),
-                            "",
+                            &self
+                                .settings
+                                .shortcuts
+                                .binding_for(ShortcutCommand::NewEncodingGroup)
+                                .display_label(),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.show_tools_menu = false;
-                            if !this.is_converting {
-                                this.create_group_from_queue_or_picker(window, cx);
-                            }
+                            this.create_empty_group(window, cx);
                             cx.notify();
                         })),
                     )

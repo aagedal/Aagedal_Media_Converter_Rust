@@ -1622,22 +1622,59 @@ impl Render for ConverterAppView {
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
-                                    .child(
+                                    .child({
+                                        // Swift `ConversionToolbarView` Watch Mode toggle: click turns
+                                        // watching on/off (asking for a folder if none is set);
+                                        // right-click opens the watch folder drawer.
+                                        let watch_sc = self
+                                            .settings
+                                            .shortcuts
+                                            .binding_for(ShortcutCommand::ToggleWatchFolder)
+                                            .display_label();
+                                        let watch_tip = match self
+                                            .settings
+                                            .watch_folder_path
+                                            .as_ref()
+                                            .filter(|dir| dir.is_dir())
+                                        {
+                                            None if !watch_active => {
+                                                "Select a watch folder to enable Watch Mode".to_string()
+                                            }
+                                            Some(dir) if !watch_active => {
+                                                format!("Start watching {}", dir.display())
+                                            }
+                                            Some(dir) => format!("Stop watching {}", dir.display()),
+                                            None => "Stop watching".to_string(),
+                                        };
                                         capsule_btn(
                                             "watch-drawer-toggle",
                                             self.show_watch_drawer || watch_active,
                                         )
-                                        .tooltip(design::tooltip(tr(
-                                            self.settings.app_language,
-                                            UiKey::ActionWatchFolder,
+                                        .tooltip(design::tooltip(format!(
+                                            "{watch_tip} ({watch_sc}) · Right-click for watch folder options"
                                         )))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_tools_menu = false;
-                                            this.show_watch_drawer = !this.show_watch_drawer;
-                                            cx.notify();
+                                            this.toggle_watch_mode_or_pick_folder(cx);
                                         }))
-                                        .child(icon(AmcIcon::EyeFill, 16.0, rgb(0xfacc15))),
-                                    )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.show_tools_menu = false;
+                                                this.show_watch_drawer = !this.show_watch_drawer;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon(
+                                            if watch_active {
+                                                AmcIcon::EyeFill
+                                            } else {
+                                                AmcIcon::Eye
+                                            },
+                                            16.0,
+                                            rgb(0xfacc15),
+                                        ))
+                                    })
                                     .child(
                                         capsule_btn(
                                             "capture-toggle",
@@ -1815,26 +1852,45 @@ impl Render for ConverterAppView {
                                         design::ring::DEFAULT
                                     })
                                     .shadow(design::shadow::card())
-                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
-                                    .cursor_pointer()
+                                    // Swift `ConversionToolbarView`: the preset picker is disabled while encoding.
+                                    .when(!self.is_converting, |el| {
+                                        el.hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .tooltip(design::tooltip(format!(
-                                        "{} (Ctrl/Cmd+P)",
-                                        tr(self.settings.app_language, UiKey::ActionPresets)
-                                    )))
+                                    .tooltip(design::tooltip(if self.is_converting {
+                                        "The preset can't be changed while encoding".to_string()
+                                    } else {
+                                        format!(
+                                            "{} ({})",
+                                            tr(self.settings.app_language, UiKey::ActionPresets),
+                                            self.settings
+                                                .shortcuts
+                                                .binding_for(ShortcutCommand::TogglePresetQuickSelect)
+                                                .display_label()
+                                        )
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_tools_menu = false;
-                                        this.show_preset_drawer = !this.show_preset_drawer;
+                                        if this.is_converting {
+                                            this.show_preset_drawer = false;
+                                        } else {
+                                            this.show_preset_drawer = !this.show_preset_drawer;
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme_fg)
+                                            .text_color(if self.is_converting {
+                                                theme_muted
+                                            } else {
+                                                theme_fg
+                                            })
                                             .truncate()
                                             .child(preset_label.clone()),
                                     )
@@ -1869,8 +1925,12 @@ impl Render for ConverterAppView {
                                     .items_center()
                                     .justify_center()
                                     .tooltip(design::tooltip(format!(
-                                        "{} (Ctrl/Cmd+,)",
-                                        tr(self.settings.app_language, UiKey::NavSettings)
+                                        "{} ({})",
+                                        tr(self.settings.app_language, UiKey::NavSettings),
+                                        self.settings
+                                            .shortcuts
+                                            .binding_for(ShortcutCommand::ToggleSettings)
+                                            .display_label()
                                     )))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_tools_menu = false;
@@ -2221,8 +2281,11 @@ impl Render for ConverterAppView {
                                                         .text_xs()
                                                         .text_color(theme_muted)
                                                         .child(
-                                                            WORKFLOW_TIPS[self.tip_index
-                                                                % WORKFLOW_TIPS.len()],
+                                                            amc_core::shortcuts::expand_shortcut_placeholders(
+                                                                WORKFLOW_TIPS[self.tip_index
+                                                                    % WORKFLOW_TIPS.len()],
+                                                                &self.settings.shortcuts,
+                                                            ),
                                                         ),
                                                 )
                                                 .child(
@@ -2234,11 +2297,15 @@ impl Render for ConverterAppView {
                                                         .hover(|s| s.text_color(theme_muted))
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.tip_index = (this.tip_index + 1)
-                                                                % WORKFLOW_TIPS.len();
-                                                            cx.notify();
+                                                            this.show_random_tip(cx);
                                                         }))
-                                                        .child("Control + R to load a new random tip"),
+                                                        .child(format!(
+                                                            "{} to load a new random tip",
+                                                            self.settings
+                                                                .shortcuts
+                                                                .binding_for(ShortcutCommand::NextTip)
+                                                                .display_label()
+                                                        )),
                                                 )
                                                 .when_some(
                                                     self.last_session
@@ -3054,7 +3121,7 @@ impl Render for ConverterAppView {
                 )
             })
             // Floating Group Created Toast (Swift VideoFileListView GroupCreatedOverlay)
-            .when_some(self.group_created_toast.clone(), |el, (gid, gname)| {
+            .when_some(self.group_created_toast.clone(), |el, (gid, _gname)| {
                 el.child(
                     div()
                         .absolute()
@@ -3070,20 +3137,23 @@ impl Render for ConverterAppView {
                         .flex()
                         .items_center()
                         .gap_2()
+                        .child(icon(AmcIcon::Layers, 14.0, rgb(0x60a5fa)))
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(0x93c5fd))
-                                .child(format!("Group \"{gname}\" created")),
+                                .child("New group created"),
                         )
                         .child(
                             Button::new("grp-toast-show")
-                                .outline()
+                                .primary()
                                 .xsmall()
-                                .label("Select")
+                                .label("Scroll to group")
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.selected_item_ids.clear();
                                     this.select_group(gid, window, cx);
+                                    this.scroll_queue_to_group(gid);
                                     this.group_created_toast = None;
                                     cx.notify();
                                 })),

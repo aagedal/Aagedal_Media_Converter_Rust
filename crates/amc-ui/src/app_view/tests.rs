@@ -100,3 +100,15 @@ fn reorders_single_and_multi_selected_queue_items_safely() {
     ));
     assert_eq!(block, vec!["a", "b", "c", "d"]);
 }
+
+#[::core::prelude::v1::test]
+fn random_tip_index_never_repeats_the_current_tip() {
+    for current in 0..5 {
+        for seed in 0..50u64 {
+            let next = queue::random_tip_index(current, 5, seed);
+            assert!(next < 5);
+            assert_ne!(next, current);
+        }
+    }
+    assert_eq!(queue::random_tip_index(0, 1, 7), 0);
+}
