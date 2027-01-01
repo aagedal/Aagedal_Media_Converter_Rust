@@ -8,6 +8,7 @@ pub mod fullscreen_player;
 pub mod group_card;
 pub mod history_view;
 pub mod icons;
+mod launcher_entry;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_metal;
 pub mod merge_view;

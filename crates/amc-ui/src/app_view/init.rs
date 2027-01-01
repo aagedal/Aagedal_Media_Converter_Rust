@@ -1841,6 +1841,7 @@ impl ConverterAppView {
             item_analytics_cancel_flags: HashMap::new(),
             merge_clips_enabled: false,
             recursive_prompt: None,
+            launcher_progress: crate::launcher_entry::LauncherProgress::new(),
         };
 
         view.start_watch_folder_loop(cx);

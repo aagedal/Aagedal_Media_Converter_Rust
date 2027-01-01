@@ -442,6 +442,8 @@ pub struct ConverterAppView {
     merge_clips_enabled: bool,
     /// Open recursive encoding generations prompt (Swift row button).
     recursive_prompt: Option<sheets::RecursiveEncodingPrompt>,
+    /// Conversion progress on the launcher icon (Swift Dock tile progress).
+    launcher_progress: crate::launcher_entry::LauncherProgress,
 }
 
 impl Drop for ConverterAppView {
