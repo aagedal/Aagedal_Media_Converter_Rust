@@ -3,7 +3,7 @@ use amc_core::{
     AudioPeakReport, AudioPhaseReport, AudioTruePeakResult, BitrateAnalysisReport, LoudnessConfig,
     LoudnessMeasurement, QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
     downsample_quality_frames, escape_ffmpeg_filter_path, parse_audio_peak_output,
-    parse_audio_phase_output, parse_ebur128_timeline_stderr,
+    parse_audio_phase_output, parse_astats_level_log, parse_ebur128_timeline_stderr,
     parse_loudnorm_json, parse_psnr_details_stderr, parse_psnr_stats_file,
     parse_silencedetect_stderr,
     parse_ssim_stats_file, parse_ssim_stderr, parse_ssimulacra2_score, parse_video_events_stderr,
@@ -280,7 +280,9 @@ pub fn analyze_loudness_with_selector(
     let stderr = if use_ebur128 {
         let mut fc_args = args.clone();
         let graph = format!(
-            "{sel_prefix}{sel_label}asplit=2[ln][eb];[ln]{}[o1];[eb]ebur128=peak=true[o2]",
+            // `peak=true` makes ebur128 pass 100 ms frames, so astats with reset=1 reports the
+            // sample peak and RMS of each 100 ms window (Swift "Audio levels over time").
+            "{sel_prefix}{sel_label}asplit=2[ln][eb];[ln]{}[o1];[eb]ebur128=peak=true,{LEVELS_FILTER}[o2]",
             config.to_measure_filter()
         );
         fc_args.extend([
@@ -337,9 +339,17 @@ pub fn analyze_loudness_with_selector(
     let mut measured = parse_loudnorm_json(&stderr).ok_or(AnalyticsError::NoLoudnessData)?;
     if use_ebur128 {
         measured.timeline = parse_ebur128_timeline_stderr(&stderr);
+        measured.levels = parse_astats_level_log(&stderr, LEVEL_CHART_POINTS);
     }
     Ok(measured)
 }
+
+/// Per-window sample peak and RMS, printed to the log for `parse_astats_level_log`.
+const LEVELS_FILTER: &str = "astats=metadata=1:reset=1:measure_perchannel=none:\
+measure_overall=Peak_level+RMS_level,ametadata=print";
+
+/// Level samples kept for the chart (Swift keeps extremes of up to 750 buckets).
+const LEVEL_CHART_POINTS: usize = 480;
 
 /// Detects silent intervals using FFmpeg's `silencedetect` audio filter.
 pub fn detect_silence(
@@ -1836,6 +1846,42 @@ mod tests {
         assert!(tp.max_dbtp > report.max_peak_dbfs + 2.0, "true peak {} vs {}", tp.max_dbtp, report.max_peak_dbfs);
         assert!(report.clipped_intervals.is_empty(), "no sample peak reaches -1 dBFS");
         assert!(!tp.intervals.is_empty(), "the true peak (about -0.9 dBTP) reaches -1 dBTP");
+    }
+
+    #[test]
+    fn loudness_reports_sample_peak_and_rms_over_time() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("tone_then_silence.wav");
+        // One second of a half-scale sine, then one second of silence.
+        let ok = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                "aevalsrc=if(lt(t\\,1)\\,0.5*sin(2*PI*1000*t)\\,0):s=48000:d=2", "-c:a", "pcm_f32le",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let m = analyze_loudness(&ffmpeg, &src, &LoudnessConfig::default(), None, cancel).unwrap();
+        if m.timeline.is_empty() {
+            return; // FFmpeg without ebur128: no per-window readings.
+        }
+        assert_eq!(m.levels.len(), 20, "one reading per 100 ms");
+        let tone = &m.levels[3];
+        let peak = tone.peak_dbfs.expect("tone peak");
+        let rms = tone.rms_dbfs.expect("tone RMS");
+        assert!((peak + 6.02).abs() < 0.2, "peak {peak}");
+        assert!((rms + 9.03).abs() < 0.2, "rms {rms}");
+        let quiet = &m.levels[15];
+        assert!((quiet.time_secs - 1.5).abs() < 1e-6);
+        assert_eq!(quiet.peak_dbfs, None);
+        assert_eq!(quiet.rms_dbfs, None);
     }
 
     #[test]

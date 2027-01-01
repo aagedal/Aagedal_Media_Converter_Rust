@@ -152,6 +152,7 @@ pub use loudness::{
     parse_ssimulacra2_score, parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr,
     suggest_non_silent_trim, summarize_ssimulacra2_scores,
 };
+pub use loudness::{AudioLevelSample, downsample_audio_levels, parse_astats_level_log};
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
     format_edl_timecode, non_overwriting_cuts_edl_path,

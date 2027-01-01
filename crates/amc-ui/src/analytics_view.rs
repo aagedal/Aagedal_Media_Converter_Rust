@@ -2042,6 +2042,114 @@ impl AnalyticsView {
         )
     }
 
+    /// "Audio levels over time": sample peak bars with an RMS tick per window, on a -90..0
+    /// dBFS scale (Swift `LoudnessTimelineView` second chart). Click a bar to seek.
+    fn render_audio_levels_chart(&self, levels: &[amc_core::AudioLevelSample], cx: &mut Context<Self>) -> AnyElement {
+        const FLOOR_DB: f64 = -90.0;
+        const MAX_BARS: usize = 120;
+        let theme_muted = cx.theme().muted_foreground;
+        let frac = |db: Option<f64>| {
+            db.map_or(0.0, |db| ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0) as f32)
+        };
+        let bars = amc_core::downsample_audio_levels(levels, MAX_BARS);
+        let last_time = levels.last().map_or(0.0, |s| s.time_secs + 0.1);
+        let max_peak = levels.iter().filter_map(|s| s.peak_dbfs).reduce(f64::max);
+        let seek_item_id = self.selected_item_id;
+        let swatch = |color: u32, text: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgb(color)))
+                .child(text)
+        };
+        div()
+            .mt_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme_muted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Audio levels over time"))
+                            .child(swatch(0xa855f7, "Sample peak"))
+                            .child(swatch(0x2dd4bf, "RMS")),
+                    )
+                    .child(format!(
+                        "Max {} · 0:00 – {}",
+                        max_peak.map_or("−∞ dBFS".into(), |db| format!("{db:.1} dBFS")),
+                        format_duration(last_time)
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(74.0))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(design::surface::WELL)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .flex()
+                    .items_end()
+                    .gap(px(1.5))
+                    .children(bars.into_iter().enumerate().map(|(i, s)| {
+                        let t = s.time_secs;
+                        let peak_h = frac(s.peak_dbfs);
+                        let rms_h = s.rms_dbfs.map(|db| frac(Some(db)));
+                        div()
+                            .id(SharedString::from(format!("an-level-bar-{i}")))
+                            .flex_1()
+                            .h_full()
+                            .relative()
+                            .flex()
+                            .items_end()
+                            .cursor_pointer()
+                            .when_some(seek_item_id, |el, id| {
+                                el.on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AnalyticsEvent::SeekPreview { item_id: id, time_secs: t });
+                                }))
+                            })
+                            .child(div().w_full().h(relative(peak_h)).rounded(px(1.5)).bg(rgba(0xa855f7bb)))
+                            .when_some(rms_h, |col, h| {
+                                col.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom(relative(h))
+                                        .h(px(2.5))
+                                        .rounded(px(1.0))
+                                        .bg(rgb(0x2dd4bf)),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme_muted)
+                    .child("-90 dBFS")
+                    .child("0 dBFS"),
+            )
+            .child(div().text_xs().text_color(theme_muted).child(
+                "Peak and RMS use 100 ms windows across the selected channels. Values below -90 dBFS are shown at the chart floor.",
+            ))
+            .into_any_element()
+    }
+
     /// Peak marker mode, its threshold, and the channel difference threshold (Swift
     /// `AudioPeakAnalysisView.settings`).
     fn render_peak_controls(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3455,6 +3563,9 @@ impl Render for AnalyticsView {
                                                         )
                                                     }),
                                             )
+                                        })
+                                        .when(!m.levels.is_empty(), |el| {
+                                            el.child(self.render_audio_levels_chart(&m.levels, cx))
                                         }),
                                 )
                             }),
