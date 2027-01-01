@@ -627,6 +627,11 @@ impl Render for ConverterAppView {
             Vec::new()
         };
 
+        let agent_cards = if on_queue_page {
+            self.render_agent_job_cards(cx)
+        } else {
+            Vec::new()
+        };
         let multi_select_active = self.selected_item_ids.len() >= 2;
         let eff_proc = self.settings.effective_filename_processing();
         let date_tag_shortcut = self
@@ -2215,7 +2220,9 @@ impl Render for ConverterAppView {
                                     )
                                 })
                                 .count();
-                        let queue_is_truly_empty = self.items.is_empty() && self.groups.is_empty();
+                        let queue_is_truly_empty = self.items.is_empty()
+                            && self.groups.is_empty()
+                            && self.agent_jobs.visible.is_empty();
                         let has_active_filter = self.queue_filter != QueueFilter::All
                             || !self.queue_search_query.is_empty();
                         el.child(
@@ -2511,6 +2518,7 @@ impl Render for ConverterAppView {
                                 })
                                 .children(group_cards)
                                 .children(cards)
+                                .children(agent_cards)
                                 // Swift: dropping below the last row moves clips to the
                                 // end of the queue, taking grouped clips out of their group.
                                 .when(has_queue_entries, |el| {

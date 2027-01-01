@@ -1,3 +1,4 @@
+mod agent_jobs;
 mod conversion;
 mod init;
 mod inspector;
@@ -425,6 +426,8 @@ pub struct ConverterAppView {
     settings_sync_notice: Option<String>,
     _settings_sync_notice_task: Option<Task<()>>,
     upload_secret_sync: upload_secrets::UploadSecretSync,
+    /// Conversions agents run through the MCP server, shown in the queue.
+    agent_jobs: agent_jobs::AgentJobs,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
     group_name_input: Entity<InputState>,

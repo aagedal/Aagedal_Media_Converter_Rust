@@ -2150,6 +2150,7 @@ impl ConverterAppView {
             settings_sync_notice: None,
             _settings_sync_notice_task: None,
             upload_secret_sync: Default::default(),
+            agent_jobs: Default::default(),
             mpv_preview,
             output_name_input,
             group_name_input,
@@ -2227,6 +2228,7 @@ impl ConverterAppView {
         view.start_settings_sync_loop(cx);
         view.load_upload_secrets(cx);
         view.start_managed_tool_update_loop(cx);
+        view.start_agent_job_sync(cx);
         // Scheduled downloads return to the queue after a relaunch (Swift
         // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
         view.download_view

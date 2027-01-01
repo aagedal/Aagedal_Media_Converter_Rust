@@ -158,7 +158,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **D13 No queue-level Merge Clips toggle (⌥M)** with a compatibility reason tooltip; Rust opens the Merge page instead. Decided 2027-01-01: build Swift's toolbar toggle and match its look and behaviour; ⌥M toggles it. The Merge page stays reachable from the Tools menu. **M–L**
 
   Status: one difference from Swift. At Start, the clips are moved into a visible `<first clip>_merge` Encoding Group, which is then encoded. Swift merges them without creating a group.
-- [ ] **D14 Agent/MCP jobs don't appear in the queue** (`ContentView.swift:2425-2575`). **L**
+- [x] **D14 Agent/MCP jobs don't appear in the queue** (`ContentView.swift:2425-2575`). **L**
+
+  Status: Done. Conversions started by an agent (`submit_conversion` and `convert_media`) show as queue rows after the queue's own rows. Each row has an Agent tag, the source name, a status chip, a progress bar with speed and ETA, and the output path or error. It offers Cancel while running, and Reveal and Remove when finished. The rows follow the queue's status filter and search. Like Swift, running jobs and jobs that finished since a minute before launch are shown. The MCP server runs in its own process, so the app polls its `mcp_jobs.json` once a second. The server now saves progress about once a second and the Running state, and `convert_media` calls are recorded too. Cancel works by creating `mcp_job_cancels/<job id>`, which the server checks every 250 ms. Rust-specific: agent jobs don't drive the toolbar's Start/Stop or the overall progress bar, because they run outside the app's conversion engine. The MCP unit tests now write their jobs under `target/` instead of the real config folder.
 - [x] **D15 Launcher progress** (Unity `LauncherEntry` D-Bus; Swift Dock progress). Platform-equivalent. **S–M**
 
   Status: Unity `LauncherEntry` over D-Bus, with `--talk-name=com.canonical.Unity` in the Flatpak manifest. macOS Dock progress isn't built.
