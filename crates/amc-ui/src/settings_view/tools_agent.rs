@@ -552,7 +552,7 @@ impl SettingsView {
                                 .text_xs()
                                 .text_color(muted)
                                 .child(if self.settings.mcp_approved_folders.is_empty() {
-                                    "Approved Source Folders: Unrestricted (add folders to restrict agent read access)."
+                                    "Approved Source Folders: none. Agents can't read or convert any files until you add a folder."
                                 } else {
                                     "Approved Source Folders (agents may only read media inside these directories):"
                                 }),
@@ -1120,24 +1120,6 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
-                                    Button::new("export-settings-snap")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Export Settings…")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.export_settings_snapshot_dialog(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("import-settings-snap")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Import Settings…")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.import_settings_snapshot_dialog(cx);
-                                        })),
-                                )
                                 .child(
                                     Button::new("copy-diag-report")
                                         .outline()

@@ -2,6 +2,15 @@ use super::*;
 use crate::audio_routing::{AudioChannelOperation, AudioTrackEncoding};
 use crate::filename::FileNameProcessingSettings;
 use crate::preset::{AnimatedStillFormat, CodecAudioFormat, CodecContainer, TvFramerateMode};
+use crate::preset::{CodecQualityLevel, CodecResolutionLimit, WebCodecSettings};
+
+/// Default options with `edit` applied to the shared fields and to the H.264, H.265 and
+/// AV1 settings.
+fn web_codec_opts(edit: impl Fn(&mut WebCodecSettings)) -> PresetOptions {
+    let mut opts = PresetOptions::default();
+    opts.edit_all_web_codecs(edit);
+    opts
+}
 
 #[test]
 fn builds_h264_command_with_trim() {
@@ -63,10 +72,7 @@ fn stream_copy_keeps_source_extension() {
 
 #[test]
 fn injects_loudnorm_and_promotes_audio_copy() {
-    let opts = PresetOptions {
-        audio_format: CodecAudioFormat::Copy,
-        ..Default::default()
-    };
+    let opts = web_codec_opts(|c| c.audio_format = CodecAudioFormat::Copy);
     let loud = LoudnessConfig::for_target(crate::loudness::LoudnessTarget::EbuR128);
     let cmd = FfmpegCommandBuilder::build_with_loudness(
         Path::new("/tmp/in.mov"),
@@ -91,10 +97,7 @@ fn injects_loudnorm_and_promotes_audio_copy() {
 
 #[test]
 fn vaapi_command_initializes_device_and_hwupload_after_subtitles() {
-    let opts = PresetOptions {
-        hardware_accel: HardwareAccel::Vaapi,
-        ..Default::default()
-    };
+    let opts = web_codec_opts(|c| c.hardware_accel = HardwareAccel::Vaapi);
     let mut sub = SubtitleAttachment::new(PathBuf::from("/tmp/sub.srt"));
     sub.mode = SubtitleMode::BurnIn;
     let cmd = FfmpegCommandBuilder::build_with_extras(
@@ -253,10 +256,7 @@ fn speed_trim_places_t_before_input_and_tv_interlace_stays_after_adjustments() {
 fn audio_routing_downmix_promotes_copy_and_stream_copy_keeps_subtitles() {
     use crate::audio_routing::{AudioTrackRoute, ChannelDownmix};
 
-    let opts = PresetOptions {
-        audio_format: CodecAudioFormat::Copy,
-        ..Default::default()
-    };
+    let opts = web_codec_opts(|c| c.audio_format = CodecAudioFormat::Copy);
     let mut routing = AudioRoutingConfig {
         tracks: vec![AudioTrackRoute {
             source_audio_index: 0,
@@ -521,12 +521,11 @@ fn animated_webp_uses_libwebp_anim_nvenc_uses_vbr_and_pcm_mp4_coerces() {
     assert!(vf.contains("fps=20,"));
 
     // 2. NVENC uses -rc vbr -b:v 0 alongside -cq, and PCM in MP4 coerces to AAC
-    let nv_opts = PresetOptions {
-        hardware_accel: HardwareAccel::Nvenc,
-        container: CodecContainer::Mp4,
-        audio_format: CodecAudioFormat::Pcm24,
-        ..Default::default()
-    };
+    let nv_opts = web_codec_opts(|c| {
+        c.hardware_accel = HardwareAccel::Nvenc;
+        c.container = CodecContainer::Mp4;
+        c.audio_format = CodecAudioFormat::Pcm24;
+    });
     let nv_cmd = FfmpegCommandBuilder::build(
         Path::new("/tmp/in.mov"),
         Path::new("/tmp/out.mp4"),
@@ -1771,4 +1770,103 @@ fn broadcast_mxf_with_replacement_audio_strips_ac_and_splices_filters() {
     let fc = &cmd.args[fc_idx + 1];
     assert!(fc.contains("[1:a:0]"), "expected [1:a:0] in {fc}");
     assert!(fc.contains("atrim="), "expected spliced atrim in {fc}");
+}
+
+#[test]
+fn h264_h265_av1_and_vp9_each_read_their_own_encoder_settings() {
+    let mut opts = PresetOptions::default();
+    opts.web_codec_mut(ExportPreset::H264).unwrap().quality = CodecQualityLevel::High;
+    opts.web_codec_mut(ExportPreset::H265).unwrap().quality = CodecQualityLevel::Compact;
+    {
+        let av1 = opts.web_codec_mut(ExportPreset::Av1).unwrap();
+        av1.quality = CodecQualityLevel::Balanced;
+        av1.resolution_limit = CodecResolutionLimit::R720;
+        av1.audio_bitrate = crate::preset::AudioBitrate::K320;
+        av1.container = CodecContainer::Mkv;
+    }
+    // The shared fields now only drive VP9 here.
+    opts.quality = CodecQualityLevel::Good;
+
+    let build = |preset: ExportPreset| {
+        let out = format!("/tmp/out.{}", preset.output_extension(&opts, None));
+        FfmpegCommandBuilder::build(
+            Path::new("/tmp/in.mov"),
+            Path::new(&out),
+            preset,
+            &opts,
+            &TrimPlan::default(),
+            Some(10.0),
+        )
+        .unwrap()
+        .args
+    };
+    let value_after = |args: &[String], flag: &str| {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| panic!("missing {flag} in {args:?}"))
+    };
+
+    let h264 = build(ExportPreset::H264);
+    assert_eq!(value_after(&h264, "-crf"), CodecQualityLevel::High.h264_crf().to_string());
+    assert_eq!(value_after(&h264, "-b:a"), "192k");
+
+    let h265 = build(ExportPreset::H265);
+    assert_eq!(value_after(&h265, "-crf"), CodecQualityLevel::Compact.h265_crf().to_string());
+
+    let av1 = build(ExportPreset::Av1);
+    assert_eq!(value_after(&av1, "-crf"), CodecQualityLevel::Balanced.av1_crf().to_string());
+    assert!(value_after(&av1, "-vf").contains("min(720,"));
+    assert_eq!(value_after(&av1, "-b:a"), "320k");
+    assert!(!av1.iter().any(|a| a == "+faststart"), "MKV must not get faststart");
+    assert_eq!(ExportPreset::Av1.output_extension(&opts, None), "mkv");
+    assert_eq!(ExportPreset::H264.output_extension(&opts, None), "mp4");
+    assert_eq!(opts.effective_resolution_label(ExportPreset::Av1).as_deref(), Some("720p"));
+    assert_eq!(opts.effective_resolution_label(ExportPreset::H264), None);
+
+    let vp9 = build(ExportPreset::Vp9);
+    assert_eq!(value_after(&vp9, "-crf"), CodecQualityLevel::Good.av1_crf().to_string());
+    assert_eq!(value_after(&vp9, "-b:a"), "192k");
+}
+
+#[test]
+fn audio_only_uses_its_own_bitrate_and_mp4_codec() {
+    let build = |opts: &PresetOptions, out: &str| {
+        FfmpegCommandBuilder::build(
+            Path::new("/tmp/in.mov"),
+            Path::new(out),
+            ExportPreset::AudioOnly,
+            opts,
+            &TrimPlan::default(),
+            Some(10.0),
+        )
+        .unwrap()
+        .args
+    };
+    let has = |args: &[String], flag: &str, value: &str| {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    };
+
+    let mut opts = PresetOptions {
+        audio_only_format: AudioOnlyFormat::Aac,
+        audio_only_bitrate: Some(crate::preset::AudioBitrate::K320),
+        ..Default::default()
+    };
+    let m4a = build(&opts, "/tmp/out.m4a");
+    assert!(has(&m4a, "-b:a", "320k"), "{m4a:?}");
+
+    opts.audio_only_format = AudioOnlyFormat::Mp4Aac;
+    opts.audio_only_mp4_codec = crate::preset::AudioOnlyMp4Codec::Pcm24;
+    let mp4_pcm = build(&opts, "/tmp/out.mp4");
+    assert!(has(&mp4_pcm, "-c:a", "pcm_s24le"), "{mp4_pcm:?}");
+    assert!(!mp4_pcm.iter().any(|a| a == "-b:a"), "PCM takes no bitrate: {mp4_pcm:?}");
+
+    opts.audio_only_mp4_codec = crate::preset::AudioOnlyMp4Codec::Aac;
+    let mp4_aac = build(&opts, "/tmp/out.mp4");
+    assert!(has(&mp4_aac, "-c:a", "aac") && has(&mp4_aac, "-b:a", "320k"), "{mp4_aac:?}");
+
+    // Older settings without an Audio Only bitrate keep using the shared bitrate.
+    opts.audio_only_bitrate = None;
+    opts.audio_bitrate = crate::preset::AudioBitrate::K128;
+    assert!(has(&build(&opts, "/tmp/out.mp4"), "-b:a", "128k"));
 }

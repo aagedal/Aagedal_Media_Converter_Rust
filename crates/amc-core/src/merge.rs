@@ -1386,6 +1386,9 @@ impl MergePlan {
         if self.clips.is_empty() {
             return Err(MergePlanError::TooFewClips);
         }
+        // H.264, H.265 and AV1 keep their own encoder settings (see `PresetOptions::resolved_for`).
+        let resolved_options = options.resolved_for(self.preset);
+        let options: &PresetOptions = &resolved_options;
 
         let xfade = if self.clips.len() >= 2 {
             self.transition.duration_secs()

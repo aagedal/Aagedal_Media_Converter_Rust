@@ -334,6 +334,10 @@ impl FfmpegCommandBuilder {
         source_dimensions: Option<(u32, u32)>,
         source_duration: Option<f64>,
     ) -> Result<FfmpegCommand, CommandBuildError> {
+        // H.264, H.265 and AV1 keep their own encoder settings; put them in the shared
+        // fields so every helper below reads the selected codec's values.
+        let resolved_options = options.resolved_for(preset);
+        let options: &PresetOptions = &resolved_options;
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
         let raw_trimmed_duration = trim.effective_duration(source_duration);
         let adjustments = extras.adjustments.filter(|a| a.is_active());

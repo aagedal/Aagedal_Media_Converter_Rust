@@ -524,6 +524,39 @@ impl ImfItemMetadata {
     }
 }
 
+/// How the source picture is fitted into the DCP container (Swift `DCPScalingMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DcpScalingMode {
+    /// Letterbox or pillarbox to keep the whole picture.
+    #[default]
+    Fit,
+    /// Crop to fill the whole container.
+    Fill,
+}
+
+impl DcpScalingMode {
+    pub const ALL: &'static [Self] = &[Self::Fit, Self::Fill];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit (letterbox/pillarbox)",
+            Self::Fill => "Fill (crop to fill)",
+        }
+    }
+
+    /// FFmpeg filter that scales the picture into a `w`×`h` container.
+    pub fn scale_filter(self, w: u32, h: u32) -> String {
+        match self {
+            Self::Fit => format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+            ),
+            Self::Fill => {
+                format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DcpConfig {
     pub resolution: DcpResolution,
@@ -542,6 +575,12 @@ pub struct DcpConfig {
     pub audio_language: String,
     #[serde(default)]
     pub keep_intermediate_files: bool,
+    #[serde(default)]
+    pub scaling_mode: DcpScalingMode,
+    /// Also write the picture's JPEG 2000 frames to `jp2/frame_NNNNNN.j2c` in the package
+    /// folder, for use as an image sequence.
+    #[serde(default)]
+    pub keep_jp2_frames: bool,
 }
 
 impl Default for DcpConfig {
@@ -557,6 +596,8 @@ impl Default for DcpConfig {
             rating_label: String::new(),
             audio_language: default_audio_language(),
             keep_intermediate_files: false,
+            scaling_mode: DcpScalingMode::Fit,
+            keep_jp2_frames: false,
         }
     }
 }
@@ -567,6 +608,7 @@ pub enum ImfProfile {
     App2eJ2k,
     Rdd45ProResHq,
     Rdd45ProRes4444,
+    Rdd45ProRes4444Xq,
 }
 
 impl ImfProfile {
@@ -574,6 +616,7 @@ impl ImfProfile {
         Self::App2eJ2k,
         Self::Rdd45ProResHq,
         Self::Rdd45ProRes4444,
+        Self::Rdd45ProRes4444Xq,
     ];
 
     pub fn label(self) -> &'static str {
@@ -581,8 +624,156 @@ impl ImfProfile {
             Self::App2eJ2k => "IMF App 2E (J2K)",
             Self::Rdd45ProResHq => "IMF RDD 45 (ProRes HQ)",
             Self::Rdd45ProRes4444 => "IMF RDD 45 (ProRes 4444)",
+            Self::Rdd45ProRes4444Xq => "IMF RDD 45 (ProRes 4444 XQ)",
         }
     }
+
+    pub fn is_prores(self) -> bool {
+        self != Self::App2eJ2k
+    }
+
+    /// ProRes profile name shown in the separate ProRes picker (Swift `IMFProResProfile`).
+    pub fn prores_label(self) -> Option<&'static str> {
+        match self {
+            Self::App2eJ2k => None,
+            Self::Rdd45ProResHq => Some("ProRes 422 HQ"),
+            Self::Rdd45ProRes4444 => Some("ProRes 4444"),
+            Self::Rdd45ProRes4444Xq => Some("ProRes 4444 XQ"),
+        }
+    }
+}
+
+/// IMF output raster (Swift `IMFResolution`); `Source` keeps the source size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImfResolution {
+    #[default]
+    Source,
+    Hd1080,
+    Uhd2160,
+}
+
+impl ImfResolution {
+    pub const ALL: &'static [Self] = &[Self::Source, Self::Hd1080, Self::Uhd2160];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Same as Source",
+            Self::Hd1080 => "HD 1920×1080",
+            Self::Uhd2160 => "UHD 3840×2160",
+        }
+    }
+
+    pub fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Source => None,
+            Self::Hd1080 => Some((1920, 1080)),
+            Self::Uhd2160 => Some((3840, 2160)),
+        }
+    }
+}
+
+/// IMF output frame rate (Swift `IMFFrameRate`); `Source` keeps the source rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImfFrameRate {
+    #[default]
+    Source,
+    Fps23_976,
+    Fps24,
+    Fps25,
+    Fps29_97,
+    Fps30,
+    Fps50,
+    Fps59_94,
+    Fps60,
+}
+
+impl ImfFrameRate {
+    pub const ALL: &'static [Self] = &[
+        Self::Source,
+        Self::Fps23_976,
+        Self::Fps24,
+        Self::Fps25,
+        Self::Fps29_97,
+        Self::Fps30,
+        Self::Fps50,
+        Self::Fps59_94,
+        Self::Fps60,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Same as Source",
+            Self::Fps23_976 => "23.976",
+            Self::Fps24 => "24",
+            Self::Fps25 => "25",
+            Self::Fps29_97 => "29.97",
+            Self::Fps30 => "30",
+            Self::Fps50 => "50",
+            Self::Fps59_94 => "59.94",
+            Self::Fps60 => "60",
+        }
+    }
+
+    /// Value for FFmpeg's `-r`, or `None` to keep the source rate.
+    pub fn ffmpeg_value(self) -> Option<&'static str> {
+        match self {
+            Self::Source => None,
+            Self::Fps23_976 => Some("24000/1001"),
+            Self::Fps24 => Some("24"),
+            Self::Fps25 => Some("25"),
+            Self::Fps29_97 => Some("30000/1001"),
+            Self::Fps30 => Some("30"),
+            Self::Fps50 => Some("50"),
+            Self::Fps59_94 => Some("60000/1001"),
+            Self::Fps60 => Some("60"),
+        }
+    }
+}
+
+/// Colour tagging for IMF essence (Swift `IMFColorEncoding`); `Source` writes no tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImfColorEncoding {
+    #[default]
+    Source,
+    Rec709,
+    Rec2020Sdr,
+    Rec2020Pq,
+    Rec2020Hlg,
+}
+
+impl ImfColorEncoding {
+    pub const ALL: &'static [Self] = &[
+        Self::Source,
+        Self::Rec709,
+        Self::Rec2020Sdr,
+        Self::Rec2020Pq,
+        Self::Rec2020Hlg,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Same as Source",
+            Self::Rec709 => "Rec. 709 (HD SDR)",
+            Self::Rec2020Sdr => "Rec. 2020 (UHD SDR)",
+            Self::Rec2020Pq => "Rec. 2020 PQ (HDR10)",
+            Self::Rec2020Hlg => "Rec. 2020 HLG",
+        }
+    }
+
+    /// FFmpeg `-color_primaries`, `-color_trc` and `-colorspace` values.
+    pub fn ffmpeg_tags(self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Source => None,
+            Self::Rec709 => Some(("bt709", "bt709", "bt709")),
+            Self::Rec2020Sdr => Some(("bt2020", "bt2020-10", "bt2020nc")),
+            Self::Rec2020Pq => Some(("bt2020", "smpte2084", "bt2020nc")),
+            Self::Rec2020Hlg => Some(("bt2020", "arib-std-b67", "bt2020nc")),
+        }
+    }
+}
+
+fn default_imf_j2k_bitrate_mbps() -> u32 {
+    200
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,6 +790,18 @@ pub struct ImfConfig {
     pub audio_language: String,
     #[serde(default)]
     pub keep_intermediate_files: bool,
+    #[serde(default)]
+    pub resolution: ImfResolution,
+    #[serde(default)]
+    pub frame_rate: ImfFrameRate,
+    #[serde(default)]
+    pub color: ImfColorEncoding,
+    /// JPEG 2000 video bitrate in Mb/s (App 2E only).
+    #[serde(default = "default_imf_j2k_bitrate_mbps")]
+    pub j2k_bitrate_mbps: u32,
+    /// Fit or Fill when `resolution` changes the raster.
+    #[serde(default)]
+    pub scaling_mode: DcpScalingMode,
 }
 
 impl Default for ImfConfig {
@@ -611,7 +814,43 @@ impl Default for ImfConfig {
             annotation: String::new(),
             audio_language: default_audio_language(),
             keep_intermediate_files: false,
+            resolution: ImfResolution::Source,
+            frame_rate: ImfFrameRate::Source,
+            color: ImfColorEncoding::Source,
+            j2k_bitrate_mbps: default_imf_j2k_bitrate_mbps(),
+            scaling_mode: DcpScalingMode::Fit,
         }
+    }
+}
+
+impl ImfConfig {
+    /// Extra FFmpeg output arguments for the IMF video essence: scaling, frame rate and
+    /// colour tags (Swift `IMFSettings.ffmpegArguments`). Empty when every option is "Same
+    /// as Source", so the default export is unchanged.
+    pub fn video_output_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some((w, h)) = self.resolution.dimensions() {
+            args.push("-vf".to_string());
+            args.push(format!(
+                "scale=iw*sar:ih,setsar=1,{}",
+                self.scaling_mode.scale_filter(w, h)
+            ));
+        }
+        if let Some(rate) = self.frame_rate.ffmpeg_value() {
+            args.push("-r".to_string());
+            args.push(rate.to_string());
+        }
+        if let Some((primaries, trc, matrix)) = self.color.ffmpeg_tags() {
+            args.extend([
+                "-color_primaries".to_string(),
+                primaries.to_string(),
+                "-color_trc".to_string(),
+                trc.to_string(),
+                "-colorspace".to_string(),
+                matrix.to_string(),
+            ]);
+        }
+        args
     }
 }
 
@@ -1141,6 +1380,10 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
             "http://www.smpte-ra.org/ns/2067-21/2020#RDD45",
             "urn:smpte:ul:060e2b34.0401010d.04010202.03060500",
         ),
+        ImfProfile::Rdd45ProRes4444Xq => (
+            "http://www.smpte-ra.org/ns/2067-21/2020#RDD45",
+            "urn:smpte:ul:060e2b34.0401010d.04010202.03060600",
+        ),
     };
 
     let audio_sr = params.audio_sample_rate.max(48_000);
@@ -1212,14 +1455,14 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
     };
 
     let video_ed_tag = match params.video_profile {
-        ImfProfile::Rdd45ProRes4444 => "RGBAEssenceDescriptor",
+        ImfProfile::Rdd45ProRes4444 | ImfProfile::Rdd45ProRes4444Xq => "RGBAEssenceDescriptor",
         ImfProfile::App2eJ2k | ImfProfile::Rdd45ProResHq => "CDCIEssenceDescriptor",
     };
     let bits = params.video_bit_depth.max(8);
     let video_pixel_fields = match params.video_profile {
         // Per SMPTE ST 377-1 / ST 2067-3 Reg-XML, `ComponentDepth` belongs exclusively to
         // `CDCIEssenceDescriptor`; `RGBAEssenceDescriptor` uses `ComponentMaxRef`/`ComponentMinRef`.
-        ImfProfile::Rdd45ProRes4444 => {
+        ImfProfile::Rdd45ProRes4444 | ImfProfile::Rdd45ProRes4444Xq => {
             let max_ref = (1u32 << bits.min(16)).saturating_sub(1);
             format!(
                 "        <r1:ComponentMaxRef>{max_ref}</r1:ComponentMaxRef>\n        <r1:ComponentMinRef>0</r1:ComponentMinRef>"
@@ -1296,6 +1539,62 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imf_defaults_add_no_video_args_and_options_map_to_ffmpeg() {
+        let legacy: ImfConfig = serde_json::from_str(
+            r#"{"profile":"App2eJ2k","content_title":"T"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.j2k_bitrate_mbps, 200);
+        assert_eq!(legacy.resolution, ImfResolution::Source);
+        assert!(legacy.video_output_args().is_empty());
+        assert!(ImfConfig::default().video_output_args().is_empty());
+
+        let cfg = ImfConfig {
+            resolution: ImfResolution::Hd1080,
+            frame_rate: ImfFrameRate::Fps29_97,
+            color: ImfColorEncoding::Rec2020Pq,
+            scaling_mode: DcpScalingMode::Fill,
+            ..ImfConfig::default()
+        };
+        assert_eq!(
+            cfg.video_output_args(),
+            [
+                "-vf",
+                "scale=iw*sar:ih,setsar=1,scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080",
+                "-r",
+                "30000/1001",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+            ]
+        );
+        assert!(ImfProfile::Rdd45ProRes4444Xq.is_prores());
+        assert_eq!(ImfProfile::App2eJ2k.prores_label(), None);
+    }
+
+    #[test]
+    fn dcp_fit_keeps_the_legacy_filter_and_fill_crops() {
+        assert_eq!(DcpScalingMode::default(), DcpScalingMode::Fit);
+        assert_eq!(
+            DcpScalingMode::Fit.scale_filter(1998, 1080),
+            "scale=1998:1080:force_original_aspect_ratio=decrease,pad=1998:1080:(ow-iw)/2:(oh-ih)/2:color=black"
+        );
+        assert_eq!(
+            DcpScalingMode::Fill.scale_filter(2048, 858),
+            "scale=2048:858:force_original_aspect_ratio=increase,crop=2048:858"
+        );
+        let legacy: DcpConfig = serde_json::from_str(
+            r#"{"resolution":"Flat2K","fps":24,"max_bitrate_mbps":200,"content_title":"T"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.scaling_mode, DcpScalingMode::Fit);
+        assert!(!legacy.keep_jp2_frames);
+    }
 
     #[test]
     fn computes_rfc3174_sha1_base64() {

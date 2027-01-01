@@ -76,6 +76,14 @@ impl SettingsView {
         let use_sub = dest.use_subfolder;
         let sub_mode = dest.subfolder_mode;
         let overwrite = self.settings.overwrite_existing;
+        let cleanup_on = self.settings.output_cleanup_enabled;
+        let cleanup_days = self.settings.output_cleanup_days;
+        // Swift offers 1/3/7/14/31 days; keep an older stored value (e.g. 30 or 90) selectable.
+        let mut cleanup_day_options = vec![1u32, 3, 7, 14, 31];
+        if !cleanup_day_options.contains(&cleanup_days) {
+            cleanup_day_options.push(cleanup_days);
+            cleanup_day_options.sort_unstable();
+        }
         let output_location_card = self.section_box(
             "Output Location",
             div()
@@ -175,17 +183,33 @@ impl SettingsView {
                                 ),
                         )
                         .child(
-                            Button::new("set-out-dir")
-                                .outline()
-                                .xsmall()
-                                .label("Choose…")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_folder(
-                                        "Select Default Output Folder",
-                                        FolderTarget::Output,
-                                        cx,
-                                    );
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("reveal-out-dir")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(REVEAL_FOLDER_LABEL)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dir = this.settings.output_dir.clone();
+                                            this.reveal_folder(&dir, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-out-dir")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Choose…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_folder(
+                                                "Select Default Output Folder",
+                                                FolderTarget::Output,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                         ),
                 )
                 .child(design::divider_h())
@@ -221,6 +245,108 @@ impl SettingsView {
                                 }),
                         ),
                 )
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-auto-clean",
+                    "Automatically delete old encodes",
+                    Some(
+                        "Only completed files created by this app are moved to Trash; older, unmarked files and anything in the queue are kept. Cleanup only applies to the default output folder.",
+                    ),
+                    cleanup_on,
+                    Box::new(|this, cx| {
+                        this.settings.output_cleanup_enabled = !this.settings.output_cleanup_enabled;
+                        this.commit(cx);
+                        if this.settings.output_cleanup_enabled {
+                            this.request_output_cleanup(cx);
+                        }
+                    }),
+                    cx,
+                ))
+                .when(cleanup_on, |el| {
+                    el.child(self.pill_row(
+                        "Delete files older than:",
+                        cleanup_day_options
+                            .into_iter()
+                            .map(|days| {
+                                let b = Button::new(SharedString::from(format!("s-cdays-{days}")))
+                                    .xsmall()
+                                    .label(if days == 1 {
+                                        "1 day".to_string()
+                                    } else {
+                                        format!("{days} days")
+                                    });
+                                let b = if cleanup_days == days { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.output_cleanup_days = days;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ))
+                    .when_some(self.output_cleanup_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(div().text_xs().text_color(rgb(0xf87171)).child(err))
+                                .child(
+                                    Button::new("s-clean-retry")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Retry Cleanup")
+                                        .disabled(self.output_cleanup_running)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_output_cleanup(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("s-clean-now")
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(self.output_cleanup_running)
+                                    .label(if self.output_cleanup_running {
+                                        "Cleaning Up…"
+                                    } else if self.confirm_cleanup_outputs {
+                                        "Click Again to Delete Old Outputs"
+                                    } else {
+                                        "Clean Old Outputs Now"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.confirm_cleanup_outputs {
+                                            this.confirm_cleanup_outputs = true;
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.confirm_cleanup_outputs = false;
+                                        this.request_output_cleanup(cx);
+                                    })),
+                            )
+                            .when(self.confirm_cleanup_outputs, |el| {
+                                el.child(
+                                    Button::new("s-clean-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_cleanup_outputs = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                })
                 .into_any_element(),
             cx,
         );
@@ -553,6 +679,15 @@ impl SettingsView {
                                     cache_policy.description(),
                                     amc_core::format_bytes(cache_bytes)
                                 )),
+                        )
+                        .child(
+                            Button::new("s-reveal-preview-cache")
+                                .ghost()
+                                .xsmall()
+                                .label(REVEAL_FOLDER_LABEL)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reveal_folder(&amc_media::preview_cache_dir(), cx);
+                                })),
                         )
                         .child(
                             Button::new("s-clear-preview-cache")
@@ -1023,7 +1158,27 @@ impl SettingsView {
         let proc_scandi = self.settings.filename_processing.convert_scandinavian_chars;
         let proc_suffix = self.settings.filename_processing.include_preset_suffix;
         let proc_pad = self.settings.filename_processing.counter_padding;
-        let proc_next = self.settings.filename_processing.next_counter;
+        let custom_date_pattern = self
+            .settings
+            .filename_processing
+            .date_pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let date_preview = custom_date_pattern.as_deref().map(|pattern| {
+            amc_core::format_date_pattern(pattern, &amc_core::DateTimeParts::now_utc())
+        });
+        let token_help: &[(&str, &str)] = &[
+            ("{name} / {sourceName}", "original file name (sanitized)"),
+            ("{suffix} / {presetSuffix}", "preset's suffix (e.g. _h264, _tv); suppresses auto-append"),
+            ("{preset}", "preset identifier"),
+            ("{resolution}", "preset's target resolution (e.g. 1080p), empty if unlimited"),
+            ("{framerate}", "target frame rate (e.g. 50p, 24), empty if source"),
+            ("{counter}", "sequence number, allocated per imported file"),
+            ("{date}", "current date (UTC) using the format below"),
+            ("{comment}", "the clip's comment, if any"),
+        ];
         let naming_card = self.section_box(
             "Filename Template & Sanitization",
             div()
@@ -1072,17 +1227,36 @@ impl SettingsView {
                         .flex_wrap()
                         .gap_2()
                         .text_xs()
-                        .child(
-                            div()
-                                .text_color(muted)
-                                .child("Tokens: {name}  {suffix}  {preset}  {resolution}  {framerate}  {counter}  {date}  {comment}"),
-                        )
+                        .child(div().text_color(muted).child("Available variables:"))
                         .child(
                             div()
                                 .font_family(mono.clone())
                                 .text_color(rgb(0x93c5fd))
                                 .child(format!("Preview: {preview_name}")),
                         ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .text_xs()
+                        .children(token_help.iter().map(|(token, help)| {
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(170.0))
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .child(*token),
+                                )
+                                .child(div().text_color(muted).child(*help))
+                        }))
+                        .child(div().pt_1().text_color(muted).child(
+                            "Per-item overrides: double-click a clip's output filename in the queue to rename it. Manual names take precedence over this template.",
+                        )),
                 )
                 .child(
                     div()
@@ -1183,16 +1357,24 @@ impl SettingsView {
                                 this.settings.filename_processing.counter_padding = digits;
                                 this.commit(cx);
                             }))
-                        }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().text_xs().text_color(muted).child("Next Counter:"))
+                        .child(div().w(px(100.0)).child(Input::new(&self.filename_counter_input).small()))
                         .child(
                             Button::new("s-fn-cnt-dec")
                                 .outline()
                                 .xsmall()
                                 .label("−1")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.filename_processing.next_counter =
-                                        this.settings.filename_processing.next_counter.saturating_sub(1).max(1);
-                                    this.commit(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = this.settings.filename_processing.next_counter.saturating_sub(1);
+                                    this.set_next_filename_counter(next, window, cx);
                                 })),
                         )
                         .child(
@@ -1200,10 +1382,9 @@ impl SettingsView {
                                 .outline()
                                 .xsmall()
                                 .label("+1")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.filename_processing.next_counter =
-                                        this.settings.filename_processing.next_counter.saturating_add(1);
-                                    this.commit(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = this.settings.filename_processing.next_counter.saturating_add(1);
+                                    this.set_next_filename_counter(next, window, cx);
                                 })),
                         )
                         .child(
@@ -1211,20 +1392,18 @@ impl SettingsView {
                                 .outline()
                                 .xsmall()
                                 .label("+10")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.filename_processing.next_counter =
-                                        this.settings.filename_processing.next_counter.saturating_add(10);
-                                    this.commit(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = this.settings.filename_processing.next_counter.saturating_add(10);
+                                    this.set_next_filename_counter(next, window, cx);
                                 })),
                         )
                         .child(
                             Button::new("s-fn-reset-counter")
                                 .ghost()
                                 .xsmall()
-                                .label(format!("Reset Counter (next: {proc_next})"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.filename_processing.next_counter = 1;
-                                    this.commit(cx);
+                                .label("Reset to 1")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_next_filename_counter(1, window, cx);
                                 })),
                         ),
                 )
@@ -1239,12 +1418,44 @@ impl SettingsView {
                             let b = Button::new(SharedString::from(format!("s-fndf-{df:?}")))
                                 .xsmall()
                                 .label(df.label());
-                            let b = if fn_date_fmt == df { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.filename_date_format = df;
-                                this.commit(cx);
+                            let b = if custom_date_pattern.is_none() && fn_date_fmt == df {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_filename_date_format(df, window, cx);
                             }))
                         })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(muted).child("Custom Date Pattern:"))
+                        .child(
+                            div()
+                                .w(px(240.0))
+                                .child(Input::new(&self.filename_date_pattern_input).small()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(if date_preview.is_some() { rgb(0x93c5fd) } else { muted.into() })
+                                .child(match &date_preview {
+                                    Some(preview) if !preview.is_empty() => format!("Today: {preview}"),
+                                    Some(_) => "Today: (empty)".to_string(),
+                                    None => "Using the format above".to_string(),
+                                }),
+                        ),
+                )
+                .child(
+                    div().text_xs().text_color(muted).child(
+                        "Pattern letters: yyyy/yy year, MM/MMM/MMMM month, dd day, EEE/EEEE weekday, HH/hh hour, mm minute, ss second, a AM/PM. Quote literal text with ' '. A custom pattern overrides the format buttons.",
+                    ),
                 )
                 .into_any_element(),
             cx,
@@ -2035,6 +2246,21 @@ impl SettingsView {
                                 .items_center()
                                 .gap_1()
                                 .child(
+                                    Button::new("s-shot-dir-reveal")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(REVEAL_FOLDER_LABEL)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dir = this
+                                                .settings
+                                                .screenshot
+                                                .output_dir
+                                                .clone()
+                                                .unwrap_or_else(|| this.settings.output_dir.clone());
+                                            this.reveal_folder(&dir, cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("s-shot-dir-pick")
                                         .outline()
                                         .xsmall()
@@ -2187,18 +2413,6 @@ impl SettingsView {
                                             })),
                                     )
                                 })
-                                .child(
-                                    Button::new("s-sync-backups")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Reveal Backups")
-                                        .on_click(|_, _, _| {
-                                            if let Some(backup_dir) = AppSettings::backups_dir() {
-                                                let _ = std::fs::create_dir_all(&backup_dir);
-                                                crate::reveal_path_on_disk(&backup_dir);
-                                            }
-                                        }),
-                                ),
                         ),
                 )
                 .when_some(self.settings.settings_last_synced_utc, |el, ts| {
@@ -2374,6 +2588,62 @@ impl SettingsView {
             cx,
         );
 
+        // Swift parity: Manual Backup section of the Sync pane (SyncSettingsView.swift:122-145).
+        let backup_card = self.section_box(
+            "Manual Backup",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(
+                            Button::new("export-settings-snap")
+                                .outline()
+                                .xsmall()
+                                .label("Export Settings…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_settings_snapshot_dialog(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("import-settings-snap")
+                                .outline()
+                                .xsmall()
+                                .label("Import Settings…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_settings_snapshot_dialog(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("s-sync-backups")
+                                .ghost()
+                                .xsmall()
+                                .label(if cfg!(target_os = "macos") {
+                                    "Reveal Backups in Finder"
+                                } else {
+                                    "Show Backups in File Manager"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(backup_dir) = AppSettings::backups_dir() {
+                                        this.reveal_folder(&backup_dir, cx);
+                                    }
+                                })),
+                        ),
+                )
+                .child(div().text_xs().text_color(muted).child(
+                    "Export a settings file you can keep as a backup or import on another computer. \
+                     The app also keeps automatic local backups before applying any incoming settings; \
+                     open the backups folder and use Import Settings… to roll back.",
+                ))
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -2393,6 +2663,7 @@ impl SettingsView {
                 )
             })
             .child(sync_card)
+            .child(backup_card)
             .into_any_element()
     }
 
@@ -2580,7 +2851,93 @@ impl SettingsView {
             cx,
         );
 
-        div().flex().flex_col().gap_3().child(capture_card).into_any_element()
+        // Swift parity: Output Folder section with Show / Change / Reset (ScreenCaptureSettingsView.swift:92-128).
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let capture_dir = self.capture_output_dir();
+        let capture_dir_is_custom = self
+            .settings
+            .capture
+            .output_dir
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty());
+        let capture_folder_card = self.section_box(
+            "Output Folder",
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_xs().text_color(muted).child("Capture Output Folder"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(fg)
+                                .child(if capture_dir_is_custom {
+                                    capture_dir.display().to_string()
+                                } else {
+                                    format!("Default ({})", capture_dir.display())
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("s-cap-dir-reveal")
+                                .ghost()
+                                .xsmall()
+                                .label(REVEAL_FOLDER_LABEL)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let dir = this.capture_output_dir();
+                                    this.reveal_folder(&dir, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("s-cap-dir-pick")
+                                .outline()
+                                .xsmall()
+                                .label("Choose…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_folder(
+                                        "Choose Screen Capture Output Folder",
+                                        FolderTarget::Capture,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(capture_dir_is_custom, |el| {
+                            el.child(
+                                Button::new("s-cap-dir-reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Reset to Default")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.capture.output_dir = None;
+                                        this.commit(cx);
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(capture_card)
+            .child(capture_folder_card)
+            .into_any_element()
     }
 
     pub(super) fn export_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {

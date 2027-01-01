@@ -1205,6 +1205,9 @@ pub struct AppSettings {
     pub window_x: Option<f32>,
     #[serde(default)]
     pub window_y: Option<f32>,
+    /// Name of the active saved shortcut preset; `None` means the built-in defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_shortcut_preset: Option<String>,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1409,6 +1412,7 @@ impl Default for AppSettings {
             window_height: None,
             window_x: None,
             window_y: None,
+            active_shortcut_preset: None,
         }
     }
 }
@@ -1534,6 +1538,13 @@ impl AppSettings {
             .preset_options
             .hardware_accel
             .effective_for_current_platform();
+        self.preset_options.migrate_after_load();
+        crate::shortcuts::ShortcutPresetLibrary {
+            current: &mut self.shortcuts,
+            presets: &mut self.shortcut_presets,
+            active: &mut self.active_shortcut_preset,
+        }
+        .adopt_matching_preset();
         if self.whisper_max_line_length < 16 {
             self.whisper_max_line_length = default_whisper_max_line_length();
         }
@@ -1700,6 +1711,7 @@ impl AppSettings {
         self.mcp_enabled = local.mcp_enabled;
         self.mcp_approved_folders = local.mcp_approved_folders.clone();
         self.preset_options.hardware_accel = local.preset_options.hardware_accel;
+        self.preset_options.copy_web_codec_hardware_from(&local.preset_options);
         self.window_width = local.window_width;
         self.window_height = local.window_height;
         self.window_x = local.window_x;

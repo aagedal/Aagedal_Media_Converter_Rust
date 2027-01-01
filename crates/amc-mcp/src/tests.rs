@@ -959,6 +959,7 @@ fn preset_option_overrides_validate_4k_hw_image_seq_and_waveform_style() {
     .unwrap();
     assert_eq!(opts.waveform_resolution, amc_core::WaveformResolution::Uhd4k);
     assert_eq!(opts.hardware_accel, HardwareAccel::Qsv);
+    assert_eq!(opts.web_codec(ExportPreset::H265).hardware_accel, HardwareAccel::Qsv);
     assert_eq!(opts.image_sequence_format, amc_core::ImageSequenceFormat::Jxl);
 
     assert!(
@@ -1021,6 +1022,12 @@ fn mcp_container_overrides_and_schemas_match_handlers() {
     let mut opts = PresetOptions::default();
     apply_preset_option_overrides(&json!({ "container": "mp4" }), &mut opts).unwrap();
     assert_eq!(opts.stream_copy_container, amc_core::StreamCopyContainer::Mp4);
+    apply_preset_option_overrides(&json!({ "container": "mkv", "quality": "high" }), &mut opts)
+        .unwrap();
+    for preset in [ExportPreset::H264, ExportPreset::H265, ExportPreset::Av1] {
+        assert_eq!(opts.web_codec(preset).container, amc_core::CodecContainer::Mkv);
+        assert_eq!(opts.web_codec(preset).quality, amc_core::CodecQualityLevel::High);
+    }
 
     apply_preset_option_overrides(&json!({ "container": "mxf" }), &mut opts).unwrap();
     assert_eq!(opts.dnxhr_container, amc_core::DnxHrContainer::Mxf);

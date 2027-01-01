@@ -93,6 +93,7 @@ pub use ytdlp_router::{
     is_twitter_post_url, post_needs_picker, post_videos_from_json, twitter_has_attachment_index,
     twitter_selected_index, twitter_source_url,
 };
+pub use cinema::{DcpScalingMode, ImfColorEncoding, ImfFrameRate, ImfResolution};
 pub use cinema::{
     DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
     ImageSequenceImport, ImfConfig, ImfContentKind, ImfCplParams, ImfItemMetadata, ImfProfile,
@@ -134,6 +135,7 @@ pub use filename::{
     render_filename_stem, render_filename_stem_full, render_filename_stem_with_comment,
     sanitize_output_stem,
 };
+pub use filename::{DateTimeParts, format_date_pattern};
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
     CategoryStatsRow, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,
@@ -223,6 +225,7 @@ pub use preset::{
     Vp9Container, Vp9Speed, WavBitDepth, WaveformColor, WaveformResolution, WaveformStyle,
     XdcamAudioChannels, XdcamFormat, parse_hex_rgb, parse_preset_name, parse_shell_args,
 };
+pub use preset::{AudioOnlyMp4Codec, WAVEFORM_SHORT_EDGES, WaveformAspectRatio, WebCodecSettings};
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{
     ConversionStatus, FollowUpStatus, QueueDownloadState, QueueItem, QueueItemId,
@@ -255,6 +258,7 @@ pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutPreset, ShortcutScope,
     ShortcutSlot, map_non_latin_key_to_us, normalize_key,
 };
+pub use shortcuts::{BUILT_IN_SHORTCUT_PRESET_NAME, ShortcutCategory, ShortcutPresetLibrary};
 pub use spectrum::{
     AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,
 };

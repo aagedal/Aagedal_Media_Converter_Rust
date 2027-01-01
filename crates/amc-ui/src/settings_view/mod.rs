@@ -20,14 +20,15 @@ use amc_core::{
     MxfWrapperMode, NativeWaveformRenderConfig, OutputSubfolderMode, PackageMetadataSettings,
     PlayerTimecodeDisplayMode, PostConversionSettings, ProResProfile, ProxyCodec,
     ProxyResolutionLimit, Rgb, ScreenshotAlphaHandling, ScreenshotFormat, SettingsSyncOutcome,
-    ShortcutCommand, ShortcutMap, ShortcutPreset, ShortcutScope, ShortcutSlot,
+    ShortcutCommand, ShortcutMap, ShortcutPresetLibrary, ShortcutScope, ShortcutSlot,
     SpecialCharRemovalMode, StreamCopyContainer,
     SubtitleSpeakerStyle, TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit,
     UiKey, UiLanguage, UpdateCheckFrequency, UploadBackendType, UploadProfile, UploadSidecarKind,
     Vp9BitDepth, Vp9Container, Vp9Speed, WHISPER_LANGUAGES, WavBitDepth, WaveformAnimationState,
     WaveformColor, WaveformResolution, WaveformStyle, WhisperModel, XdcamAudioChannels,
     XdcamFormat, YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, format_bytes,
-    format_utc_timestamp, is_non_text_tesseract_model, parse_filezilla_sites,
+    FileZillaImportStatus, FileZillaSite, format_utc_timestamp, is_non_text_tesseract_model,
+    parse_filezilla_sites,
     render_filename_stem_full, render_simulated_waveform_preview_rgba, step_timecode,
     tesseract_language_display_name, tr,
 };
@@ -51,6 +52,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// Label for buttons that open a folder in the platform file manager.
+const REVEAL_FOLDER_LABEL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(target_os = "windows") {
+    "Show in Explorer"
+} else {
+    "Show in File Manager"
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -154,6 +164,26 @@ impl SettingsTab {
         }
     }
 
+    /// Tab reached by Swift's Settings window shortcuts: ⌃1…⌃9 and ⌃0 for the main
+    /// tabs, ⌃A for Updates and ⌃K for Shortcuts (`SettingsView.swift`).
+    pub fn for_quick_jump_key(key: &str) -> Option<Self> {
+        Some(match key.to_ascii_lowercase().as_str() {
+            "1" => Self::General,
+            "2" => Self::Metadata,
+            "3" => Self::Presets,
+            "4" => Self::ScreenCapture,
+            "5" => Self::AudioWaveform,
+            "6" => Self::WatchFolder,
+            "7" => Self::Downloads,
+            "8" => Self::Upload,
+            "9" => Self::Transcription,
+            "0" => Self::Analytics,
+            "a" => Self::Updates,
+            "k" => Self::Shortcuts,
+            _ => return None,
+        })
+    }
+
     pub fn label_for(self, lang: UiLanguage) -> &'static str {
         match self {
             Self::General => tr(lang, UiKey::SettingsTabGeneral),
@@ -209,6 +239,38 @@ impl SettingsTab {
                 "timecode display",
                 "auto-clear",
                 "quit while encoding",
+                "delete old encodes",
+                "cleanup old outputs",
+                "Output Location",
+                "Save encoded files next to original",
+                "Place in subfolder",
+                "Default Output Folder",
+                "Existing Files",
+                "Auto-Number",
+                "Automatically delete old encodes",
+                "Delete files older than",
+                "Retry Cleanup",
+                "Queue Display",
+                "Use compact list view",
+                "Show inline comment field on queue items",
+                "Show Date Tag toggle button",
+                "Default timecode mode",
+                "Sounds & Notifications",
+                "Play sound when encoding completes",
+                "Play sound when an error occurs",
+                "Show desktop notification on completion",
+                "Reset Behavior",
+                "Reset also clears trim, crop, and audio routing",
+                "Conversion & System",
+                "Prevent system sleep during conversion",
+                "Confirm before quitting while encoding",
+                "Open output folder when batch completes",
+                "Auto-clear completed items from queue",
+                "Auto-save queue for Last Session restore",
+                "Clear Preview Cache Now",
+                "Cache Cleanup",
+                "Default Startup Export Preset",
+                "Show in File Manager",
             ],
             Self::EncodingGroups => &[
                 "encoding group",
@@ -219,6 +281,9 @@ impl SettingsTab {
                 "mxf merge",
                 "trim offset",
                 "group preset",
+                "Encoding Group Defaults",
+                "Timeline Stitch & MXF Merge",
+                "Default Group Preset",
             ],
             Self::History => &[
                 "history",
@@ -227,6 +292,8 @@ impl SettingsTab {
                 "last session",
                 "session restore",
                 "requeue",
+                "History Preferences",
+                "Encode History Retention",
             ],
             Self::Statistics => &[
                 "statistics",
@@ -247,6 +314,14 @@ impl SettingsTab {
                 "preset suffix",
                 "sanitization",
                 "date format",
+                "Filename Template & Sanitization",
+                "Available variables",
+                "Counter Padding",
+                "Next Counter",
+                "Reset to 1",
+                "{date} Token Format",
+                "Custom Date Pattern",
+                "Preview",
             ],
             Self::Metadata => &[
                 "metadata",
@@ -262,6 +337,18 @@ impl SettingsTab {
                 "dcp issuer",
                 "imf issuer",
                 "package annotation",
+                "Metadata Preservation & Sidecars",
+                "Source Metadata",
+                "Source Subtitles & Fonts",
+                "Cinema Package Metadata (DCP / IMF)",
+                "DCP Kind",
+                "IMF Kind",
+                "DCP/IMF Issuer",
+                "Comment Date Tags & Default Start Timecode",
+                "Date Prefix",
+                "Date Format",
+                "Default Start Timecode (New Files)",
+                "Default Manual Timecode",
             ],
             Self::Presets => &[
                 "preset",
@@ -288,6 +375,72 @@ impl SettingsTab {
                 "custom preset",
                 "ffmpeg args",
                 "custom slot",
+                "Built-in Presets",
+                "Custom Presets",
+                "Set as Default",
+                "Original Metadata",
+                "Target Standard",
+                "Pass Mode",
+                "Integrated LUFS",
+                "LRA (LU)",
+                "True Peak dBTP",
+                "Encoder",
+                "Quality (CRF)",
+                "Encoding Speed",
+                "Container",
+                "Resolution Limit",
+                "Audio Codec",
+                "Audio Bitrate",
+                "SVT-AV1 Tune",
+                "Film Grain Synthesis",
+                "Film Grain Denoise",
+                "Sharpness",
+                "Variance Boost",
+                "Fast Decode",
+                "Bit Depth",
+                "Rate Control",
+                "Quality (QP)",
+                "Target Bitrate",
+                "Recovery Cache",
+                "Parallel Chunks",
+                "Tile Columns",
+                "Tile Rows",
+                "ProRes Profile",
+                "DNxHR Profile",
+                "CineForm Profile",
+                "Framerate Mode",
+                "Resolution",
+                "Frame Rate",
+                "AVC-Intra Class",
+                "Audio Channels",
+                "Default MCA Labels",
+                "MXF Wrapper",
+                "Broadcast Format",
+                "Proxy Codec",
+                "Target Container",
+                "Audio Format",
+                "WAV Bit Depth",
+                "Bitrate",
+                "Animated Format",
+                "Max Dimension",
+                "Quality & Loop",
+                "Image Format",
+                "JPEG Quality",
+                "Frame Number Padding",
+                "DCP Container",
+                "Max Bitrate",
+                "Intermediate Files",
+                "Scaling",
+                "JPEG 2000 Frames",
+                "IMF Profile",
+                "Default Loop Audio",
+                "Custom FFmpeg Preset Slots",
+                "Display Name",
+                "File Suffix",
+                "Extension",
+                "FFmpeg Output Arguments",
+                "Export Slot",
+                "Import Slot",
             ],
             Self::Screenshots => &[
                 "screenshot",
@@ -299,6 +452,12 @@ impl SettingsTab {
                 "alpha channel",
                 "10-bit",
                 "12-bit",
+                "Preview Still-Frame Screenshots",
+                "Screenshot Output Folder",
+                "Use Output Folder",
+                "8-bit Source",
+                "10-bit Source",
+                "12-bit+ Source",
             ],
             Self::ScreenCapture => &[
                 "screen capture",
@@ -308,6 +467,14 @@ impl SettingsTab {
                 "hdr",
                 "cursor",
                 "auto-stop",
+                "Screen Capture Defaults",
+                "Output Folder",
+                "Capture Output Folder",
+                "Default Capture Preset",
+                "Default Frame Rate",
+                "Color Space",
+                "Audio Codec",
+                "Default Auto-Stop",
             ],
             Self::AudioWaveform => &[
                 "waveform",
@@ -327,6 +494,21 @@ impl SettingsTab {
                 "gradient",
                 "hex color",
                 "log scale",
+                "Live Audio Visualizer Preview",
+                "Visualizer Style & Appearance",
+                "Visualizer Style",
+                "Foreground Color",
+                "Gradient Color",
+                "Background Theme",
+                "Custom Hex Colors",
+                "Alpha Output",
+                "Resolution, Motion & Behavior",
+                "Resolution",
+                "Frame Rate",
+                "Opacity",
+                "Frequency Bands",
+                "Trim Player Waveform",
+                "Reset Waveform Defaults",
             ],
             Self::WatchFolder => &[
                 "watch folder",
@@ -334,7 +516,13 @@ impl SettingsTab {
                 "ignore patterns",
                 "stability delay",
                 "delete source",
-                "cleanup old outputs",
+                "Automated Watch Folder",
+                "Watched Directory",
+                "File Settling Time",
+                "Ignore Files Older Than",
+                "Auto-Delete Source After",
+                "Import Ledger Retention",
+                "Forget Imported Files",
             ],
             Self::Downloads => &[
                 "yt-dlp",
@@ -345,6 +533,16 @@ impl SettingsTab {
                 "lan",
                 "deno",
                 "growing file",
+                "Download Location",
+                "Web Downloads Folder",
+                "Web Downloader (yt-dlp)",
+                "Default Quality",
+                "Browser Cookies",
+                "Browser Profile",
+                "Filename Safety",
+                "Behavior & Safety",
+                "yt-dlp Binary",
+                "Deno JS Runtime",
             ],
             Self::Upload => &[
                 "rclone",
@@ -357,6 +555,22 @@ impl SettingsTab {
                 "filezilla",
                 "bandwidth",
                 "sidecar",
+                "Cloud Delivery & Upload Profiles",
+                "Active Profile",
+                "Profile Name",
+                "Remote & Folder",
+                "Remote Path",
+                "Default rclone Remote",
+                "SFTP Auth",
+                "SSH Key File",
+                "Password",
+                "Retry Attempts",
+                "Bandwidth Cap",
+                "Transfer Options",
+                "Checksum Verify",
+                "Sidecar Categories",
+                "Import FileZilla XML",
+                "Delete Profile",
             ],
             Self::Transcription => &[
                 "whisper",
@@ -368,6 +582,26 @@ impl SettingsTab {
                 "srt",
                 "vocabulary",
                 "embed srt",
+                "Post-Conversion Transcription & Subtitle Embedding",
+                "Default Language",
+                "Translate → EN",
+                "Speaker Style & Speed",
+                "Output Format",
+                "Max Subtitle Line Length",
+                "Custom Vocabulary",
+                "Local Whisper Model Manager",
+                "Standard Models (Multilingual)",
+                "Regional Models",
+                "NB-Whisper",
+                "KB-Whisper",
+                "VAD Timing",
+                "Min Speech",
+                "Min Silence",
+                "wav2vec2 Alignment",
+                "Whisper GGML Model File",
+                "MMS Model Folder",
+                "Reveal Models Folder",
+                "Delete All Models",
             ],
             Self::Ocr => &[
                 "ocr",
@@ -376,6 +610,9 @@ impl SettingsTab {
                 "pgs",
                 "vobsub",
                 "tessdata",
+                "Bitmap Subtitle OCR (Tesseract)",
+                "Default OCR Language",
+                "Reveal Tessdata Folder",
             ],
             Self::Analytics => &[
                 "analytics",
@@ -386,6 +623,11 @@ impl SettingsTab {
                 "ssimulacra2",
                 "quality report",
                 "reference resolution",
+                "Quality Analytics",
+                "Follow-Up Metrics",
+                "Comparison Resolution",
+                "SSIMULACRA2 Frames",
+                "VMAF Model",
             ],
             Self::Sync => &[
                 "sync",
@@ -395,6 +637,15 @@ impl SettingsTab {
                 "export settings",
                 "import settings",
                 "history sync",
+                "backup",
+                "Settings Folder Sync",
+                "Sync Folder",
+                "Sync Now",
+                "Sync History Now",
+                "Manual Backup",
+                "Export Settings…",
+                "Import Settings…",
+                "Reveal Backups",
             ],
             Self::Updates => &[
                 "updates",
@@ -402,6 +653,10 @@ impl SettingsTab {
                 "auto-update",
                 "github",
                 "version",
+                "Application Updates",
+                "Auto-Check",
+                "GitHub Releases",
+                "Download Release",
             ],
             Self::Shortcuts => &[
                 "keyboard",
@@ -412,6 +667,20 @@ impl SettingsTab {
                 "player keys",
                 "queue keys",
                 "amckeys",
+                "Keyboard Shortcuts",
+                "Built-in Reference",
+                "Import .amckeys",
+                "Export .amckeys",
+                "Category",
+                "Customized",
+                "Preset",
+                "Modified",
+                "Save As",
+                "Rename",
+                "Revert to Saved Preset",
+                "Restore Defaults",
+                "Keyboard Map Layer",
+                "Reassign & Swap",
             ],
             Self::AgentAccess => &[
                 "mcp",
@@ -423,6 +692,12 @@ impl SettingsTab {
                 "self test",
                 "json-rpc",
                 "approved folders",
+                "Local MCP Server (AI Agent Integration)",
+                "MCP Client Setup Snippets",
+                "Agent Access Policy & Approved Source Folders",
+                "Local MCP Access",
+                "Copy Configuration",
+                "Add Folder",
             ],
             Self::ToolDiagnostics => &[
                 "binaries",
@@ -436,6 +711,13 @@ impl SettingsTab {
                 "diagnostics",
                 "versions",
                 "models",
+                "Bundled & System Media Tools",
+                "Custom Path",
+                "Copy Diagnostics",
+                "Re-Detect Binaries",
+                "Binary Architecture & Health Diagnostics",
+                "Local AI / Speech Model Diagnostics",
+                "FFmpeg Encoder & Filter Capabilities",
             ],
         }
     }
@@ -596,6 +878,8 @@ pub struct SettingsView {
     page_visible: bool,
     wf_fg_hex_input: Entity<InputState>,
     wf_grad_hex_input: Entity<InputState>,
+    /// Custom hex for the foreground gradient end (`waveform_custom_fg_gradient_hex`).
+    wf_fg_grad_hex_input: Entity<InputState>,
     wf_bg_hex_input: Entity<InputState>,
     default_tc_input: Entity<InputState>,
     _waveform_timer_task: Option<Task<()>>,
@@ -615,6 +899,24 @@ pub struct SettingsView {
     pending_sync_inputs: bool,
     confirm_reset_all: bool,
     confirm_cleanup_outputs: bool,
+    /// An old-encode cleanup run is in progress (the app reports back via `finish_output_cleanup`).
+    output_cleanup_running: bool,
+    /// Error from the last old-encode cleanup run, shown under General › Output Location.
+    output_cleanup_error: Option<String>,
+    _output_cleanup_task: Option<Task<()>>,
+    /// Sidebar shows icons only (Swift's "Hide Sidebar" button).
+    sidebar_collapsed: bool,
+    /// Parsed FileZilla sites awaiting per-site selection (Settings › Upload import sheet).
+    filezilla_review_sites: Option<Vec<FileZillaSite>>,
+    filezilla_selected_ids: std::collections::HashSet<uuid::Uuid>,
+    /// Shortcuts tab: category filter (Swift's Category picker).
+    shortcut_category_filter: Option<amc_core::ShortcutCategory>,
+    /// Shortcuts tab: open Save As / Rename name prompt.
+    shortcut_name_prompt: Option<ShortcutNamePrompt>,
+    /// Shortcuts tab: preset switch waiting for "Discard Changes".
+    pending_shortcut_discard: Option<ShortcutPresetAction>,
+    /// Shortcuts tab: "Delete preset?" confirmation is showing.
+    confirm_delete_shortcut_preset: bool,
     active_slot: usize,
     syncing_inputs: bool,
     watch_warning: Option<String>,
@@ -631,6 +933,8 @@ pub struct SettingsView {
     mcp_test_report: Option<McpSelfTestReport>,
     mcp_test_running: bool,
     filename_template_input: Entity<InputState>,
+    filename_date_pattern_input: Entity<InputState>,
+    filename_counter_input: Entity<InputState>,
     output_subfolder_input: Entity<InputState>,
     comment_prefix_input: Entity<InputState>,
     comment_suffix_input: Entity<InputState>,
@@ -686,6 +990,20 @@ impl SettingsView {
         let filename_template_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("{name}{suffix}");
             s.set_value(settings.filename_template.clone(), window, cx);
+            s
+        });
+        let filename_date_pattern_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Custom pattern, e.g. yyyyMMdd_HHmm");
+            s.set_value(
+                settings.filename_processing.date_pattern.clone().unwrap_or_default(),
+                window,
+                cx,
+            );
+            s
+        });
+        let filename_counter_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("1");
+            s.set_value(settings.filename_processing.next_counter.to_string(), window, cx);
             s
         });
         let output_subfolder_input = cx.new(|cx| {
@@ -874,6 +1192,15 @@ impl SettingsView {
         let shortcut_preset_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Preset name (e.g. DaVinci, Premiere)…")
         });
+        let sub_shortcut_preset_name = cx.subscribe_in(
+            &shortcut_preset_name_input,
+            window,
+            |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_shortcut_name_prompt(cx);
+                }
+            },
+        );
         let sub_shortcut_search =
             cx.subscribe_in(&shortcut_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -917,6 +1244,36 @@ impl SettingsView {
                         this.settings.filename_custom_template_enabled = true;
                     }
                     this.settings.filename_template = val;
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_fn_date_pattern = cx.subscribe_in(
+            &filename_date_pattern_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().to_string();
+                this.settings.filename_processing.date_pattern =
+                    (!val.trim().is_empty()).then_some(val);
+                this.commit(cx);
+            },
+        );
+        let sub_fn_counter = cx.subscribe_in(
+            &filename_counter_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                // Ignore partial or invalid input; the field resyncs from settings later.
+                if let Ok(next) = state.read(cx).value().trim().parse::<u64>()
+                    && next >= 1
+                    && next != this.settings.filename_processing.next_counter
+                {
+                    this.settings.filename_processing.next_counter = next;
                     this.commit(cx);
                 }
             },
@@ -1245,6 +1602,19 @@ impl SettingsView {
             );
             s
         });
+        let wf_fg_grad_hex_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("#A78BFA (optional)");
+            s.set_value(
+                settings
+                    .preset_options
+                    .waveform_custom_fg_gradient_hex
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+            s
+        });
         let wf_grad_hex_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("#818CF8 (optional)");
             s.set_value(
@@ -1319,6 +1689,7 @@ impl SettingsView {
             page_visible: false,
             wf_fg_hex_input,
             wf_grad_hex_input,
+            wf_fg_grad_hex_input,
             wf_bg_hex_input,
             default_tc_input,
             _waveform_timer_task: None,
@@ -1337,6 +1708,16 @@ impl SettingsView {
             pending_sync_inputs: false,
             confirm_reset_all: false,
             confirm_cleanup_outputs: false,
+            output_cleanup_running: false,
+            output_cleanup_error: None,
+            _output_cleanup_task: None,
+            sidebar_collapsed: false,
+            filezilla_review_sites: None,
+            filezilla_selected_ids: Default::default(),
+            shortcut_category_filter: None,
+            shortcut_name_prompt: None,
+            pending_shortcut_discard: None,
+            confirm_delete_shortcut_preset: false,
             active_slot: 0,
             syncing_inputs: false,
             watch_warning: None,
@@ -1353,6 +1734,8 @@ impl SettingsView {
             mcp_test_report: None,
             mcp_test_running: false,
             filename_template_input,
+            filename_date_pattern_input,
+            filename_counter_input,
             output_subfolder_input,
             comment_prefix_input,
             comment_suffix_input,
@@ -1381,7 +1764,10 @@ impl SettingsView {
             _subscriptions: vec![
                 sub_search,
                 sub_shortcut_search,
+                sub_shortcut_preset_name,
                 sub_tpl,
+                sub_fn_date_pattern,
+                sub_fn_counter,
                 sub_out_sub,
                 sub_c_prefix,
                 sub_c_suffix,
@@ -1412,7 +1798,48 @@ impl SettingsView {
         view.refresh_versions(cx);
         view.refresh_synced_history_devices();
         view.start_waveform_preview_loop(cx);
+        view.start_output_cleanup_schedule(cx);
         view
+    }
+
+    /// Automatic old-encode cleanup (Swift `OutputFolderCleanupService`): shortly after
+    /// launch and then hourly, while it is enabled.
+    fn start_output_cleanup_schedule(&mut self, cx: &mut Context<Self>) {
+        self._output_cleanup_task = Some(cx.spawn(async move |this, cx| {
+            let mut delay = Duration::from_secs(15);
+            loop {
+                cx.background_executor().timer(delay).await;
+                delay = Duration::from_secs(3600);
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if view.settings.output_cleanup_enabled {
+                            view.request_output_cleanup(cx);
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Asks the app to run an old-encode cleanup, unless one is already running.
+    fn request_output_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.output_cleanup_running {
+            return;
+        }
+        self.output_cleanup_running = true;
+        self.output_cleanup_error = None;
+        cx.emit(SettingsEvent::CleanupOutputs);
+        cx.notify();
+    }
+
+    /// Records the result of a cleanup run requested with `SettingsEvent::CleanupOutputs`.
+    pub fn finish_output_cleanup(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.output_cleanup_running = false;
+        self.output_cleanup_error = error;
+        cx.notify();
     }
 
     fn refresh_synced_history_devices(&mut self) {
@@ -1509,6 +1936,56 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Set the next `{counter}` value from a button and mirror it in the counter field.
+    fn set_next_filename_counter(&mut self, next: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let next = next.max(1);
+        self.settings.filename_processing.next_counter = next;
+        self.filename_counter_input.update(cx, |i, cx| {
+            i.set_value(next.to_string(), window, cx);
+        });
+        self.commit(cx);
+    }
+
+    /// Use one of the built-in `{date}` formats, clearing any custom pattern.
+    fn set_filename_date_format(
+        &mut self,
+        format: amc_core::CommentDateFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.filename_date_format = format;
+        self.settings.filename_processing.date_pattern = None;
+        self.filename_date_pattern_input.update(cx, |i, cx| {
+            i.set_value(String::new(), window, cx);
+        });
+        self.commit(cx);
+    }
+
+    /// Collapse the sidebar to icons only, or expand it again. Collapsing clears the
+    /// search filter, because the search field is hidden while collapsed.
+    fn set_sidebar_collapsed(
+        &mut self,
+        collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_collapsed = collapsed;
+        if collapsed && !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.search_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Expand the sidebar and put the cursor in the settings search field (⌘F / Ctrl+F).
+    pub(super) fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = false;
+        self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
+        cx.notify();
+    }
+
     /// Jump directly to the Presets tab (or Audio Waveform tab for WaveformVideo)
     /// with the requested preset focused.
     pub fn open_preset_settings(
@@ -1544,6 +2021,19 @@ impl SettingsView {
         let tpl = self.settings.filename_template.clone();
         self.filename_template_input.update(cx, |i, cx| {
             i.set_value(tpl, window, cx);
+        });
+        let date_pattern = self
+            .settings
+            .filename_processing
+            .date_pattern
+            .clone()
+            .unwrap_or_default();
+        self.filename_date_pattern_input.update(cx, |i, cx| {
+            i.set_value(date_pattern, window, cx);
+        });
+        let next_counter = self.settings.filename_processing.next_counter.to_string();
+        self.filename_counter_input.update(cx, |i, cx| {
+            i.set_value(next_counter, window, cx);
         });
         let sub_name = self.settings.output_destination.custom_subfolder_name.clone();
         self.output_subfolder_input.update(cx, |i, cx| {
@@ -1658,6 +2148,14 @@ impl SettingsView {
             .unwrap_or_default();
         self.wf_grad_hex_input
             .update(cx, |i, cx| i.set_value(wf_grad, window, cx));
+        let wf_fg_grad = self
+            .settings
+            .preset_options
+            .waveform_custom_fg_gradient_hex
+            .clone()
+            .unwrap_or_default();
+        self.wf_fg_grad_hex_input
+            .update(cx, |i, cx| i.set_value(wf_fg_grad, window, cx));
         let wf_bg = self
             .settings
             .preset_options
@@ -1725,6 +2223,28 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Screen capture output folder, resolving "not set" to the default as the Capture page does.
+    fn capture_output_dir(&self) -> PathBuf {
+        self.settings
+            .capture
+            .output_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(amc_core::default_capture_dir)
+    }
+
+    /// Opens `dir` in the platform file manager. A missing folder is created first, as the
+    /// app would on first use anyway.
+    fn reveal_folder(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
+        match std::fs::create_dir_all(dir) {
+            Ok(()) => crate::reveal_path_on_disk(dir),
+            Err(err) => {
+                self.settings_notice = Some(format!("Couldn't open {}: {err}", dir.display()));
+                cx.notify();
+            }
+        }
+    }
+
     fn pick_folder(&mut self, title: &'static str, target: FolderTarget, cx: &mut Context<Self>) {
         let initial = match target {
             FolderTarget::Output => Some(self.settings.output_dir.clone()),
@@ -1738,6 +2258,7 @@ impl SettingsView {
                 .clone()
                 .or_else(|| Some(self.settings.output_dir.clone())),
             FolderTarget::SettingsSync => self.settings.settings_sync_folder.clone(),
+            FolderTarget::Capture => Some(self.capture_output_dir()),
         };
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -1789,6 +2310,9 @@ impl SettingsView {
                         }
                         FolderTarget::SettingsSync => {
                             view.settings.settings_sync_folder = Some(dir);
+                        }
+                        FolderTarget::Capture => {
+                            view.settings.capture.output_dir = Some(dir);
                         }
                     }
                     view.commit(cx);
@@ -1895,6 +2419,20 @@ impl SettingsView {
 
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShortcutNamePrompt {
+    SaveAs,
+    Rename,
+}
+
+/// A preset change that replaces the current shortcuts (Swift `PresetAction`).
+#[derive(Clone)]
+enum ShortcutPresetAction {
+    /// Switch to a saved preset; `None` is the built-in defaults.
+    SwitchTo(Option<String>),
+    Import(String, ShortcutMap),
+}
+
 enum FolderTarget {
     Output,
     Download,
@@ -1902,6 +2440,7 @@ enum FolderTarget {
     Wav2Vec2Model,
     Screenshot,
     SettingsSync,
+    Capture,
 }
 
 impl Render for SettingsView {
@@ -2001,8 +2540,9 @@ impl Render for SettingsView {
                                 })
                                 .collect();
                         let has_query = !self.search_query.trim().is_empty();
+                        let collapsed = self.sidebar_collapsed;
                         div()
-                            .w(px(224.0))
+                            .w(if collapsed { px(52.0) } else { px(224.0) })
                             .flex_shrink_0()
                             .h_full()
                             .bg(design::surface::PANEL)
@@ -2011,41 +2551,53 @@ impl Render for SettingsView {
                             .shadow(design::shadow::plane_right())
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .pt_2p5()
-                                    .pb_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.search_input).small()),
-                                    )
-                                    .when(has_query, |el| {
-                                        el.child(
-                                            Button::new("settings-search-clear")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("×")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.search_query.clear();
-                                                    this.search_input.update(cx, |inp, cx| {
-                                                        inp.set_value(String::new(), window, cx);
-                                                    });
-                                                    cx.notify();
-                                                })),
+                            .when(!collapsed, |el| {
+                                el.child(
+                                    div()
+                                        .px_2p5()
+                                        .pt_2p5()
+                                        .pb_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.search_input).small()),
                                         )
-                                    }),
-                            )
+                                        .when(has_query, |el| {
+                                            el.child(
+                                                Button::new("settings-search-clear")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("×")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.search_query.clear();
+                                                            this.search_input.update(
+                                                                cx,
+                                                                |inp, cx| {
+                                                                    inp.set_value(
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("settings-sidebar-scroll")
                                     .flex_1()
                                     .min_h_0()
                                     .px_2()
+                                    .when(collapsed, |el| el.pt_2p5())
                                     .pb_3()
                                     .overflow_y_scroll()
                                     .flex()
@@ -2087,7 +2639,14 @@ impl Render for SettingsView {
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
-                                                    .justify_start()
+                                                    .when(collapsed, |el| {
+                                                        el.justify_center().tooltip(
+                                                            design::tooltip(t.label_for(
+                                                                self.settings.app_language,
+                                                            )),
+                                                        )
+                                                    })
+                                                    .when(!collapsed, |el| el.justify_start())
                                                     .gap_2p5()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if this.tab != t {
@@ -2101,26 +2660,26 @@ impl Render for SettingsView {
                                                         cx.notify();
                                                     }))
                                                     .child(icon(t.icon(), 16.0, rgb(0x3b82f6)))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_xs()
-                                                            .font_weight(if active {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(fg)
-                                                            .truncate()
-                                                            .child(
-                                                                t.label_for(
+                                                    .when(!collapsed, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .font_weight(if active {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(fg)
+                                                                .truncate()
+                                                                .child(t.label_for(
                                                                     self.settings.app_language,
-                                                                ),
-                                                            ),
-                                                    ),
+                                                                )),
+                                                        )
+                                                    }),
                                             )
-                                            .when_some(matched_term, |el, term| {
+                                            .when_some(matched_term.filter(|_| !collapsed), |el, term| {
                                                 el.child(
                                                     div()
                                                         .pl_7()
@@ -2132,6 +2691,30 @@ impl Render for SettingsView {
                                                 )
                                             })
                                     })),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1p5()
+                                    .border_t(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
+                                    .flex()
+                                    .when(collapsed, |el| el.justify_center())
+                                    .child(
+                                        Button::new("settings-sidebar-toggle")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if collapsed { "»" } else { "«" })
+                                            .tooltip(if collapsed {
+                                                "Show Sidebar"
+                                            } else {
+                                                "Hide Sidebar"
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_sidebar_collapsed(!collapsed, window, cx);
+                                            })),
+                                    ),
                             )
                     })
                     .child(if is_presets_tab {
@@ -2182,6 +2765,9 @@ impl Render for SettingsView {
                             .into_any_element()
                     }),
             )
+            .when_some(self.filezilla_review_sites.clone(), |el, sites| {
+                el.child(self.render_filezilla_import_sheet(&sites, cx))
+            })
             .when(self.show_builtin_shortcuts, |el| {
                 let muted = cx.theme().muted_foreground;
                 let mono = cx.theme().mono_font_family.clone();
@@ -2206,6 +2792,9 @@ impl Render for SettingsView {
                     ("Queue", "Ctrl+S (macOS) / Alt+S", "Cycle Queue Sort Mode"),
                     ("Queue", "Ctrl/Cmd+Shift+I", "Import Memory Card"),
                     ("Queue", "Alt+D (Ctrl+D on macOS)", "Toggle Date Tag on Selected Clip"),
+                    ("Settings", "Ctrl/Cmd+F", "Show Sidebar and Search Settings"),
+                    ("Settings", "Ctrl+1…9 / Ctrl+0", "General, Metadata, Presets, Screen Capture, Waveform, Watch Folder, Downloads, Upload, Transcription / Analytics"),
+                    ("Settings", "Ctrl+A / Ctrl+K", "Updates / Shortcuts"),
                 ];
                 el.child(
                     div()
@@ -2326,6 +2915,29 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn quick_jump_keys_match_the_swift_settings_shortcuts() {
+        let expected = [
+            ("1", SettingsTab::General),
+            ("2", SettingsTab::Metadata),
+            ("3", SettingsTab::Presets),
+            ("4", SettingsTab::ScreenCapture),
+            ("5", SettingsTab::AudioWaveform),
+            ("6", SettingsTab::WatchFolder),
+            ("7", SettingsTab::Downloads),
+            ("8", SettingsTab::Upload),
+            ("9", SettingsTab::Transcription),
+            ("0", SettingsTab::Analytics),
+            ("a", SettingsTab::Updates),
+            ("K", SettingsTab::Shortcuts),
+        ];
+        for (key, tab) in expected {
+            assert_eq!(SettingsTab::for_quick_jump_key(key), Some(tab), "key {key}");
+        }
+        assert_eq!(SettingsTab::for_quick_jump_key("b"), None);
+        assert_eq!(SettingsTab::for_quick_jump_key("10"), None);
+    }
+
+    #[::core::prelude::v1::test]
     fn settings_tab_search_matches_relevant_tabs() {
         assert_eq!(SettingsTab::ALL.len(), 21);
         assert!(SettingsTab::AgentAccess.matches_query("mcp").is_some());
@@ -2334,6 +2946,17 @@ mod tests {
         assert!(SettingsTab::AudioWaveform.matches_query("visualizer").is_some());
         assert!(SettingsTab::Analytics.matches_query("vmaf").is_some());
         assert!(SettingsTab::ToolDiagnostics.matches_query("xpsnr").is_some());
+        // Individual setting labels from each pane are searchable too (Swift parity).
+        assert_eq!(
+            SettingsTab::General.matches_query("delete old encodes"),
+            Some(Some("delete old encodes"))
+        );
+        assert!(SettingsTab::General.matches_query("prevent system sleep").is_some());
+        assert!(SettingsTab::Presets.matches_query("film grain").is_some());
+        assert!(SettingsTab::FileNames.matches_query("custom date pattern").is_some());
+        assert!(SettingsTab::Upload.matches_query("bandwidth cap").is_some());
+        assert!(SettingsTab::AudioWaveform.matches_query("frequency bands").is_some());
+        assert!(SettingsTab::Shortcuts.matches_query("restore defaults").is_some());
         assert!(
             SettingsTab::General
                 .matches_query("nonexistent_xyz_setting")

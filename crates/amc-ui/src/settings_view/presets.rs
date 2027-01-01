@@ -1014,6 +1014,33 @@ impl SettingsView {
             )
     }
 
+    /// "Encoder" row for the shared hardware encoder used by ProRes (VideoToolbox on macOS)
+    /// and Proxy. H.264, H.265 and AV1 each pick their own encoder.
+    fn shared_encoder_row(&self, id_prefix: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let current = self.settings.preset_options.hardware_accel;
+        Self::preset_form_row(
+            fg,
+            "Encoder",
+            HardwareAccel::all()
+                .iter()
+                .copied()
+                .map(|hw| {
+                    let b = Button::new(SharedString::from(format!("{id_prefix}-{hw:?}")))
+                        .xsmall()
+                        .label(hw.label());
+                    let b = if current == hw { b.primary() } else { b.outline() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.preset_options.hardware_accel = hw;
+                        this.commit(cx);
+                    }))
+                    .into_any_element()
+                })
+                .collect(),
+        )
+        .into_any_element()
+    }
+
     fn append_web_codec_preset_rows(
         &self,
         selected: ExportPreset,
@@ -1025,23 +1052,33 @@ impl SettingsView {
         let opts = &self.settings.preset_options;
         match selected {
             ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 => {
+                // Each of these codecs keeps its own settings (Swift parity).
+                let codec = opts.web_codec(selected);
                 detail_rows.push(
                     Self::preset_form_row(fg, 
                         "Encoder",
                         HardwareAccel::all()
                             .iter()
                             .copied()
+                            // AV1 has no VideoToolbox encoder; it would silently fall back to software.
+                            .filter(|hw| {
+                                selected != ExportPreset::Av1 || *hw != HardwareAccel::VideoToolbox
+                            })
                             .map(|hw| {
                                 let b = Button::new(SharedString::from(format!("pmd-hw-{hw:?}")))
                                     .xsmall()
                                     .label(hw.label());
-                                let b = if opts.hardware_accel == hw {
+                                let b = if codec.hardware_accel == hw {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.hardware_accel = hw;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.hardware_accel = hw;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1060,13 +1097,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-q-{q:?}")))
                                     .xsmall()
                                     .label(q.label());
-                                let b = if opts.quality == q {
+                                let b = if codec.quality == q {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.quality = q;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.quality = q;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1085,13 +1126,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-sp-{sp:?}")))
                                     .xsmall()
                                     .label(sp.label());
-                                let b = if opts.speed == sp {
+                                let b = if codec.speed == sp {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.speed = sp;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.speed = sp;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1110,20 +1155,22 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-c-{c:?}")))
                                     .xsmall()
                                     .label(c.label());
-                                let b = if opts.container == c {
+                                let b = if codec.container == c {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.container = c;
-                                    // Opus is MKV-only; auto-reset to AAC when switching away from MKV (Swift parity)
-                                    if c != CodecContainer::Mkv
-                                        && this.settings.preset_options.audio_format
-                                            == CodecAudioFormat::Opus
+                                    if let Some(codec) =
+                                        this.settings.preset_options.web_codec_mut(selected)
                                     {
-                                        this.settings.preset_options.audio_format =
-                                            CodecAudioFormat::Aac;
+                                        codec.container = c;
+                                        // Opus is MKV-only; auto-reset to AAC when switching away from MKV (Swift parity)
+                                        if c != CodecContainer::Mkv
+                                            && codec.audio_format == CodecAudioFormat::Opus
+                                        {
+                                            codec.audio_format = CodecAudioFormat::Aac;
+                                        }
                                     }
                                     this.commit(cx);
                                 }))
@@ -1143,13 +1190,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-r-{r:?}")))
                                     .xsmall()
                                     .label(r.label());
-                                let b = if opts.resolution_limit == r {
+                                let b = if codec.resolution_limit == r {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.resolution_limit = r;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.resolution_limit = r;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1166,19 +1217,23 @@ impl SettingsView {
                             .copied()
                             .filter(|a| {
                                 *a != CodecAudioFormat::Opus
-                                    || opts.container == CodecContainer::Mkv
+                                    || codec.container == CodecContainer::Mkv
                             })
                             .map(|a| {
                                 let b = Button::new(SharedString::from(format!("pmd-a-{a:?}")))
                                     .xsmall()
                                     .label(a.label());
-                                let b = if opts.audio_format == a {
+                                let b = if codec.audio_format == a {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.audio_format = a;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.audio_format = a;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1197,13 +1252,17 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-br-{br:?}")))
                                     .xsmall()
                                     .label(br.label());
-                                let b = if opts.audio_bitrate == br {
+                                let b = if codec.audio_bitrate == br {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.audio_bitrate = br;
+                                    if let Some(c) =
+                                        this.settings.preset_options.web_codec_mut(selected)
+                                    {
+                                        c.audio_bitrate = br;
+                                    }
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -1965,7 +2024,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
         let opts = &self.settings.preset_options;
         match selected {
             ExportPreset::ProRes => {
@@ -1994,6 +2052,10 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                // Only macOS has a hardware ProRes encoder (VideoToolbox).
+                if cfg!(target_os = "macos") {
+                    detail_rows.push(self.shared_encoder_row("pmd-pr-hw", cx));
+                }
             }
             ExportPreset::DnxHr => {
                 detail_rows.push(
@@ -2174,81 +2236,6 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
-                    )
-                    .into_any_element(),
-                );
-                detail_rows.push(
-                    Self::preset_form_row(fg, 
-                        "Custom Hex Colors",
-                        vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(muted).child("FG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("BG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("Grad"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                                .child(
-                                    Button::new("pmd-wf-hex-apply")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Apply Hex")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let parse_opt = |s: &str| {
-                                                let t = s.trim();
-                                                if t.is_empty() {
-                                                    None
-                                                } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                    Some(t.to_string())
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
-                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
-                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
-                                            this.settings.preset_options.waveform_custom_fg_hex =
-                                                parse_opt(&fg_raw);
-                                            this.settings.preset_options.waveform_custom_bg_hex =
-                                                parse_opt(&bg_raw);
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex =
-                                                parse_opt(&gr_raw);
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pmd-wf-hex-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.settings.preset_options.waveform_custom_fg_hex = None;
-                                            this.settings.preset_options.waveform_custom_bg_hex = None;
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex = None;
-                                            this.wf_fg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_bg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_grad_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        ],
                     )
                     .into_any_element(),
                 );
@@ -2665,6 +2652,11 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                if opts.proxy_codec == ProxyCodec::Hevc
+                    || (opts.proxy_codec == ProxyCodec::ProRes && cfg!(target_os = "macos"))
+                {
+                    detail_rows.push(self.shared_encoder_row("pmd-px-hw", cx));
+                }
             }
             _ => {}
         }
@@ -2760,6 +2752,64 @@ impl SettingsView {
                         .into_any_element(),
                     );
                 }
+                if opts.audio_only_format == AudioOnlyFormat::Mp4Aac {
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "Audio Codec",
+                            amc_core::AudioOnlyMp4Codec::ALL
+                                .iter()
+                                .copied()
+                                .map(|c| {
+                                    let b = Button::new(SharedString::from(format!("pmd-aomc-{c:?}")))
+                                        .xsmall()
+                                        .label(c.label());
+                                    let b = if opts.audio_only_mp4_codec == c {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.audio_only_mp4_codec = c;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                let uses_bitrate = match opts.audio_only_format {
+                    AudioOnlyFormat::Wav | AudioOnlyFormat::Flac => false,
+                    AudioOnlyFormat::Mp4Aac => opts.audio_only_mp4_codec.requires_bitrate(),
+                    AudioOnlyFormat::Aac | AudioOnlyFormat::Mp3 | AudioOnlyFormat::Opus => true,
+                };
+                if uses_bitrate {
+                    let current = opts.effective_audio_only_bitrate();
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "Bitrate",
+                            AudioBitrate::ALL
+                                .iter()
+                                .copied()
+                                .map(|br| {
+                                    let b = Button::new(SharedString::from(format!("pmd-aobr-{br:?}")))
+                                        .xsmall()
+                                        .label(br.label());
+                                    let b = if current == br { b.primary() } else { b.outline() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.audio_only_bitrate = Some(br);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
             }
             ExportPreset::AnimatedStill => {
                 detail_rows.push(
@@ -2784,81 +2834,6 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
-                    )
-                    .into_any_element(),
-                );
-                detail_rows.push(
-                    Self::preset_form_row(fg, 
-                        "Custom Hex Colors",
-                        vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(muted).child("FG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("BG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("Grad"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                                .child(
-                                    Button::new("pmd-wf-hex-apply")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Apply Hex")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let parse_opt = |s: &str| {
-                                                let t = s.trim();
-                                                if t.is_empty() {
-                                                    None
-                                                } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                    Some(t.to_string())
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
-                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
-                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
-                                            this.settings.preset_options.waveform_custom_fg_hex =
-                                                parse_opt(&fg_raw);
-                                            this.settings.preset_options.waveform_custom_bg_hex =
-                                                parse_opt(&bg_raw);
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex =
-                                                parse_opt(&gr_raw);
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pmd-wf-hex-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.settings.preset_options.waveform_custom_fg_hex = None;
-                                            this.settings.preset_options.waveform_custom_bg_hex = None;
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex = None;
-                                            this.wf_fg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_bg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_grad_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        ],
                     )
                     .into_any_element(),
                 );
@@ -2973,7 +2948,7 @@ impl SettingsView {
             }
             ExportPreset::WaveformVideo => {
                 // Live animated WaveformStylePreview (Swift `WaveformSettingsView` parity)
-                let (wf_w, wf_h) = opts.waveform_resolution.dimensions();
+                let (wf_w, wf_h) = opts.waveform_dimensions();
                 let (box_w, box_h) = if wf_w > wf_h {
                     (288.0f32, 162.0f32)
                 } else if wf_h > wf_w {
@@ -3156,18 +3131,38 @@ impl SettingsView {
                                 let b = Button::new(SharedString::from(format!("pmd-wfr-{r:?}")))
                                     .xsmall()
                                     .label(r.label());
-                                let b = if opts.waveform_resolution == r {
+                                let b = if !opts.waveform_custom_size && opts.waveform_resolution == r {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_resolution = r;
+                                    this.settings.preset_options.waveform_custom_size = false;
                                     this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
                             })
+                            .chain(std::iter::once({
+                                // Aspect ratio and short edge are edited in the Audio Waveform tab.
+                                let label = if opts.waveform_custom_size {
+                                    format!(
+                                        "Custom {} · {wf_w}×{wf_h}",
+                                        opts.waveform_aspect_ratio.label()
+                                    )
+                                } else {
+                                    "Custom…".to_string()
+                                };
+                                let b = Button::new("pmd-wfr-custom").xsmall().label(label);
+                                let b = if opts.waveform_custom_size { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.preset_options.waveform_custom_size = true;
+                                    this.render_waveform_preview_frame();
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            }))
                             .collect(),
                     )
                     .into_any_element(),
@@ -3258,73 +3253,7 @@ impl SettingsView {
                     Self::preset_form_row(fg, 
                         "Custom Hex Colors",
                         vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(muted).child("FG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("BG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("Grad"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                                .child(
-                                    Button::new("pmd-wf-hex-apply")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Apply Hex")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let parse_opt = |s: &str| {
-                                                let t = s.trim();
-                                                if t.is_empty() {
-                                                    None
-                                                } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                    Some(t.to_string())
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
-                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
-                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
-                                            this.settings.preset_options.waveform_custom_fg_hex =
-                                                parse_opt(&fg_raw);
-                                            this.settings.preset_options.waveform_custom_bg_hex =
-                                                parse_opt(&bg_raw);
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex =
-                                                parse_opt(&gr_raw);
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pmd-wf-hex-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.settings.preset_options.waveform_custom_fg_hex = None;
-                                            this.settings.preset_options.waveform_custom_bg_hex = None;
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex = None;
-                                            this.wf_fg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_bg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_grad_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .into_any_element(),
+                            self.waveform_hex_colors_editor("pmd-wf", cx),
                         ],
                     )
                     .into_any_element(),
@@ -3332,7 +3261,7 @@ impl SettingsView {
                 detail_rows.push(
                     Self::preset_form_row(fg, 
                         "Frame Rate",
-                        [15u32, 24, 30, 60]
+                        [15u32, 24, 25, 30, 50, 60]
                             .into_iter()
                             .map(|fps| {
                                 let b = Button::new(SharedString::from(format!("pmd-wffps-{fps}")))
@@ -3568,81 +3497,6 @@ impl SettingsView {
                 );
                 detail_rows.push(
                     Self::preset_form_row(fg, 
-                        "Custom Hex Colors",
-                        vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(muted).child("FG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("BG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("Grad"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                                .child(
-                                    Button::new("pmd-wf-hex-apply")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Apply Hex")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let parse_opt = |s: &str| {
-                                                let t = s.trim();
-                                                if t.is_empty() {
-                                                    None
-                                                } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                    Some(t.to_string())
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
-                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
-                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
-                                            this.settings.preset_options.waveform_custom_fg_hex =
-                                                parse_opt(&fg_raw);
-                                            this.settings.preset_options.waveform_custom_bg_hex =
-                                                parse_opt(&bg_raw);
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex =
-                                                parse_opt(&gr_raw);
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pmd-wf-hex-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.settings.preset_options.waveform_custom_fg_hex = None;
-                                            this.settings.preset_options.waveform_custom_bg_hex = None;
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex = None;
-                                            this.wf_fg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_bg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_grad_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        ],
-                    )
-                    .into_any_element(),
-                );
-                detail_rows.push(
-                    Self::preset_form_row(fg, 
                         "Frame Rate",
                         [24u32, 25, 30, 48]
                             .into_iter()
@@ -3712,25 +3566,244 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
-            }
-            ExportPreset::Imf => {
+                // Swift parity: Scaling picker and "Keep JP2 image sequence" (PresetSettingsView.swift:512-527).
                 detail_rows.push(
-                    Self::preset_form_row(fg, 
-                        "IMF Profile",
-                        ImfProfile::ALL
+                    Self::preset_form_row(
+                        fg,
+                        "Scaling",
+                        amc_core::DcpScalingMode::ALL
                             .iter()
                             .copied()
-                            .map(|p| {
-                                let b = Button::new(SharedString::from(format!("pmd-imf-{p:?}")))
+                            .map(|m| {
+                                let b = Button::new(SharedString::from(format!("pmd-dcpsc-{m:?}")))
                                     .xsmall()
-                                    .label(p.label());
-                                let b = if opts.imf_profile == p {
+                                    .label(m.label());
+                                let b = if opts.dcp_scaling_mode == m {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.imf_profile = p;
+                                    this.settings.preset_options.dcp_scaling_mode = m;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "JPEG 2000 Frames",
+                        vec![{
+                            let keep = opts.dcp_keep_jp2_frames;
+                            let b = Button::new("pmd-dcp-keep-jp2").xsmall().label(if keep {
+                                "Keep as Image Sequence: On"
+                            } else {
+                                "Keep as Image Sequence: Off"
+                            });
+                            let b = if keep { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.preset_options.dcp_keep_jp2_frames =
+                                    !this.settings.preset_options.dcp_keep_jp2_frames;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        }],
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(
+                            "Fill crops the picture to fill the DCP frame; Fit adds black bars to keep the whole picture. \
+                             Kept frames are written to the package's jp2 folder.",
+                        )
+                        .into_any_element(),
+                );
+            }
+            ExportPreset::Imf => {
+                let is_prores = opts.imf_profile.is_prores();
+                detail_rows.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(
+                            "Experimental IMF export. Validate the package in your target mastering or delivery tool before use. \
+                             This version writes a single video track and one PCM audio track; packaged subtitles and \
+                             multi-track audio are not yet supported.",
+                        )
+                        .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Video Essence",
+                        [(false, "JPEG 2000 (App 2E)"), (true, "ProRes (RDD 45)")]
+                            .into_iter()
+                            .map(|(prores, label)| {
+                                let b = Button::new(SharedString::from(format!(
+                                    "pmd-imf-essence-{prores}"
+                                )))
+                                .xsmall()
+                                .label(label);
+                                let b = if is_prores == prores { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    let current = this.settings.preset_options.imf_profile;
+                                    if current.is_prores() != prores {
+                                        this.settings.preset_options.imf_profile = if prores {
+                                            ImfProfile::Rdd45ProResHq
+                                        } else {
+                                            ImfProfile::App2eJ2k
+                                        };
+                                        this.commit(cx);
+                                    }
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                if is_prores {
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "ProRes Profile",
+                            ImfProfile::ALL
+                                .iter()
+                                .copied()
+                                .filter_map(|p| p.prores_label().map(|label| (p, label)))
+                                .map(|(p, label)| {
+                                    let b = Button::new(SharedString::from(format!("pmd-imf-{p:?}")))
+                                        .xsmall()
+                                        .label(label);
+                                    let b = if opts.imf_profile == p { b.primary() } else { b.outline() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.imf_profile = p;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Resolution",
+                        amc_core::ImfResolution::ALL
+                            .iter()
+                            .copied()
+                            .map(|r| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-res-{r:?}")))
+                                    .xsmall()
+                                    .label(r.label());
+                                let b = if opts.imf_resolution == r { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.imf_resolution = r;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Frame Rate",
+                        amc_core::ImfFrameRate::ALL
+                            .iter()
+                            .copied()
+                            .map(|r| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-fps-{r:?}")))
+                                    .xsmall()
+                                    .label(r.label());
+                                let b = if opts.imf_frame_rate == r { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.imf_frame_rate = r;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Color",
+                        amc_core::ImfColorEncoding::ALL
+                            .iter()
+                            .copied()
+                            .map(|c| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-color-{c:?}")))
+                                    .xsmall()
+                                    .label(c.label());
+                                let b = if opts.imf_color == c { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.imf_color = c;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                if !is_prores {
+                    detail_rows.push(
+                        Self::preset_form_row(
+                            fg,
+                            "Video Bitrate",
+                            [100u32, 150, 200, 250]
+                                .into_iter()
+                                .map(|mbps| {
+                                    let b = Button::new(SharedString::from(format!(
+                                        "pmd-imf-br-{mbps}"
+                                    )))
+                                    .xsmall()
+                                    .label(format!("{mbps} Mb/s"));
+                                    let b = if opts.imf_j2k_bitrate_mbps == mbps {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.imf_j2k_bitrate_mbps = mbps;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                detail_rows.push(
+                    Self::preset_form_row(
+                        fg,
+                        "Scaling",
+                        amc_core::DcpScalingMode::ALL
+                            .iter()
+                            .copied()
+                            .map(|m| {
+                                let b = Button::new(SharedString::from(format!("pmd-imf-scale-{m:?}")))
+                                    .xsmall()
+                                    .label(m.label())
+                                    .disabled(opts.imf_resolution == amc_core::ImfResolution::Source);
+                                let b = if opts.imf_scaling_mode == m { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.imf_scaling_mode = m;
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -3759,6 +3832,19 @@ impl SettingsView {
                         }],
                     )
                     .into_any_element(),
+                );
+                detail_rows.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(if is_prores {
+                            "Apple ProRes video in MXF (RDD 45), PCM audio and CPL/PKL/ASSETMAP manifests. \
+                             Scaling applies when Resolution changes the frame size."
+                        } else {
+                            "JPEG 2000 video in MXF (App 2E), one PCM audio track, and CPL/PKL/ASSETMAP manifests. \
+                             Scaling applies when Resolution changes the frame size."
+                        })
+                        .into_any_element(),
                 );
             }
             ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound => {
