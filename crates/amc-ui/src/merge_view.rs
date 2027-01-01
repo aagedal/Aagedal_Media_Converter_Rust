@@ -190,6 +190,21 @@ impl TrackVisualStyle {
     }
 }
 
+/// Applies a signed shuttle speed to the player: negative plays backwards.
+fn apply_shuttle_rate(player: &mut MpvPlayer, speed: f64) {
+    let _ = player.set_reverse(speed < 0.0);
+    let _ = player.set_speed(speed.abs().max(0.1));
+}
+
+/// "1×", "1.5×", "-3×".
+fn shuttle_rate_label(speed: f64) -> String {
+    if speed.fract().abs() < 1e-9 {
+        format!("{speed:.0}×")
+    } else {
+        format!("{speed:.1}×")
+    }
+}
+
 fn normalized_range(range_in: Option<f64>, range_out: Option<f64>, total: f64) -> Option<(f64, f64)> {
     let total = total.max(0.0);
     if total <= 0.05 {
@@ -637,10 +652,10 @@ impl MergeView {
         self.is_playing = false;
         self.shuttle_speed = 1.0;
         if let Some(player) = &self.player
-            && let Ok(p) = player.lock()
+            && let Ok(mut p) = player.lock()
         {
             let _ = p.set_paused(true);
-            let _ = p.set_speed(1.0);
+            apply_shuttle_rate(&mut p, 1.0);
         }
         cx.notify();
     }
@@ -1230,11 +1245,11 @@ impl MergeView {
                         if state.file_loaded && state.duration > 0.05 {
                             view.pending_seek_source_time = None;
                             if let Some(pl) = &view.player
-                                && let Ok(p) = pl.lock()
+                                && let Ok(mut p) = pl.lock()
                             {
                                 let _ = p.seek_absolute(target_src);
                                 let _ = p.set_paused(!view.is_playing);
-                                let _ = p.set_speed(view.shuttle_speed);
+                                apply_shuttle_rate(&mut p, view.shuttle_speed);
                             }
                         }
                     } else if view.is_playing
@@ -1270,6 +1285,20 @@ impl MergeView {
                         {
                             view.seek_sequence(r_start, true, cx);
                             changed = true;
+                        } else if view.shuttle_speed < 0.0 {
+                            // Reverse shuttle: step back across cuts into the previous clip's end.
+                            if state.position <= clip_start + 0.04 {
+                                if idx > 0 {
+                                    let prev = &view.clips[idx - 1];
+                                    let frame = prev.fps.filter(|f| *f > 0.0).map_or(0.04, |f| 1.0 / f);
+                                    let prev_end = offset - frame.min(prev.effective_duration() / 2.0);
+                                    view.seek_sequence(prev_end, true, cx);
+                                } else {
+                                    view.pause_playback(cx);
+                                    view.playhead = 0.0;
+                                }
+                                changed = true;
+                            }
                         } else {
                             // Advance seamlessly across cut boundary at clip trim_end or end of source file
                             let reached_end = state.position >= clip_end - 0.04
@@ -1337,7 +1366,7 @@ impl MergeView {
                 self.pending_seek_source_time = None;
                 let _ = p.seek_absolute(loc.source_time);
                 let _ = p.set_paused(!keep_playing);
-                let _ = p.set_speed(self.shuttle_speed);
+                apply_shuttle_rate(&mut p, self.shuttle_speed);
             }
         }
         self.ensure_render_loop(cx);
@@ -1370,18 +1399,27 @@ impl MergeView {
             self.pause_playback(cx);
             return;
         }
+        // Swift's shuttle: L speeds forward play up by 0.5× (to 8×); J plays backwards and
+        // each press adds 1× (to −8×). Either key from the other direction starts at 1×.
         if direction > 0 {
-            self.shuttle_speed = if self.is_playing && self.shuttle_speed >= 1.0 {
-                (self.shuttle_speed * 2.0).min(8.0)
+            self.shuttle_speed = if self.is_playing && self.shuttle_speed > 0.0 {
+                (self.shuttle_speed + 0.5).min(8.0)
             } else {
                 1.0
             };
             self.seek_sequence(self.playhead, true, cx);
         } else {
-            // Step backwards smoothly by 2 seconds on J press
-            self.pause_playback(cx);
-            let target = (self.playhead - 2.0).max(0.0);
-            self.seek_sequence(target, false, cx);
+            let speed = if self.is_playing && self.shuttle_speed < 0.0 {
+                (self.shuttle_speed - 1.0).max(-8.0)
+            } else {
+                -1.0
+            };
+            if self.playhead <= 0.0 {
+                self.pause_playback(cx);
+                return;
+            }
+            self.shuttle_speed = speed;
+            self.seek_sequence(self.playhead, true, cx);
         }
     }
 
@@ -3223,16 +3261,24 @@ impl Render for MergeView {
                                                     this.timecode_mode = this.timecode_mode.next();
                                                     cx.notify();
                                                 }))
-                                                .child(if let Some(readout) = per_clip_readout.clone() {
-                                                    readout
-                                                } else if let Some(ref otc) = output_start_tc {
-                                                    format!(
-                                                        "{formatted_playhead} / {formatted_total}  ·  Out TC {otc}"
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "{formatted_playhead} / {formatted_total}"
-                                                    )
+                                                .child({
+                                                    let readout = if let Some(readout) = per_clip_readout.clone() {
+                                                        readout
+                                                    } else if let Some(ref otc) = output_start_tc {
+                                                        format!(
+                                                            "{formatted_playhead} / {formatted_total}  ·  Out TC {otc}"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{formatted_playhead} / {formatted_total}"
+                                                        )
+                                                    };
+                                                    // Shuttle speed while playing, like Swift's rate readout.
+                                                    if self.is_playing {
+                                                        format!("{readout}  ·  {}", shuttle_rate_label(self.shuttle_speed))
+                                                    } else {
+                                                        readout
+                                                    }
                                                 }),
                                         )
                                     }),
@@ -5544,6 +5590,13 @@ mod tests {
         assert!(base.differs_from(&clips[..1], &markers, "Show"));
         assert!(base.differs_from(&clips, &[], "Show"));
         assert!(base.differs_from(&clips, &markers, "Show 2"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn shuttle_rate_label_shows_direction_and_half_steps() {
+        assert_eq!(shuttle_rate_label(1.0), "1×");
+        assert_eq!(shuttle_rate_label(1.5), "1.5×");
+        assert_eq!(shuttle_rate_label(-3.0), "-3×");
     }
 
     #[::core::prelude::v1::test]
