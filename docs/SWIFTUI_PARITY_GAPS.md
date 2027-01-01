@@ -162,7 +162,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **D15 Launcher progress** (Unity `LauncherEntry` D-Bus; Swift Dock progress). Platform-equivalent. **S–M**
 
   Status: Unity `LauncherEntry` over D-Bus, with `--talk-name=com.canonical.Unity` in the Flatpak manifest. macOS Dock progress isn't built.
-- [ ] **D16 Settings changed on another machine aren't picked up live,** and there's no toast. **M**
+- [x] **D16 Settings changed on another machine aren't picked up live,** and there's no toast. **M**
+
+  Status: Done. Sync snapshots now record the machine that wrote them. While the app runs, the sync file is checked every 3 s. A snapshot from another machine is applied through the Settings view, keeping local paths and the sync configuration and backing up the current settings first. A "Settings updated from <machine>" notice then shows at the top for 4 s. Swift watches the folder instead of polling. Polling also works on network and FUSE sync folders.
 - [-] **D17 Dropping a URL or text onto the queue doesn't start a download.** **M**
 
   Not a gap. Swift registers `.url`/`.plainText` drops, but `importProviders` keeps only `url.isFileURL` (`VideoFileListView.swift`), so web links are ignored there too. GPUI also discards non-file drops on Linux.

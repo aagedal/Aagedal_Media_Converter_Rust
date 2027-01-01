@@ -2185,13 +2185,13 @@ impl SettingsView {
     fn commit(&mut self, cx: &mut Context<Self>) {
         if self.settings.settings_sync_enabled
             && let Some(sync_folder) = self.settings.settings_sync_folder.clone()
-            && let Ok(json) = self.settings.export_snapshot_json()
+            && let Ok(json) = self.settings.export_sync_snapshot_json()
         {
             cx.background_executor()
                 .spawn(async move {
                     let _ = std::fs::create_dir_all(&sync_folder);
                     let _ = amc_core::atomic_write_string(
-                        &sync_folder.join("aagedal-media-converter-settings.json"),
+                        &sync_folder.join(amc_core::SETTINGS_SYNC_FILE_NAME),
                         &json,
                     );
                 })
@@ -2199,6 +2199,13 @@ impl SettingsView {
         }
         cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
         cx.notify();
+    }
+
+    /// Takes settings another machine synced. They aren't written back to the sync folder.
+    pub fn apply_synced_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
+        self.settings = settings;
+        self.pending_sync_inputs = true;
+        self.commit_and_redetect(cx);
     }
 
     fn commit_and_redetect(&mut self, cx: &mut Context<Self>) {

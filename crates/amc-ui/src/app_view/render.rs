@@ -3256,6 +3256,41 @@ impl Render for ConverterAppView {
                         ),
                 )
             })
+            // Swift `settingsSyncNoticeOverlay`: settings arrived from another machine.
+            .when_some(self.settings_sync_notice.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_3()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("settings-sync-notice")
+                                .max_w(px(560.0))
+                                .px_3p5()
+                                .py_2()
+                                .rounded(design::radius::PILL)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(AmcIcon::CloudSync, 14.0, theme_fg))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme_fg)
+                                        .truncate()
+                                        .child(msg),
+                                ),
+                        ),
+                )
+            })
             // Floating temporary status toast (auto-dismisses after 4s; never shifts queue layout)
             .when_some(self.status_notice.clone(), |el, msg| {
                 let single_line = msg

@@ -2142,6 +2142,8 @@ impl ConverterAppView {
             status_notice_tracked: None,
             status_notice_gen: 0,
             _status_notice_task: None,
+            settings_sync_notice: None,
+            _settings_sync_notice_task: None,
             mpv_preview,
             output_name_input,
             group_name_input,
@@ -2216,6 +2218,7 @@ impl ConverterAppView {
         view._subscriptions
             .push(cx.observe_self(|view, _| view.sync_launcher_progress()));
         view.start_watch_folder_loop(cx);
+        view.start_settings_sync_loop(cx);
         // Scheduled downloads return to the queue after a relaunch (Swift
         // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
         view.download_view

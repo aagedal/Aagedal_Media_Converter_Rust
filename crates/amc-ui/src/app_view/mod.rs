@@ -8,6 +8,7 @@ mod queue;
 mod render;
 mod routing_sheets;
 mod sheets;
+mod settings_sync;
 mod shortcuts;
 mod url_overlay;
 #[cfg(test)]
@@ -34,6 +35,7 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
 use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
+    RemoteSettingsSnapshot, SETTINGS_SYNC_FILE_NAME,
     AppSettings, AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, ChannelDownmix,
     CombinedAnalyticsReport, CommandExtras, ConversionStatus, DcpContentKind, DcpItemMetadata,
     DownloadSection, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,
@@ -417,6 +419,9 @@ pub struct ConverterAppView {
     status_notice_tracked: Option<String>,
     status_notice_gen: u64,
     _status_notice_task: Option<Task<()>>,
+    /// "Settings updated from …", shown at the top after another machine's settings arrive.
+    settings_sync_notice: Option<String>,
+    _settings_sync_notice_task: Option<Task<()>>,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
     group_name_input: Entity<InputState>,

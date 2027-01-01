@@ -281,7 +281,7 @@ pub use settings::{
     AnalyticsAutoExportFormat, AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat,
     CommentSettings, McpClientKind, OutputDestinationSettings, OutputSubfolderMode,
     PackageMetadataSettings, PlayerTimecodeDisplayMode, PostConversionSettings,
-    PreviewCacheCleanupPolicy, SettingsSyncOutcome, UpdateCheckFrequency, WatchFolderDurationUnit,
+    PreviewCacheCleanupPolicy, RemoteSettingsSnapshot, SETTINGS_SYNC_FILE_NAME, SettingsSyncOutcome, UpdateCheckFrequency, WatchFolderDurationUnit,
     YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, atomic_write_string,
     default_capture_dir,
 };
