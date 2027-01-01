@@ -1209,6 +1209,9 @@ pub struct AppSettings {
     pub window_x: Option<f32>,
     #[serde(default)]
     pub window_y: Option<f32>,
+    /// Last period picked in Encode Statistics (Swift `encodeStatisticsPeriod`, default 30 days).
+    #[serde(default = "default_statistics_period")]
+    pub statistics_period: crate::history::StatisticsPeriod,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1262,6 +1265,10 @@ fn default_ssimulacra2_max_frames() -> usize {
 
 fn default_vmaf_model() -> String {
     crate::analytics::VmafModel::default().version().to_string()
+}
+
+fn default_statistics_period() -> crate::history::StatisticsPeriod {
+    crate::history::StatisticsPeriod::Days30
 }
 
 fn default_watch_ledger_retention_days() -> u32 {
@@ -1413,6 +1420,7 @@ impl Default for AppSettings {
             window_height: None,
             window_x: None,
             window_y: None,
+            statistics_period: default_statistics_period(),
         }
     }
 }

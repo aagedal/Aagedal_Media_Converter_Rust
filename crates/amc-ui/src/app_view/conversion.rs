@@ -1485,6 +1485,7 @@ impl ConverterAppView {
                                     .and_then(|i| i.metadata.as_ref())
                                     .map(EncodeSourceFacts::from_metadata),
                                 recipe: None,
+                                group_name: view.groups.iter().find(|g| g.id == gid).map(|g| g.name.clone()),
                             });
                             if view.settings.history_retention_days > 0 {
                                 view.encode_history.prune_by_retention_days(
@@ -1634,6 +1635,11 @@ impl ConverterAppView {
                             None
                         };
                         let filename_processing = view.settings.effective_filename_processing();
+                        let history_group_name = view
+                            .groups
+                            .iter()
+                            .find(|g| g.items.iter().any(|i| i.id == next_id))
+                            .map(|g| g.name.clone());
                         let item = view.find_item_mut(next_id)?;
                         if item.custom_counter_value.is_none() {
                             item.custom_counter_value = counter;
@@ -1756,6 +1762,7 @@ impl ConverterAppView {
                                 session_id: Some(view.app_session_id),
                                 source_facts: pending_facts,
                                 recipe: pending_recipe,
+                                group_name: history_group_name,
                             };
                             view.encode_history.begin_encode(pending_hist_entry);
                             let _ = view.encode_history.save();
@@ -2144,6 +2151,11 @@ impl ConverterAppView {
                                     .and_then(|i| i.metadata.as_ref())
                                     .map(EncodeSourceFacts::from_metadata),
                                 recipe: view.find_item(item_id).map(SavedQueueItem::from_queue_item),
+                                group_name: view
+                                    .groups
+                                    .iter()
+                                    .find(|g| g.items.iter().any(|i| i.id == item_id))
+                                    .map(|g| g.name.clone()),
                             },
                         );
                         if view.settings.history_retention_days > 0 {

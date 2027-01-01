@@ -1185,6 +1185,7 @@ pub fn record_standalone_encode_outcome(rec: StandaloneHistoryRecord<'_>) {
         session_id: None,
         source_facts: None,
         recipe: None,
+        group_name: None,
     });
     if rec.history_retention_days > 0 {
         history.prune_by_retention_days(rec.history_retention_days, now_utc_secs());
