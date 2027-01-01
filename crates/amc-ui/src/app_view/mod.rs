@@ -302,6 +302,12 @@ pub(super) struct UrlOverlayState {
     pub(super) clip_end: Entity<InputState>,
     /// Wall-clock "HH:MM" start for a scheduled download (Swift schedule date picker).
     pub(super) schedule_time: Entity<InputState>,
+    /// Instagram carousel / X post picker (Swift post picker): the post URL and its videos
+    /// or the error listing them.
+    pub(super) post_videos: Option<(String, Result<Vec<amc_core::PostVideo>, String>)>,
+    pub(super) post_loading: bool,
+    /// Chosen video numbers (`PostVideo::index`).
+    pub(super) post_selected: HashSet<usize>,
 }
 
 /// Grouped selection and inline-edit state for the Audio & Subtitle Routing sheets.

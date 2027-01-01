@@ -1419,8 +1419,39 @@ where
 
     std::fs::create_dir_all(download_dir)?;
     let preexisting_inner = snapshot_download_dir(download_dir);
+    // An Instagram carousel or X post downloads the one video the URL names (Swift
+    // `InstagramCarouselSelection` / `TwitterPostSelection`): `--playlist-items`, and X
+    // without the app's own selection parameter.
+    let mut post_item: Option<usize> = None;
+    let mut download_url = clean_url.to_string();
+    if amc_core::is_instagram_post_url(clean_url) {
+        let json = probe_post_json(
+            ytdlp_path,
+            clean_url,
+            cookie_source,
+            options.cookie_profile.as_deref(),
+            &cancel,
+        )
+        .map_err(|stderr| {
+            if cancel.load(Ordering::Relaxed) {
+                YtDlpError::Cancelled
+            } else {
+                YtDlpError::Failed { code: None, stderr }
+            }
+        })?;
+        post_item = amc_core::instagram_playlist_index(&json, clean_url)
+            .map_err(|stderr| YtDlpError::Failed { code: None, stderr })?;
+    } else if amc_core::is_twitter_post_url(clean_url) {
+        if !amc_core::twitter_has_attachment_index(clean_url) {
+            post_item = Some(
+                amc_core::twitter_selected_index(clean_url)
+                    .map_err(|stderr| YtDlpError::Failed { code: None, stderr })?,
+            );
+        }
+        download_url = amc_core::twitter_source_url(clean_url);
+    }
     let mut args = build_ytdlp_args_with_options(
-        clean_url,
+        &download_url,
         download_dir,
         quality,
         cookie_source,
@@ -1447,6 +1478,10 @@ where
         // time is closer), then every 30 s until it is live.
         extra.push("--wait-for-video".into());
         extra.push("30-600".into());
+    }
+    if let Some(item) = post_item {
+        extra.push("--playlist-items".into());
+        extra.push(item.to_string());
     }
     let insert_at = args.len().saturating_sub(2);
     args.splice(insert_at..insert_at, extra);
@@ -2069,6 +2104,100 @@ pub fn fetch_upcoming_stream_start(
         return None;
     }
     parse_upcoming_stream_json(&String::from_utf8_lossy(&stdout))
+}
+
+/// `--flat-playlist -J` probe of an Instagram carousel or X post (Swift `probePostJSON`).
+fn probe_post_json(
+    bin: &Path,
+    url: &str,
+    cookie_source: YtDlpCookieSource,
+    cookie_profile: Option<&str>,
+    cancel: &CancelFlag,
+) -> Result<serde_json::Value, String> {
+    let mut args: Vec<String> = vec![
+        "--flat-playlist".into(),
+        "--ignore-no-formats-error".into(),
+        "-J".into(),
+        "--no-warnings".into(),
+    ];
+    if let Some(browser) = cookie_source.ytdlp_arg_with_profile(cookie_profile) {
+        args.push("--cookies-from-browser".into());
+        args.push(browser);
+    }
+    args.push("--".into());
+    args.push(url.trim().to_string());
+    let mut child = Command::new(bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout_pipe.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr_pipe.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let (status, timed_out) = crate::converter::wait_child_cancellable_with_timeout(
+        &mut child,
+        cancel,
+        Some(std::time::Duration::from_secs(120)),
+    )
+    .map_err(|e| e.to_string())?;
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    if timed_out {
+        return Err("yt-dlp took too long to list the post's videos.".into());
+    }
+    if !status.success() {
+        let reason = stderr
+            .lines()
+            .find(|l| l.trim_start().starts_with("ERROR:"))
+            .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("Unknown error")
+            .trim()
+            .to_string();
+        return Err(reason);
+    }
+    serde_json::from_slice(&stdout).map_err(|_| "Failed to parse post metadata".to_string())
+}
+
+/// Videos in an Instagram carousel or X post, for the URL overlay's picker (Swift
+/// `fetchPostVideos`). Photo slides are left out.
+pub fn fetch_post_videos(
+    ytdlp_path: Option<&Path>,
+    ytdlp_rs_path: Option<&Path>,
+    url: &str,
+    cookie_source: YtDlpCookieSource,
+    cookie_profile: Option<&str>,
+) -> Result<Vec<amc_core::PostVideo>, String> {
+    if !amc_core::is_instagram_post_url(url) && !amc_core::is_twitter_post_url(url) {
+        return Err("Enter an Instagram or Twitter/X post URL.".into());
+    }
+    let never_cancel: CancelFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut last_err = "yt-dlp binary not found".to_string();
+    // yt-dlp-rs first when present, then yt-dlp (Swift `withEngineFallback`).
+    for bin in [ytdlp_rs_path, ytdlp_path].into_iter().flatten() {
+        match probe_post_json(bin, url, cookie_source, cookie_profile, &never_cancel) {
+            Ok(json) => return Ok(amc_core::post_videos_from_json(&json, url)),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 /// Runs a download with clip-section, live-from-start, and private-network URL policy enforcement,

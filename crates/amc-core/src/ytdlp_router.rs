@@ -878,6 +878,290 @@ impl PreviewFormat {
     }
 }
 
+// ── Instagram carousel / X multi-video post selection ──────────────────────────────────
+
+/// Host, path and query of an http(s) URL (fragment dropped).
+fn split_http_url(url: &str) -> Option<(String, &str, Option<&str>)> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_query) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
+    let (path, query) = match path_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_query, None),
+    };
+    Some((host, path, query))
+}
+
+fn query_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| match pair.split_once('=') {
+        Some((k, v)) if k == name => Some(v),
+        None if pair == name => Some(""),
+        _ => None,
+    })
+}
+
+/// `url` without the `name` query parameter (and without a fragment).
+fn without_query_param(url: &str, name: &str) -> String {
+    let url = url.trim();
+    let url = url.split('#').next().unwrap_or(url);
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && *pair != name && !pair.starts_with(&format!("{name}=")))
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+fn with_query_param(url: &str, name: &str, value: &str) -> String {
+    let base = without_query_param(url, name);
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}{name}={value}")
+}
+
+/// Instagram `/p/<id>` post URL (Swift `InstagramCarouselSelection.isPostURL`).
+pub fn is_instagram_post_url(url: &str) -> bool {
+    let Some((host, path, _)) = split_http_url(url) else {
+        return false;
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    matches!(host.as_str(), "instagram.com" | "www.instagram.com") && parts.len() == 2 && parts[0] == "p"
+}
+
+/// Query parameter that keeps the chosen X video across retries and schedules.
+pub const TWITTER_VIDEO_INDEX_QUERY: &str = "amc_video_index";
+
+/// Twitter/X status URL, optionally ending in `/video/N` or `/photo/N` (Swift
+/// `TwitterPostSelection.isPostURL`).
+pub fn is_twitter_post_url(url: &str) -> bool {
+    let Some((host, path, _)) = split_http_url(url) else {
+        return false;
+    };
+    const HOSTS: [&str; 8] = [
+        "twitter.com",
+        "www.twitter.com",
+        "m.twitter.com",
+        "mobile.twitter.com",
+        "x.com",
+        "www.x.com",
+        "m.x.com",
+        "mobile.x.com",
+    ];
+    if !HOSTS.contains(&host.as_str()) {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let id_pos = if parts.len() >= 4 && parts[0] == "i" && parts[1] == "web" && parts[2] == "status" {
+        3
+    } else if parts.len() >= 3 && parts[1] == "status" {
+        2
+    } else if parts.len() >= 2 && parts[0] == "statuses" {
+        1
+    } else {
+        return false;
+    };
+    if !parts[id_pos].bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let suffix = &parts[id_pos + 1..];
+    suffix.is_empty()
+        || (suffix.len() == 2
+            && matches!(suffix[0], "video" | "photo")
+            && suffix[1].parse::<usize>().is_ok_and(|n| n > 0))
+}
+
+/// Whether an X URL already names one attachment (`/video/N`, `/photo/N`).
+pub fn twitter_has_attachment_index(url: &str) -> bool {
+    let Some((_, path, _)) = split_http_url(url) else {
+        return false;
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    parts.len() >= 2 && matches!(parts[parts.len() - 2], "video" | "photo")
+}
+
+/// The video chosen for an X post (1 when none was chosen).
+pub fn twitter_selected_index(url: &str) -> Result<usize, String> {
+    let query = split_http_url(url).and_then(|(_, _, q)| q);
+    match query_value(query, TWITTER_VIDEO_INDEX_QUERY) {
+        None => Ok(1),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "The selected Twitter/X video number is invalid.".to_string()),
+    }
+}
+
+/// The X URL yt-dlp should see, without the app's own selection parameter.
+pub fn twitter_source_url(url: &str) -> String {
+    without_query_param(url, TWITTER_VIDEO_INDEX_QUERY)
+}
+
+/// Whether the URL is a multi-video post that needs a video picker (Swift
+/// `URLInputOverlay.needsPostPicker`).
+pub fn post_needs_picker(url: &str) -> bool {
+    if is_instagram_post_url(url) {
+        let query = split_http_url(url).and_then(|(_, _, q)| q);
+        return query_value(query, "img_index").is_none();
+    }
+    is_twitter_post_url(url)
+        && !twitter_has_attachment_index(url)
+        && query_value(split_http_url(url).and_then(|(_, _, q)| q), TWITTER_VIDEO_INDEX_QUERY)
+            .is_none()
+}
+
+/// One downloadable video in an Instagram carousel or X post (Swift `PostDownloadVideo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostVideo {
+    /// Slide (Instagram) or video (X) number, 1-based.
+    pub index: usize,
+    /// URL that downloads just this video.
+    pub url: String,
+    pub title: String,
+    pub thumbnail_url: Option<String>,
+}
+
+/// An entry with formats, or a flat entry whose URL yt-dlp resolves at download time.
+fn post_entry_has_video(entry: &Value) -> bool {
+    match entry.get("formats").and_then(Value::as_array) {
+        Some(formats) => !formats.is_empty(),
+        None => entry.get("url").and_then(Value::as_str).is_some(),
+    }
+}
+
+/// Instagram's GraphQL extractor skips photos but keeps their position in "Video N" titles;
+/// `playlist_index` then counts videos, not slides.
+fn instagram_original_index(entry: &Value, offset: usize) -> usize {
+    if let Some(n) = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(|t| t.strip_prefix("Video "))
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+    {
+        return n;
+    }
+    entry
+        .get("playlist_index")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(offset + 1)
+}
+
+/// Videos of a post from its `--flat-playlist -J` probe (Swift
+/// `InstagramCarouselSelection.videos` / `TwitterPostSelection.videos`).
+pub fn post_videos_from_json(json: &Value, url: &str) -> Vec<PostVideo> {
+    let single = [json.clone()];
+    let entries: &[Value] = json
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&single);
+    let twitter = is_twitter_post_url(url);
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| post_entry_has_video(e))
+        .map(|(offset, entry)| {
+            let index = if twitter {
+                entry
+                    .get("playlist_index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(offset + 1)
+            } else {
+                instagram_original_index(entry, offset)
+            };
+            let entry_url = if twitter {
+                with_query_param(&twitter_source_url(url), TWITTER_VIDEO_INDEX_QUERY, &index.to_string())
+            } else {
+                with_query_param(url, "img_index", &index.to_string())
+            };
+            let thumbnail_url = entry
+                .get("thumbnail")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    entry
+                        .get("thumbnails")
+                        .and_then(Value::as_array)
+                        .and_then(|t| t.last())
+                        .and_then(|t| t.get("url"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string);
+            PostVideo {
+                index,
+                url: entry_url,
+                title: entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Video")
+                    .to_string(),
+                thumbnail_url,
+            }
+        })
+        .collect()
+}
+
+/// `--playlist-items` for the Instagram slide an `img_index` URL asks for, or the first
+/// video without one; `None` for a single-video post (Swift
+/// `InstagramCarouselSelection.select`).
+pub fn instagram_playlist_index(json: &Value, url: &str) -> Result<Option<usize>, String> {
+    let query = split_http_url(url).and_then(|(_, _, q)| q);
+    let requested = match query_value(query, "img_index") {
+        None => None,
+        Some(v) => Some(
+            v.parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| "Instagram slide index must be a positive number.".to_string())?,
+        ),
+    };
+    let Some(entries) = json.get("entries").and_then(Value::as_array) else {
+        return if requested.is_none_or(|n| n == 1) {
+            Ok(None)
+        } else {
+            Err("The selected Instagram slide was not found.".to_string())
+        };
+    };
+    for (offset, entry) in entries.iter().enumerate() {
+        if let Some(n) = requested {
+            if instagram_original_index(entry, offset) != n {
+                continue;
+            }
+            if !post_entry_has_video(entry) {
+                return Err(format!("Instagram slide {n} is a photo, not a video."));
+            }
+        } else if !post_entry_has_video(entry) {
+            continue;
+        }
+        let index = entry
+            .get("playlist_index")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(offset + 1);
+        return Ok(Some(index));
+    }
+    Err(if requested.is_none() {
+        "This Instagram post contains no downloadable videos.".to_string()
+    } else {
+        "The selected Instagram slide was not found or is not a video.".to_string()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,5 +1337,68 @@ mod tests {
         assert!(is_private_or_local_url("http://[64:ff9b::10.0.0.1]/stream"));
         assert!(is_private_or_local_url("http://127.0.0.1\\@youtube.com/watch?v=1"));
         assert!(!is_private_or_local_url("http://8.8.8.8/public"));
+    }
+
+    #[test]
+    fn recognises_instagram_and_twitter_posts() {
+        assert!(is_instagram_post_url("https://www.instagram.com/p/ABC123/"));
+        assert!(!is_instagram_post_url("https://www.instagram.com/reel/ABC123/"));
+        assert!(post_needs_picker("https://instagram.com/p/ABC123"));
+        assert!(!post_needs_picker("https://instagram.com/p/ABC123/?img_index=2"));
+
+        assert!(is_twitter_post_url("https://x.com/user/status/123"));
+        assert!(is_twitter_post_url("https://twitter.com/i/web/status/123"));
+        assert!(is_twitter_post_url("https://x.com/user/status/123/video/2"));
+        assert!(!is_twitter_post_url("https://x.com/user/status/12a"));
+        assert!(!is_twitter_post_url("https://x.com/user"));
+        assert!(twitter_has_attachment_index("https://x.com/user/status/123/video/2"));
+        assert!(post_needs_picker("https://x.com/user/status/123?s=20"));
+        assert!(!post_needs_picker("https://x.com/user/status/123?amc_video_index=2"));
+
+        let chosen = "https://x.com/user/status/123?s=20&amc_video_index=2";
+        assert_eq!(twitter_selected_index(chosen), Ok(2));
+        assert_eq!(twitter_selected_index("https://x.com/u/status/1"), Ok(1));
+        assert!(twitter_selected_index("https://x.com/u/status/1?amc_video_index=0").is_err());
+        assert_eq!(twitter_source_url(chosen), "https://x.com/user/status/123?s=20");
+        assert_eq!(
+            twitter_source_url("https://x.com/u/status/1?amc_video_index=3"),
+            "https://x.com/u/status/1"
+        );
+    }
+
+    #[test]
+    fn lists_post_videos_and_selects_instagram_slides() {
+        let url = "https://www.instagram.com/p/ABC/?igsh=x";
+        // GraphQL shape: photos skipped, "Video N" keeps the slide number.
+        let json: Value = serde_json::json!({
+            "entries": [
+                {"title": "Video 2", "playlist_index": 1, "formats": [{"url": "a"}], "thumbnail": "t2"},
+                {"title": "Video 4", "playlist_index": 2, "formats": [{"url": "b"}]}
+            ]
+        });
+        let videos = post_videos_from_json(&json, url);
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0].index, 2);
+        assert_eq!(videos[0].url, "https://www.instagram.com/p/ABC/?igsh=x&img_index=2");
+        assert_eq!(videos[0].thumbnail_url.as_deref(), Some("t2"));
+        assert_eq!(
+            instagram_playlist_index(&json, "https://www.instagram.com/p/ABC/?img_index=4"),
+            Ok(Some(2))
+        );
+        assert!(instagram_playlist_index(&json, "https://www.instagram.com/p/ABC/?img_index=3").is_err());
+        // All slides, photos without formats.
+        let mixed: Value = serde_json::json!({
+            "entries": [{"title": "p", "formats": []}, {"title": "v", "formats": [{"url": "x"}]}]
+        });
+        assert_eq!(instagram_playlist_index(&mixed, "https://instagram.com/p/A"), Ok(Some(2)));
+        assert!(instagram_playlist_index(&mixed, "https://instagram.com/p/A?img_index=1").is_err());
+        // X: video ordinal from playlist_index, selection kept in the URL.
+        let tweet: Value = serde_json::json!({
+            "entries": [{"title": "a", "playlist_index": 1, "url": "u1"}, {"title": "b", "playlist_index": 2, "url": "u2"}]
+        });
+        let x = post_videos_from_json(&tweet, "https://x.com/u/status/9?s=1");
+        assert_eq!(x[1].url, "https://x.com/u/status/9?s=1&amc_video_index=2");
+        // A single-video post without entries.
+        assert_eq!(instagram_playlist_index(&serde_json::json!({"formats": [1]}), url), Ok(None));
     }
 }
