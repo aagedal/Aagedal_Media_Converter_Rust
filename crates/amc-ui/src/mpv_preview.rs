@@ -28,6 +28,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Playback rates offered for image sequences (Swift `PreviewTrimControls.commonFrameRates`).
+const IMAGE_SEQUENCE_FRAME_RATES: [f64; 11] =
+    [12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0];
+
+/// Export volume range shared with the inspector and libmpv (Swift `MediaAdjustments.audioGainRange`).
+const EXPORT_GAIN_MIN_DB: f64 = -30.0;
+const EXPORT_GAIN_MAX_DB: f64 = 24.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewTrackMenu {
     Audio,
@@ -1021,7 +1029,7 @@ impl MpvPreviewView {
         loudness_active: bool,
         cx: &mut Context<Self>,
     ) {
-        self.export_gain_db = gain_db.clamp(-24.0, 12.0);
+        self.export_gain_db = gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
         self.apply_gain_to_export = !loudness_active && self.export_gain_db.abs() > 0.05;
         self.loudness_active = loudness_active;
         self.sync_mpv_export_gain();
@@ -1030,7 +1038,7 @@ impl MpvPreviewView {
 
     fn sync_mpv_export_gain(&self) {
         let gain_db = if self.apply_gain_to_export && !self.loudness_active {
-            self.export_gain_db.clamp(-24.0, 12.0)
+            self.export_gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB)
         } else {
             0.0
         };
@@ -1075,7 +1083,7 @@ impl MpvPreviewView {
         };
         let log_scale = self.waveform_log_scale;
         let gain_scale = if self.apply_gain_to_export && !self.loudness_active {
-            10.0_f64.powf(self.export_gain_db / 20.0).clamp(0.1, 8.0) as f32
+            10.0_f64.powf(self.export_gain_db / 20.0).clamp(0.03, 16.0) as f32
         } else {
             self.waveform_display_zoom.clamp(1.0, 16.0)
         };
@@ -2381,13 +2389,10 @@ impl MpvPreviewView {
                     cx.notify();
                 }
                 ShortcutCommand::PreviewToggleCropMode => {
-                    if self.crop.is_some() {
-                        self.crop_editing = !self.crop_editing;
-                        cx.notify();
-                    } else {
-                        self.crop_editing = true;
-                        self.select_crop_aspect(CropAspectPreset::Ratio16x9, cx);
-                    }
+                    // Swift `PreviewPlayerView.perform(.trimToggleCrop)`: only opens or closes the
+                    // crop controls; the frame stays uncropped until the box is edited.
+                    self.crop_editing = !self.crop_editing;
+                    cx.notify();
                 }
                 ShortcutCommand::PreviewResetCrop => {
                     if let Some(item_id) = self.active_item_id
@@ -2743,14 +2748,11 @@ impl MpvPreviewView {
         self._poll_task = Some(task);
     }
 
-    /// Enters interactive crop editing mode (activating a 16:9 crop if none is currently set).
+    /// Opens the crop controls without changing the crop (Swift `PreviewPlayerView` opens them in
+    /// Free mode with a full-frame box; nothing is cropped until the box is edited).
     pub fn enter_crop_mode(&mut self, cx: &mut Context<Self>) {
         self.crop_editing = true;
-        if self.crop.is_none() || self.crop.as_ref().is_some_and(CropRect::is_full_frame) {
-            self.select_crop_aspect(CropAspectPreset::Ratio16x9, cx);
-        } else {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     /// Renders the interactive visual crop overlay box positioned accurately inside the letterboxed viewport.
@@ -2760,10 +2762,13 @@ impl MpvPreviewView {
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let crop = self.crop.as_ref()?;
-        if crop.is_full_frame() {
-            return None;
-        }
+        // While editing, an uncropped frame shows a full-frame box whose handles start a crop.
+        let full_frame = CropRect::full_frame();
+        let crop = match self.crop.as_ref() {
+            Some(c) if !c.is_full_frame() => c,
+            _ if self.crop_editing => &full_frame,
+            _ => return None,
+        };
         let (pic_x, pic_y, pic_w, pic_h) = self.picture_rect_in_viewport(viewport_w, viewport_h);
 
         let cx0 = pic_x + (crop.x as f32) * pic_w;
@@ -2796,9 +2801,8 @@ impl MpvPreviewView {
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         this.focus_handle.focus(window, cx);
                         cx.stop_propagation();
-                        if let Some(c) = this.crop.clone() {
-                            this.crop_drag = Some((mode, ev.position, c));
-                        }
+                        let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
+                        this.crop_drag = Some((mode, ev.position, c));
                     }),
                 )
         };
@@ -2867,9 +2871,8 @@ impl MpvPreviewView {
                                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                     this.focus_handle.focus(window, cx);
                                     cx.stop_propagation();
-                                    if let Some(c) = this.crop.clone() {
-                                        this.crop_drag = Some((CropDragMode::Move, ev.position, c));
-                                    }
+                                    let c = this.crop.clone().unwrap_or_else(CropRect::full_frame);
+                                    this.crop_drag = Some((CropDragMode::Move, ev.position, c));
                                 }),
                             )
                         })
@@ -4157,10 +4160,11 @@ impl Render for MpvPreviewView {
                             let frac = (rel_y / h) as f64;
                             // Inverse of top_frac = 0.90 - norm * 0.80, snapped to 0.5 dB steps
                             let norm = ((0.90 - frac) / 0.80).clamp(0.0, 1.0);
-                            let raw_db = -24.0 + norm * 36.0;
+                            let raw_db = EXPORT_GAIN_MIN_DB
+                                + norm * (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB);
                             let snapped = (raw_db * 2.0).round() / 2.0;
                             if (snapped - this.export_gain_db).abs() > 0.01 {
-                                this.export_gain_db = snapped.clamp(-24.0, 12.0);
+                                this.export_gain_db = snapped.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
                                 this.sync_mpv_export_gain();
                                 if let Some(id) = this.active_item_id {
                                     cx.emit(MpvPreviewEvent::ExportGainChanged {
@@ -4242,8 +4246,10 @@ impl Render for MpvPreviewView {
                                 )
                                 // Interactive Horizontal Export Volume Gain overlay line (drag vertically in 0.5 dB steps; double-click resets to 0 dB)
                                 .when(self.apply_gain_to_export && !self.loudness_active, |w| {
-                                    // Map -24..+12 dB to top fraction 0.90..0.10 (0 dB ~ 0.37)
-                                    let norm = ((self.export_gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
+                                    // Map -30..+24 dB to top fraction 0.90..0.10 (0 dB ~ 0.46)
+                                    let norm = ((self.export_gain_db - EXPORT_GAIN_MIN_DB)
+                                        / (EXPORT_GAIN_MAX_DB - EXPORT_GAIN_MIN_DB))
+                                        .clamp(0.0, 1.0);
                                     let top_frac = (0.90 - norm * 0.80) as f32;
                                     let clipping = self.export_gain_db > 0.05;
                                     w.child(
@@ -5456,7 +5462,7 @@ impl Render for MpvPreviewView {
                                     .label("−1dB")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_gain_db =
-                                            (this.export_gain_db - 1.0).clamp(-24.0, 12.0);
+                                            (this.export_gain_db - 1.0).clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
                                         this.sync_mpv_export_gain();
                                         this.reextract_waveform(cx);
                                         if let Some(id) = this.active_item_id {
@@ -5493,7 +5499,7 @@ impl Render for MpvPreviewView {
                                     .label("+1dB")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_gain_db =
-                                            (this.export_gain_db + 1.0).clamp(-24.0, 12.0);
+                                            (this.export_gain_db + 1.0).clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
                                         this.sync_mpv_export_gain();
                                         this.reextract_waveform(cx);
                                         if let Some(id) = this.active_item_id {
@@ -5522,14 +5528,14 @@ impl Render for MpvPreviewView {
                                             .child("Seq FPS:"),
                                     )
                                     .children(
-                                        [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0]
+                                        IMAGE_SEQUENCE_FRAME_RATES
                                             .into_iter()
                                             .map(|fps| {
-                                                let active = (cur_fps - fps).abs() < 0.05;
-                                                let lbl = if (fps - fps.round()).abs() < 0.01 {
+                                                let active = (cur_fps - fps).abs() < 0.01;
+                                                let lbl = if (fps - fps.round()).abs() < 0.001 {
                                                     format!("{:.0}", fps)
                                                 } else {
-                                                    format!("{fps:.2}")
+                                                    format!("{fps:.3}").trim_end_matches('0').to_string()
                                                 };
                                                 let b = Button::new(SharedString::from(format!(
                                                     "mpv-seqfps-{lbl}"
