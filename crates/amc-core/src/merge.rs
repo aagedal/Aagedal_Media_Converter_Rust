@@ -1,4 +1,5 @@
 use crate::command::{FfmpegCommand, TrimPlan};
+use crate::keyframes::KeyframeIndex;
 use crate::metadata::{MediaMetadata, Ratio, format_timecode};
 use crate::preset::{ExportPreset, HardwareAccel, PresetOptions};
 use crate::queue::QueueItemId;
@@ -1051,6 +1052,21 @@ impl TimelineEditHistory {
     }
 }
 
+/// How a Stream Copy timeline edit resolves a requested source time (Swift
+/// `StitchingTimeline.StreamCopyEditResolution`). Rust scans a clip's keyframes in one
+/// pass, so there are no partially scanned regions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamCopyEdit {
+    /// Cut on this keyframe.
+    Keyframe(f64),
+    /// The scan found no keyframes (unreadable or intra-only index); snap to frames.
+    FrameFallback,
+    /// Keyframes exist, but none inside the allowed bounds; leave the edit alone.
+    NoKeyframe,
+    /// The clip hasn't been scanned yet.
+    NeedsScan,
+}
+
 /// Pure-Rust gapless stitching timeline operations (matching Swift's `StitchingTimeline`).
 pub struct StitchingTimeline;
 
@@ -1125,32 +1141,8 @@ impl StitchingTimeline {
     ) -> Option<QueueItemId> {
         let loc = Self::location_at(clips, sequence_time)?;
         let clip = &mut clips[loc.clip_index];
-        let cur_start = clip.trim_start();
-        let cur_end = clip.trim_end();
-        let min_seg = 0.05;
-        if trim_start {
-            let new_start = loc.source_time.clamp(0.0, (cur_end - min_seg).max(0.0));
-            if (new_start - cur_start).abs() < 1e-4 {
-                return None;
-            }
-            clip.trim.start = if new_start <= 0.001 {
-                None
-            } else {
-                Some(new_start)
-            };
-        } else {
-            let src_dur = clip.source_duration.unwrap_or(cur_end).max(cur_end);
-            let new_end = loc.source_time.clamp(cur_start + min_seg, src_dur);
-            if (new_end - cur_end).abs() < 1e-4 {
-                return None;
-            }
-            clip.trim.end = if (src_dur - new_end).abs() <= 0.001 {
-                None
-            } else {
-                Some(new_end)
-            };
-        }
-        Some(clip.id)
+        // Swift's rippleTrim is a frame-snapped trim to the playhead's source time.
+        Self::trim_edge(clip, trim_start, loc.source_time).then_some(clip.id)
     }
 
     /// Deletes a source time range `[start, end]` from a single clip, leaving independent
@@ -1277,6 +1269,160 @@ impl StitchingTimeline {
             clip.trim.end = (v < duration).then_some(v);
         }
         clip.trim != before
+    }
+
+    /// The shortest span between a clip's trim edges: one frame, at least the editor's
+    /// 0.05 s floor.
+    fn trim_gap(clip: &MergeClip, duration: f64) -> f64 {
+        Self::clip_frame_rate(clip)
+            .map_or(0.01, |r| 1.0 / r)
+            .max(0.05)
+            .min(duration)
+    }
+
+    /// Resolves a Stream Copy cut at `time` against the clip's keyframe index, keeping the
+    /// cut within `lo..=hi` (Swift `resolveStreamCopyEdit`).
+    pub fn resolve_stream_copy_edit(
+        time: f64,
+        lo: f64,
+        hi: f64,
+        keyframes: Option<&KeyframeIndex>,
+    ) -> StreamCopyEdit {
+        if !time.is_finite() || !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return StreamCopyEdit::NeedsScan;
+        }
+        let Some(index) = keyframes else {
+            return StreamCopyEdit::NeedsScan;
+        };
+        if index.is_empty() {
+            return StreamCopyEdit::FrameFallback;
+        }
+        index
+            .timestamps
+            .iter()
+            .copied()
+            .filter(|t| (lo..=hi).contains(t))
+            .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()))
+            .map_or(StreamCopyEdit::NoKeyframe, StreamCopyEdit::Keyframe)
+    }
+
+    /// Stream Copy version of [`Self::trim_edge`] (Swift `setTrim`): the edge moves to the
+    /// nearest keyframe that keeps the clip non-empty. Dragging past the source ends clears
+    /// the trim, and clips without a usable index fall back to frame snapping (they are
+    /// realigned by [`Self::align_trims_to_keyframes`] once scanned).
+    pub fn trim_edge_stream_copy(
+        clip: &mut MergeClip,
+        start: bool,
+        value: f64,
+        keyframes: Option<&KeyframeIndex>,
+    ) -> bool {
+        let Some(duration) = clip.source_duration.filter(|d| d.is_finite() && *d > 0.0) else {
+            return false;
+        };
+        if !value.is_finite() {
+            return false;
+        }
+        let before = clip.trim.clone();
+        let gap = Self::trim_gap(clip, duration);
+        if start && value <= 0.0 {
+            clip.trim.start = None;
+        } else if !start && value >= duration {
+            clip.trim.end = None;
+        } else {
+            let (lo, hi) = if start {
+                let end = clip.trim.end.unwrap_or(duration).min(duration);
+                (0.0, (end - gap).max(0.0))
+            } else {
+                ((clip.trim_start() + gap).min(duration), duration)
+            };
+            match Self::resolve_stream_copy_edit(value, lo, hi, keyframes) {
+                StreamCopyEdit::Keyframe(point) => {
+                    if start {
+                        clip.trim.start = (point > 0.0).then_some(point);
+                    } else {
+                        clip.trim.end = (point < duration).then_some(point);
+                    }
+                }
+                StreamCopyEdit::FrameFallback | StreamCopyEdit::NeedsScan => {
+                    return Self::trim_edge(clip, start, value);
+                }
+                StreamCopyEdit::NoKeyframe => {}
+            }
+        }
+        clip.trim != before
+    }
+
+    /// Moves stored trims onto the nearest keyframes that keep the clip non-empty (Swift
+    /// `alignStoredStreamCopyTrims`), so Stream Copy cuts land where the export will.
+    pub fn align_trims_to_keyframes(clip: &mut MergeClip, keyframes: &KeyframeIndex) -> bool {
+        let Some(duration) = clip.source_duration.filter(|d| d.is_finite() && *d > 0.0) else {
+            return false;
+        };
+        if keyframes.is_empty() {
+            return false;
+        }
+        let before = clip.trim.clone();
+        let gap = Self::trim_gap(clip, duration);
+        if let Some(start) = clip.trim.start.filter(|s| *s > 0.0) {
+            let end = clip.trim.end.unwrap_or(duration).min(duration);
+            if end - gap >= 0.0
+                && let StreamCopyEdit::Keyframe(point) =
+                    Self::resolve_stream_copy_edit(start, 0.0, end - gap, Some(keyframes))
+            {
+                clip.trim.start = (point > 0.0).then_some(point);
+            }
+        }
+        if let Some(end) = clip.trim.end {
+            let lo = clip.trim_start() + gap;
+            if lo <= duration
+                && let StreamCopyEdit::Keyframe(point) =
+                    Self::resolve_stream_copy_edit(end, lo, duration, Some(keyframes))
+            {
+                clip.trim.end = (point < duration).then_some(point);
+            }
+        }
+        clip.trim != before
+    }
+
+    /// Snaps a range boundary at `source_time` inside `clip` (Swift `rangeBoundary`): it
+    /// stays within the clip's kept part; Stream Copy prefers the nearest keyframe there,
+    /// and otherwise the nearest whole frame.
+    pub fn snap_range_boundary(
+        clip: &MergeClip,
+        source_time: f64,
+        keyframes: Option<&KeyframeIndex>,
+        stream_copy: bool,
+    ) -> f64 {
+        let (lo, hi) = (clip.trim_start(), clip.trim_end());
+        let clamped = source_time.clamp(lo, hi);
+        if clamped <= lo || clamped >= hi {
+            return clamped;
+        }
+        if stream_copy
+            && let StreamCopyEdit::Keyframe(point) =
+                Self::resolve_stream_copy_edit(clamped, lo, hi, keyframes)
+        {
+            return point;
+        }
+        Self::clip_frame_rate(clip)
+            .map_or(clamped, |r| (clamped * r).round() / r)
+            .clamp(lo, hi)
+    }
+
+    /// Snaps a sequence time to a range boundary in the clip beneath it.
+    pub fn snap_sequence_range_boundary<'a>(
+        clips: &[MergeClip],
+        sequence_time: f64,
+        keyframes: impl Fn(&Path) -> Option<&'a KeyframeIndex>,
+        stream_copy: bool,
+    ) -> f64 {
+        let Some(loc) = Self::location_at(clips, sequence_time) else {
+            return sequence_time;
+        };
+        let clip = &clips[loc.clip_index];
+        let index = if stream_copy { keyframes(&clip.path) } else { None };
+        let source = Self::snap_range_boundary(clip, loc.source_time, index, stream_copy);
+        loc.clip_offset + (source - clip.trim_start())
     }
 
     pub fn reset_trim(clips: &mut [MergeClip], clip_id: QueueItemId) -> bool {
@@ -2323,6 +2469,75 @@ mod tests {
         assert_eq!(clip.trim.end, None);
         assert!(StitchingTimeline::trim_edge(&mut clip, true, -3.0));
         assert_eq!(clip.trim.start, None);
+    }
+
+    #[test]
+    fn stream_copy_edits_resolve_to_keyframes_within_bounds() {
+        let index = KeyframeIndex::from_unsorted(vec![0.0, 2.0, 4.0, 6.0, 8.0]);
+        let resolve = StitchingTimeline::resolve_stream_copy_edit;
+        assert_eq!(resolve(4.9, 0.0, 10.0, Some(&index)), StreamCopyEdit::Keyframe(4.0));
+        assert_eq!(resolve(4.9, 5.0, 10.0, Some(&index)), StreamCopyEdit::Keyframe(6.0));
+        assert_eq!(resolve(4.9, 4.2, 5.8, Some(&index)), StreamCopyEdit::NoKeyframe);
+        assert_eq!(resolve(4.9, 0.0, 10.0, None), StreamCopyEdit::NeedsScan);
+        let empty = KeyframeIndex::default();
+        assert_eq!(resolve(4.9, 0.0, 10.0, Some(&empty)), StreamCopyEdit::FrameFallback);
+        assert_eq!(resolve(4.9, 6.0, 5.0, Some(&index)), StreamCopyEdit::NeedsScan);
+    }
+
+    #[test]
+    fn stream_copy_trims_snap_to_keyframes_and_fall_back_to_frames() {
+        let index = KeyframeIndex::from_unsorted(vec![0.0, 2.0, 4.0, 6.0, 8.0]);
+        let mut clip = sample_clip("a.mp4", 10.0);
+        assert!(StitchingTimeline::trim_edge_stream_copy(&mut clip, true, 2.7, Some(&index)));
+        assert_eq!(clip.trim.start, Some(2.0));
+        assert!(StitchingTimeline::trim_edge_stream_copy(&mut clip, false, 7.4, Some(&index)));
+        assert_eq!(clip.trim.end, Some(8.0));
+        // The out-point can't land on or before the in-point's keyframe.
+        assert!(StitchingTimeline::trim_edge_stream_copy(&mut clip, false, 1.0, Some(&index)));
+        assert_eq!(clip.trim.end, Some(4.0));
+        // Past the source ends the trim clears.
+        assert!(StitchingTimeline::trim_edge_stream_copy(&mut clip, false, 11.0, Some(&index)));
+        assert_eq!(clip.trim.end, None);
+        assert!(StitchingTimeline::trim_edge_stream_copy(&mut clip, true, -1.0, Some(&index)));
+        assert_eq!(clip.trim.start, None);
+        // Not scanned yet: frame snapping, realigned once the index arrives.
+        assert!(StitchingTimeline::trim_edge_stream_copy(&mut clip, true, 2.713, None));
+        assert!((clip.trim.start.unwrap() - 2.72).abs() < 1e-9);
+        assert!(StitchingTimeline::align_trims_to_keyframes(&mut clip, &index));
+        assert_eq!(clip.trim.start, Some(2.0));
+        assert!(!StitchingTimeline::align_trims_to_keyframes(&mut clip, &index));
+    }
+
+    #[test]
+    fn range_boundaries_snap_to_frames_or_keyframes_inside_the_clip() {
+        let index = KeyframeIndex::from_unsorted(vec![0.0, 2.0, 4.0, 6.0, 8.0]);
+        let mut clip = sample_clip("a.mp4", 10.0);
+        clip.trim.start = Some(1.0);
+        clip.trim.end = Some(9.0);
+        let snap = StitchingTimeline::snap_range_boundary;
+        assert!((snap(&clip, 3.013, None, false) - 3.0).abs() < 1e-9);
+        assert_eq!(snap(&clip, 0.2, None, false), 1.0);
+        assert_eq!(snap(&clip, 3.1, Some(&index), true), 4.0);
+        assert!((snap(&clip, 3.013, None, true) - 3.0).abs() < 1e-9);
+
+        let clips = vec![sample_clip("a.mp4", 10.0), sample_clip("b.mp4", 10.0)];
+        let seq = StitchingTimeline::snap_sequence_range_boundary(
+            &clips,
+            12.9,
+            |_| Some(&index),
+            true,
+        );
+        assert!((seq - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ripple_trims_snap_to_frames() {
+        let mut clips = vec![sample_clip("a.mp4", 10.0)];
+        StitchingTimeline::ripple_trim(&mut clips, 2.013, true).expect("trims in");
+        assert_eq!(clips[0].trim.start, Some(2.0));
+        StitchingTimeline::ripple_trim(&mut clips, 3.03, false).expect("trims out");
+        assert!((clips[0].trim.end.unwrap() - 5.04).abs() < 1e-9);
+        assert!(StitchingTimeline::ripple_trim(&mut clips, 0.0, true).is_none());
     }
 
     #[test]

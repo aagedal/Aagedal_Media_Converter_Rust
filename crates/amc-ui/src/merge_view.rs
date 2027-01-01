@@ -10,6 +10,7 @@ use amc_core::{
     PresetOptions, QueueItemId, StitchingTimeline, TimelineEditHistory, TimelineMarker, TrimPlan,
     analyze_conformance, check_stream_copy_compatibility, format_duration, format_timecode,
 };
+use amc_core::merge::StreamCopyEdit;
 use amc_media::{
     CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
     extract_audio_meter_track_with_channels, extract_filmstrip_png,
@@ -24,7 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -290,6 +291,10 @@ pub struct MergeView {
     /// Set when the prompt saves and then continues, so the app stays on the editor.
     save_continues: bool,
     trim_drag: Option<TrimDrag>,
+    /// The clip path whose keyframes Stream Copy is scanning; one scan runs at a time.
+    keyframe_scan_in_flight: Option<PathBuf>,
+    /// Whether stored trims were aligned to keyframes since Stream Copy was chosen.
+    stream_copy_trims_aligned: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -415,6 +420,8 @@ impl MergeView {
             pending_load: None,
             save_continues: false,
             trim_drag: None,
+            keyframe_scan_in_flight: None,
+            stream_copy_trims_aligned: false,
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -517,6 +524,100 @@ impl MergeView {
         .detach();
     }
 
+    fn is_stream_copy(&self) -> bool {
+        self.mode == MergeMode::StreamCopy
+    }
+
+    /// Stream Copy cuts land on keyframes, so scan every clip in the background (one at a
+    /// time, like Swift's keyframe task) and align stored trims as indices arrive.
+    fn ensure_stream_copy_keyframes(&mut self, cx: &mut Context<Self>) {
+        if !self.is_stream_copy() {
+            self.stream_copy_trims_aligned = false;
+            return;
+        }
+        if !self.stream_copy_trims_aligned && self.trim_drag.is_none() {
+            self.stream_copy_trims_aligned = true;
+            self.align_stream_copy_trims(None);
+        }
+        if self.keyframe_scan_in_flight.is_some() {
+            return;
+        }
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        let Some(path) = self
+            .clips
+            .iter()
+            .map(|c| &c.path)
+            .find(|p| !self.clip_keyframes.contains_key(*p) && !self.keyframes_requested.contains(*p))
+            .cloned()
+        else {
+            return;
+        };
+        self.keyframes_requested.insert(path.clone());
+        self.keyframe_scan_in_flight = Some(path.clone());
+        cx.spawn(async move |this, cx| {
+            let probe_path = path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { probe_keyframes(&ffprobe, &probe_path) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.keyframe_scan_in_flight.as_ref() == Some(&path) {
+                    view.keyframe_scan_in_flight = None;
+                }
+                // An unreadable file gets an empty index: its edits fall back to frames.
+                view.clip_keyframes.insert(path.clone(), res.unwrap_or_default());
+                view.align_stream_copy_trims(Some(&path));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Moves stored trims onto keyframes for clips at `path` (or all clips). The group
+    /// baseline is aligned the same way, so alignment doesn't count as an unsaved edit.
+    fn align_stream_copy_trims(&mut self, path: Option<&Path>) -> bool {
+        if !self.is_stream_copy() {
+            return false;
+        }
+        let dragging = self.trim_drag.as_ref().map(|d| d.clip_id);
+        let mut changed = false;
+        for clip in self.clips.iter_mut() {
+            if path.is_some_and(|p| p != clip.path) || Some(clip.id) == dragging {
+                continue;
+            }
+            if let Some(index) = self.clip_keyframes.get(&clip.path) {
+                changed |= StitchingTimeline::align_trims_to_keyframes(clip, index);
+            }
+        }
+        if let Some(base) = self.group_baseline.as_mut() {
+            for clip in base.clips.iter_mut() {
+                if path.is_some_and(|p| p != clip.path) {
+                    continue;
+                }
+                if let Some(index) = self.clip_keyframes.get(&clip.path) {
+                    StitchingTimeline::align_trims_to_keyframes(clip, index);
+                }
+            }
+        }
+        if changed {
+            self.resync_markers_to_clips();
+            self.playhead = self.playhead.min(StitchingTimeline::total_duration(&self.clips));
+        }
+        changed
+    }
+
+    /// Snaps a range boundary to a frame, or to a keyframe in Stream Copy.
+    fn snap_range_time(&self, sequence_time: f64) -> f64 {
+        StitchingTimeline::snap_sequence_range_boundary(
+            &self.clips,
+            sequence_time,
+            |p| self.clip_keyframes.get(p),
+            self.is_stream_copy(),
+        )
+    }
+
     pub fn pause_playback(&mut self, cx: &mut Context<Self>) {
         self.is_playing = false;
         self.shuttle_speed = 1.0;
@@ -548,6 +649,7 @@ impl MergeView {
         self.leave_prompt = None;
         self.pending_load = None;
         self.trim_drag = None;
+        self.stream_copy_trims_aligned = false;
         self.history.clear();
         self.markers.clear();
         self.range_in = None;
@@ -1305,13 +1407,38 @@ impl MergeView {
         if self.reject_locked_edit(cx) {
             return;
         }
+        let mut split_time = self.playhead;
+        if self.is_stream_copy()
+            && let Some(loc) = StitchingTimeline::location_at(&self.clips, self.playhead)
+        {
+            // Stream Copy splits on the nearest keyframe inside the clip (Swift splitAtPlayhead).
+            let clip = &self.clips[loc.clip_index];
+            let frame = StitchingTimeline::clip_frame_rate(clip).map_or(0.01, |r| 1.0 / r);
+            let (lo, hi) = (clip.trim_start() + frame, clip.trim_end() - frame);
+            match StitchingTimeline::resolve_stream_copy_edit(
+                loc.source_time,
+                lo,
+                hi,
+                self.clip_keyframes.get(&clip.path),
+            ) {
+                StreamCopyEdit::Keyframe(point) => split_time = self.playhead + point - loc.source_time,
+                StreamCopyEdit::NoKeyframe => {
+                    self.notice = Some("There's no keyframe inside this clip to split on.".into());
+                    cx.notify();
+                    return;
+                }
+                StreamCopyEdit::FrameFallback | StreamCopyEdit::NeedsScan => {}
+            }
+        }
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
-        if let Some(new_id) = StitchingTimeline::split_at(&mut self.clips, self.playhead) {
+        if let Some(new_id) = StitchingTimeline::split_at(&mut self.clips, split_time) {
             self.history
                 .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.align_stream_copy_trims(None);
             self.resync_markers_to_clips();
             self.selected_clip_id = Some(new_id);
+            self.playhead = split_time;
             self.notice = Some(format!(
                 "Split clip at {}",
                 format_timecode(self.playhead, self.sequence_fps())
@@ -1330,9 +1457,21 @@ impl MergeView {
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         let old_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
-        if let Some(clip_id) =
+        let trimmed = if self.is_stream_copy() {
+            old_loc.as_ref().and_then(|loc| {
+                let clip = &mut self.clips[loc.clip_index];
+                StitchingTimeline::trim_edge_stream_copy(
+                    clip,
+                    trim_start,
+                    loc.source_time,
+                    self.clip_keyframes.get(&clip.path),
+                )
+                .then_some(clip.id)
+            })
+        } else {
             StitchingTimeline::ripple_trim(&mut self.clips, self.playhead, trim_start)
-        {
+        };
+        if let Some(clip_id) = trimmed {
             self.history
                 .push_snapshot_with_markers(&before_clips, &before_markers);
             self.resync_markers_to_clips();
@@ -1393,7 +1532,13 @@ impl MergeView {
         let Some(idx) = self.clips.iter().position(|c| c.id == clip_id) else {
             return;
         };
-        if !StitchingTimeline::trim_edge(&mut self.clips[idx], start, value) {
+        let changed = if self.is_stream_copy() {
+            let index = self.clip_keyframes.get(&self.clips[idx].path);
+            StitchingTimeline::trim_edge_stream_copy(&mut self.clips[idx], start, value, index)
+        } else {
+            StitchingTimeline::trim_edge(&mut self.clips[idx], start, value)
+        };
+        if !changed {
             return;
         }
         // Re-anchor markers from the pre-drag set so trimming back restores them.
@@ -1417,6 +1562,10 @@ impl MergeView {
         let Some(drag) = self.trim_drag.take() else {
             return;
         };
+        // Keyframes that arrived mid-drag apply now.
+        if let Some(path) = self.clips.iter().find(|c| c.id == drag.clip_id).map(|c| c.path.clone()) {
+            self.align_stream_copy_trims(Some(&path));
+        }
         if self.clips != drag.before_clips || self.markers != drag.before_markers {
             self.history
                 .push_snapshot_with_markers(&drag.before_clips, &drag.before_markers);
@@ -1532,6 +1681,7 @@ impl MergeView {
             return;
         }
         if self.history.undo_with_markers(&mut self.clips, &mut self.markers) {
+            self.align_stream_copy_trims(None);
             self.editing_marker_idx = None;
             self.loaded_clip_index = None;
             self.loaded_clip_path = None;
@@ -1549,6 +1699,7 @@ impl MergeView {
             return;
         }
         if self.history.redo_with_markers(&mut self.clips, &mut self.markers) {
+            self.align_stream_copy_trims(None);
             self.editing_marker_idx = None;
             self.loaded_clip_index = None;
             self.loaded_clip_path = None;
@@ -1565,15 +1716,16 @@ impl MergeView {
         if self.clips.is_empty() {
             return;
         }
-        self.range_in = Some(self.playhead);
+        let point = self.snap_range_time(self.playhead);
+        self.range_in = Some(point);
         if let Some(out_t) = self.range_out
-            && out_t <= self.playhead + 0.05
+            && out_t <= point + 0.05
         {
             self.range_out = None;
         }
         self.notice = Some(format!(
             "Marked Range In at {}",
-            format_timecode(self.playhead, self.sequence_fps())
+            format_timecode(point, self.sequence_fps())
         ));
         cx.notify();
     }
@@ -1582,13 +1734,14 @@ impl MergeView {
         if self.clips.is_empty() {
             return;
         }
-        self.range_out = Some(self.playhead);
+        let point = self.snap_range_time(self.playhead);
+        self.range_out = Some(point);
         if self.range_in.is_none() {
             self.range_in = Some(0.0);
         }
         self.notice = Some(format!(
             "Marked Range Out at {}",
-            format_timecode(self.playhead, self.sequence_fps())
+            format_timecode(point, self.sequence_fps())
         ));
         cx.notify();
     }
@@ -1609,6 +1762,8 @@ impl MergeView {
             cx.notify();
             return;
         };
+        // Snap again in case keyframes arrived after the range was marked.
+        let (start, end) = (self.snap_range_time(start), self.snap_range_time(end));
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         if StitchingTimeline::delete_sequence_range(&mut self.clips, start, end) {
@@ -2466,6 +2621,7 @@ fn nearest_merge_fps(fps: f64) -> u32 {
 
 impl Render for MergeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_stream_copy_keyframes(cx);
         if let Some(probe) = self.group_lock_probe.clone() {
             let locked = probe(cx);
             if locked && !self.group_locked && self.is_playing {
@@ -3316,7 +3472,18 @@ impl Render for MergeView {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme_muted)
-                                                    .child("TIMELINE  (Click to scrub · Drag to reorder · Drag edges to trim · Space/B/I/O/[/]/Del/M)"),
+                                                    .child("TIMELINE  (Click to scrub · Drag to reorder · Drag edges to trim · Space/B/I/O/[/]/Del/M)")
+                                                    .when(self.is_stream_copy() && !self.clips.is_empty(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .font_weight(FontWeight::NORMAL)
+                                                                .child(if self.keyframe_scan_in_flight.is_some() {
+                                                                    "Finding keyframes…"
+                                                                } else {
+                                                                    "Stream Copy trims snap to keyframes"
+                                                                }),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -3640,6 +3807,7 @@ impl Render for MergeView {
                                                             let total = StitchingTimeline::total_duration(&this.clips);
                                                             let t = frac * total;
                                                             if this.range_tool_active || ev.modifiers.control || ev.modifiers.platform {
+                                                                let t = this.snap_range_time(t);
                                                                 this.range_drag_anchor = Some(t);
                                                                 this.range_in = Some(t);
                                                                 this.range_out = Some(t);
@@ -3665,7 +3833,7 @@ impl Render for MergeView {
                                                             let rel_x = f32::from(ev.position.x - bounds.origin.x);
                                                             let frac = (rel_x / width).clamp(0.0, 1.0) as f64;
                                                             let total = StitchingTimeline::total_duration(&this.clips);
-                                                            let cur = frac * total;
+                                                            let cur = this.snap_range_time(frac * total);
                                                             this.range_in = Some(anchor.min(cur));
                                                             this.range_out = Some(anchor.max(cur));
                                                             cx.notify();
