@@ -233,8 +233,49 @@ impl Render for ConverterAppView {
                             }
                         });
                     }),
-                    on_toggle_upload: Box::new(move |gid, _, cx| {
+                    on_toggle_upload: Box::new(move |gid, window, cx| {
+                        let retry_failed = window.modifiers().alt;
                         e_gup.update(cx, |this, cx| {
+                            if retry_failed {
+                                // Alt-click retries the group's failed uploads (Swift
+                                // `toggleGroupUpload(optionPressed: true)`).
+                                let Some(g) = this.groups.iter().find(|g| g.id == gid) else {
+                                    return;
+                                };
+                                let mut candidates: Vec<PathBuf> = g.output_path.iter().cloned().collect();
+                                let mut failed: Vec<PathBuf> = Vec::new();
+                                for i in &g.items {
+                                    let target = if i.upload_source_file {
+                                        Some(i.source_path.clone())
+                                    } else {
+                                        i.output_path.clone()
+                                    };
+                                    let Some(target) = target else { continue };
+                                    if matches!(i.upload_status, FollowUpStatus::Failed(_)) {
+                                        failed.push(target);
+                                    } else {
+                                        candidates.push(target);
+                                    }
+                                }
+                                for p in this.upload_view.read(cx).failed_upload_paths(&candidates) {
+                                    if !failed.contains(&p) {
+                                        failed.push(p);
+                                    }
+                                }
+                                if failed.is_empty() {
+                                    this.status_notice = Some("No failed uploads in this group.".into());
+                                } else {
+                                    this.status_notice =
+                                        Some(format!("Retrying {} failed upload(s).", failed.len()));
+                                    this.upload_view.update(cx, |uv, cx| {
+                                        for p in failed {
+                                            uv.enqueue_upload(p, cx);
+                                        }
+                                    });
+                                }
+                                cx.notify();
+                                return;
+                            }
                             if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
                                 g.upload_enabled = !g.upload_enabled;
                                 this.persist_last_session();
@@ -643,6 +684,7 @@ impl Render for ConverterAppView {
                 let e_reencode = entity.clone();
                 let e_date = entity.clone();
                 let e_remove = entity.clone();
+                let e_download = entity.clone();
 
                 let callbacks = QueueCardCallbacks {
                     on_select: Box::new(move |id, modifiers, window, cx| {
@@ -807,23 +849,46 @@ impl Render for ConverterAppView {
                         e_upload.update(cx, |this, cx| {
                             if mods.shift && (mods.platform || mods.control) {
                                 this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
+                            } else if !(this.settings.rclone.is_ready() && this.binaries.rclone.is_some()) {
+                                // Swift disables the button until upload is configured.
+                                this.status_notice =
+                                    Some("Configure an upload destination first.".into());
+                                this.active_page = ActivePage::Upload;
+                                cx.notify();
                             } else if mods.alt {
+                                // Alt-click: upload the source file, starting right away.
+                                let mut upload_now = None;
                                 if let Some(it) = this.find_item_mut(id) {
                                     it.upload_source_file = !it.upload_source_file;
                                     if it.upload_source_file {
                                         it.auto_upload = true;
+                                        upload_now = Some(it.source_path.clone());
                                     }
                                     let on = it.upload_source_file;
                                     this.status_notice = Some(if on {
-                                        "Upload switched to original source file.".into()
+                                        "Uploading the original source file.".into()
                                     } else {
                                         "Upload switched to encoded output file.".into()
                                     });
                                 }
+                                if let Some(path) = upload_now {
+                                    this.upload_view.update(cx, |uv, cx| uv.enqueue_upload(path, cx));
+                                }
                                 this.persist_last_session();
                                 cx.notify();
-                            } else {
-                                this.active_page = ActivePage::Upload;
+                            } else if let Some(it) = this.find_item_mut(id) {
+                                // Plain click toggles upload after encoding (Swift `uploadEnabled`).
+                                it.auto_upload = !it.auto_upload;
+                                if !it.auto_upload {
+                                    it.upload_source_file = false;
+                                }
+                                let on = it.auto_upload;
+                                this.status_notice = Some(if on {
+                                    "Upload after encoding enabled.".into()
+                                } else {
+                                    "Upload after encoding disabled.".into()
+                                });
+                                this.persist_last_session();
                                 cx.notify();
                             }
                         });
@@ -969,6 +1034,11 @@ impl Render for ConverterAppView {
                             }
                             this.persist_last_session();
                             cx.notify();
+                        });
+                    }),
+                    on_download_action: Box::new(move |id, action, _, cx| {
+                        e_download.update(cx, |this, cx| {
+                            this.handle_download_row_action(id, action, cx);
                         });
                     }),
                 };
@@ -1518,6 +1588,13 @@ impl Render for ConverterAppView {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
+                            // Screen recording status with Stop / Extend (Swift menu-bar item).
+                            .when(cap_is_recording, |el| {
+                                el.child(
+                                    self.capture_view
+                                        .update(cx, |cv, cx| cv.render_status_pill(cx)),
+                                )
+                            })
                             // Capsule 1: Convert / Stop + Merge / Stitch Timeline (matching SwiftUI SCR-20261214-pamr)
                             .child(
                                 div()

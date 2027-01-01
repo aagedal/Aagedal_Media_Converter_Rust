@@ -14,6 +14,9 @@ impl ConverterAppView {
         self.url_overlay.auto_upload = self.settings.ytdlp_auto_upload;
         self.url_overlay.pasted_from_clipboard = false;
         self.url_overlay.schedule_delay_secs = None;
+        self.url_overlay
+            .schedule_time
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         self.url_overlay.inspect = None;
         self.url_overlay.inspecting = false;
         self.url_overlay.thumbnail = None;
@@ -52,6 +55,57 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    /// Lists the videos of an Instagram carousel or X post for the picker (Swift
+    /// `loadPostVideos`). A single video is preselected.
+    fn load_post_videos(&mut self, url: String, cx: &mut Context<Self>) {
+        if self
+            .url_overlay
+            .post_videos
+            .as_ref()
+            .is_some_and(|(u, res)| *u == url && res.is_ok())
+        {
+            return;
+        }
+        self.url_overlay.post_videos = None;
+        self.url_overlay.post_selected.clear();
+        self.url_overlay.post_loading = true;
+        let yt_dlp = self.binaries.yt_dlp.clone();
+        let yt_dlp_rs = self.binaries.yt_dlp_rs.clone();
+        let cookies = self.settings.ytdlp_cookie_source;
+        let profile = (!self.settings.ytdlp_cookie_profile.trim().is_empty())
+            .then(|| self.settings.ytdlp_cookie_profile.clone());
+        cx.spawn(async move |this, cx| {
+            let url_bg = url.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    amc_media::fetch_post_videos(
+                        yt_dlp.as_deref(),
+                        yt_dlp_rs.as_deref(),
+                        &url_bg,
+                        cookies,
+                        profile.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let current = view.url_overlay.input.read(cx).value().trim().to_string();
+                if current != url {
+                    return;
+                }
+                view.url_overlay.post_loading = false;
+                if let Ok(videos) = &res
+                    && videos.len() == 1
+                {
+                    view.url_overlay.post_selected = videos.iter().map(|v| v.index).collect();
+                }
+                view.url_overlay.post_videos = Some((url, res));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn probe_url_overlay(&mut self, url: String, cx: &mut Context<Self>) {
         let trimmed = url.trim().to_string();
         let lower = trimmed.to_ascii_lowercase();
@@ -60,6 +114,9 @@ impl ConverterAppView {
             || (self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none())
         {
             return;
+        }
+        if amc_core::post_needs_picker(&trimmed) {
+            self.load_post_videos(trimmed.clone(), cx);
         }
         self.url_overlay.inspecting = true;
         self.url_overlay.inspect = None;
@@ -159,6 +216,55 @@ impl ConverterAppView {
             cx.notify();
             return;
         }
+        // A carousel or multi-video post downloads the chosen videos, one row each.
+        if amc_core::post_needs_picker(&url) {
+            let videos = match &self.url_overlay.post_videos {
+                Some((u, Ok(videos))) if *u == url => videos.clone(),
+                Some((u, Err(err))) if *u == url => {
+                    self.url_overlay.error = Some(err.clone());
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    self.url_overlay.error =
+                        Some("Finding the videos in this post… choose them, then download.".into());
+                    if !self.url_overlay.post_loading {
+                        self.load_post_videos(url, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+            };
+            let entries: Vec<amc_media::YtDlpPlaylistEntry> = videos
+                .into_iter()
+                .filter(|v| self.url_overlay.post_selected.contains(&v.index))
+                .map(|v| amc_media::YtDlpPlaylistEntry {
+                    title: v.title,
+                    url: v.url,
+                    duration_secs: None,
+                    uploader: None,
+                    unavailability: None,
+                })
+                .collect();
+            if entries.is_empty() {
+                self.url_overlay.error = Some("Choose at least one video from this post.".into());
+                cx.notify();
+                return;
+            }
+            let (audio, encode, upload) = (
+                self.url_overlay.audio_only,
+                self.url_overlay.auto_encode,
+                self.url_overlay.auto_upload,
+            );
+            let queued = self.download_view.update(cx, |dv, cx| {
+                dv.queue_playlist_entries(entries, audio, encode, upload, cx)
+            });
+            self.url_overlay.visible = false;
+            self.status_notice = Some(format!("Downloading {queued} video(s) from the post."));
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
         let section = if self.url_overlay.clip_enabled && !self.url_overlay.live_from_start {
             let start = self.url_overlay.clip_start.read(cx).value().to_string();
             let end = self.url_overlay.clip_end.read(cx).value().to_string();
@@ -189,7 +295,16 @@ impl ConverterAppView {
         let auto_enqueue = true;
         let auto_encode = self.url_overlay.auto_encode;
         let auto_upload = self.url_overlay.auto_upload;
-        let sched_delay = self.url_overlay.schedule_delay_secs;
+        // A typed HH:MM start wins over the relative presets (Swift schedules at a date).
+        let sched_delay = match self.url_overlay_scheduled_start(cx) {
+            Ok(Some((delay, _))) => Some(delay),
+            Ok(None) => self.url_overlay.schedule_delay_secs,
+            Err(err) => {
+                self.url_overlay.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
         let hint_title = self
             .url_overlay.inspect
             .as_ref()
@@ -287,6 +402,30 @@ impl ConverterAppView {
             .collect();
         let active_dl = self.download_view.read(cx).active_count();
         let has_tool = self.binaries.yt_dlp.is_some() || self.binaries.yt_dlp_rs.is_some();
+        let overlay_url = self.url_overlay.input.read(cx).value().trim().to_string();
+        let needs_post_picker = amc_core::post_needs_picker(&overlay_url);
+        let post_state: Option<Result<Vec<amc_core::PostVideo>, String>> = self
+            .url_overlay
+            .post_videos
+            .as_ref()
+            .filter(|(u, _)| *u == overlay_url)
+            .map(|(_, res)| res.clone());
+        let post_selected_count = self.url_overlay.post_selected.len();
+        let post_all_selected = matches!(&post_state, Some(Ok(v)) if !v.is_empty() && v.len() == post_selected_count);
+        let typed_start = self.url_overlay_scheduled_start(cx);
+        let has_typed_start = matches!(typed_start, Ok(Some(_)));
+        let typed_start_label = match typed_start {
+            Ok(Some((_, start))) => Some(format!(
+                "Starts {}",
+                amc_core::format_wall_clock_with_day(
+                    start,
+                    now_utc_secs(),
+                    crate::capture_view::local_utc_offset_secs(),
+                )
+            )),
+            Ok(None) => None,
+            Err(_) => Some("Use HH:MM".to_string()),
+        };
 
         div()
             .id("url-input-overlay-backdrop")
@@ -544,6 +683,38 @@ impl ConverterAppView {
                                             )
                                         }),
                                 )
+                                .when(is_pl && pl_count > unavail_cnt, |row| {
+                                    // Every available entry becomes a queue row right away
+                                    // (Swift `startPlaylistDownload`).
+                                    let entries = info.entries.clone();
+                                    row.child(
+                                        Button::new("url-ov-queue-pl")
+                                            .primary()
+                                            .xsmall()
+                                            .label(format!("Download All ({})", pl_count - unavail_cnt))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let (audio, encode, upload) = (
+                                                    this.url_overlay.audio_only,
+                                                    this.url_overlay.auto_encode,
+                                                    this.url_overlay.auto_upload,
+                                                );
+                                                let queued = this.download_view.update(cx, |dv, cx| {
+                                                    dv.queue_playlist_entries(
+                                                        entries.clone(),
+                                                        audio,
+                                                        encode,
+                                                        upload,
+                                                        cx,
+                                                    )
+                                                });
+                                                this.url_overlay.visible = false;
+                                                this.status_notice = Some(format!(
+                                                    "Queued {queued} playlist entries (two download at a time)."
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .when(is_pl, |row| {
                                     row.child(
                                         Button::new("url-ov-open-pl")
@@ -560,6 +731,149 @@ impl ConverterAppView {
                                             })),
                                     )
                                 }),
+                        )
+                    })
+                    // Instagram carousel / X multi-video post picker (Swift URLInputOverlay post picker)
+                    .when(needs_post_picker, |el| {
+                        let header = div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Choose videos from this post"),
+                            )
+                            .when_some(
+                                post_state
+                                    .as_ref()
+                                    .and_then(|r| r.as_ref().ok())
+                                    .filter(|v| !v.is_empty())
+                                    .map(|v| v.iter().map(|x| x.index).collect::<Vec<_>>()),
+                                |row, all_ids| {
+                                    let b = Button::new("url-ov-post-all")
+                                        .xsmall()
+                                        .label(format!("Download all ({})", all_ids.len()));
+                                    let b = if post_all_selected { b.primary() } else { b.ghost() };
+                                    row.child(b.on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.url_overlay.post_selected.len() == all_ids.len() {
+                                            this.url_overlay.post_selected.clear();
+                                        } else {
+                                            this.url_overlay.post_selected =
+                                                all_ids.iter().copied().collect();
+                                        }
+                                        cx.notify();
+                                    })))
+                                },
+                            );
+                        let body: AnyElement = match (&post_state, self.url_overlay.post_loading) {
+                            (_, true) => div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Finding videos…")
+                                .into_any_element(),
+                            (Some(Err(err)), _) => {
+                                let retry_url = overlay_url.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(rgb(0xfb923c)).child(err.clone()))
+                                    .child(
+                                        Button::new("url-ov-post-retry")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Retry")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.url_overlay.post_videos = None;
+                                                this.load_post_videos(retry_url.clone(), cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            }
+                            (Some(Ok(videos)), _) if videos.is_empty() => div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("This post contains no downloadable videos.")
+                                .into_any_element(),
+                            (Some(Ok(videos)), _) => div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(videos.iter().map(|video| {
+                                    let idx = video.index;
+                                    let on = self.url_overlay.post_selected.contains(&idx);
+                                    div()
+                                        .id(SharedString::from(format!("url-ov-post-{idx}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded(design::radius::SM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(design::surface::CAPSULE))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.url_overlay.post_selected.remove(&idx) {
+                                                this.url_overlay.post_selected.insert(idx);
+                                            }
+                                            this.url_overlay.error = None;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(3.0))
+                                                .border_1()
+                                                .border_color(if on { rgb(0x3b82f6) } else { rgb(0x71717a) })
+                                                .when(on, |c| c.bg(rgb(0x3b82f6))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .truncate()
+                                                .child(format!("{idx}. {}", video.title)),
+                                        )
+                                })
+                                .chain(std::iter::once(
+                                    div()
+                                        .id("url-ov-post-note")
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Photo slides are omitted. Each video downloads as its own queue item."),
+                                )))
+                                .into_any_element(),
+                            (None, false) => {
+                                let load_url = overlay_url.clone();
+                                Button::new("url-ov-post-load")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Find Videos")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.load_post_videos(load_url.clone(), cx);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            }
+                        };
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::SUBSURFACE)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(header)
+                                .child(body),
                         )
                     })
                     // Clip toggle + inline Start/End inputs + preview scrubber (matching original Download from URL)
@@ -953,19 +1267,35 @@ impl ConverterAppView {
                                         ]
                                         .into_iter()
                                         .map(|(delay, lbl)| {
-                                            let active = self.url_overlay.schedule_delay_secs == delay;
+                                            let active = !has_typed_start
+                                                && self.url_overlay.schedule_delay_secs == delay;
                                             let b = Button::new(SharedString::from(format!(
                                                 "url-ov-sched-{lbl}"
                                             )))
                                             .xsmall()
                                             .label(lbl);
                                             let b = if active { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                            b.on_click(cx.listener(move |this, _, window, cx| {
                                                 this.url_overlay.schedule_delay_secs = delay;
+                                                this.url_overlay.schedule_time.update(cx, |inp, cx| {
+                                                    inp.set_value(String::new(), window, cx)
+                                                });
                                                 cx.notify();
                                             }))
                                         }),
-                                    ),
+                                    )
+                                    // Or an absolute start time (Swift schedule date picker).
+                                    .child(div().text_xs().text_color(muted).child("at"))
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .child(Input::new(&self.url_overlay.schedule_time).xsmall()),
+                                    )
+                                    .when_some(typed_start_label.clone(), |el, label| {
+                                        el.child(
+                                            div().text_xs().text_color(rgb(0x93c5fd)).child(label),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1001,10 +1331,18 @@ impl ConverterAppView {
                                             .primary()
                                             .small()
                                             .disabled(!has_tool)
-                                            .label(if self.url_overlay.schedule_delay_secs.is_some() {
-                                                "Schedule"
+                                            .label(if needs_post_picker {
+                                                if post_all_selected {
+                                                    format!("Download All ({post_selected_count})")
+                                                } else {
+                                                    format!("Download Selected ({post_selected_count})")
+                                                }
+                                            } else if self.url_overlay.schedule_delay_secs.is_some()
+                                                || has_typed_start
+                                            {
+                                                "Schedule".to_string()
                                             } else {
-                                                "Download"
+                                                "Download".to_string()
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_url_overlay(window, cx);
@@ -1185,4 +1523,79 @@ impl ConverterAppView {
             )
     }
 
+    /// Delay and absolute start for the overlay's typed "HH:MM" start (the next time that
+    /// clock time comes round), `Ok(None)` when the field is empty.
+    fn url_overlay_scheduled_start(&self, cx: &App) -> Result<Option<(u64, u64)>, String> {
+        let raw = self.url_overlay.schedule_time.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let now = now_utc_secs();
+        amc_core::parse_wall_clock_hhmm_to_delay_secs(
+            &raw,
+            now,
+            crate::capture_view::local_utc_offset_secs(),
+        )
+        .map(|delay| Some((delay, now + delay)))
+        .ok_or_else(|| "Enter the start as a 24-hour time, like 14:30.".to_string())
+    }
+
+    /// Cancels the entries of a playlist batch that are still downloading or queued
+    /// (Swift `cancelPlaylistBatch`); finished rows stay as they are.
+    pub(super) fn cancel_playlist_batch(&mut self, batch_id: uuid::Uuid, cx: &mut Context<Self>) {
+        let job_ids: Vec<uuid::Uuid> = self
+            .items
+            .iter()
+            .filter(|i| i.is_downloading())
+            .filter_map(|i| i.download.as_ref())
+            .filter(|d| d.playlist_batch_id == Some(batch_id))
+            .map(|d| d.job_id)
+            .collect();
+        let count = job_ids.len();
+        self.download_view.update(cx, |dv, cx| {
+            for id in job_ids {
+                dv.cancel_job_or_scheduled(id, cx);
+            }
+        });
+        self.status_notice = Some(format!("Cancelling {count} playlist download(s)…"));
+        cx.notify();
+    }
+
+    /// Stop / retry / redownload / auto-encode actions from a downloading queue row
+    /// (Swift `QueueRowView` download controls).
+    pub(super) fn handle_download_row_action(
+        &mut self,
+        id: QueueItemId,
+        action: QueueDownloadAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dl) = self.find_item(id).and_then(|i| i.download.clone()) else {
+            return;
+        };
+        match action {
+            QueueDownloadAction::Stop => {
+                self.download_view.update(cx, |dv, cx| dv.stop_job(dl.job_id, cx));
+            }
+            QueueDownloadAction::Retry | QueueDownloadAction::Redownload => {
+                let force = action == QueueDownloadAction::Redownload;
+                let fallback = Some((dl.url.clone(), dl.audio_only, dl.requested_section.clone()));
+                let started = self.download_view.update(cx, |dv, cx| {
+                    dv.retry_download(dl.job_id, force, fallback, cx)
+                });
+                if !started {
+                    self.status_notice = Some("Could not restart this download.".to_string());
+                }
+            }
+            QueueDownloadAction::ToggleAutoEncode => {
+                let enabled = !dl.auto_encode;
+                if let Some(d) = self.find_item_mut(id).and_then(|i| i.download.as_mut()) {
+                    d.auto_encode = enabled;
+                }
+                self.download_view
+                    .update(cx, |dv, cx| dv.set_auto_encode_for(dl.job_id, enabled, cx));
+                self.persist_last_session();
+            }
+        }
+        cx.notify();
+    }
 }

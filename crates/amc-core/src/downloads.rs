@@ -202,7 +202,8 @@ pub struct DownloadRequestOptions {
     /// Optional Deno binary path forwarded to `yt-dlp --js-runtimes deno:<path>`.
     #[serde(default)]
     pub deno_path: Option<PathBuf>,
-    /// Write live/growing download files in place (`--no-part`) for immediate previewing.
+    /// Record live streams as one growing `.mov` (yt-dlp-rs `--growing-file`) that can be
+    /// edited while it is written.
     #[serde(default)]
     pub growing_file_recording: bool,
 }

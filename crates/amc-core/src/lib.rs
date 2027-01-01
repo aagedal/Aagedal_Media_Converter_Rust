@@ -84,6 +84,15 @@ pub use capture::{
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, generate_capture_output_path,
     generate_screenshot_output_path, parse_wall_clock_hhmm_to_delay_secs,
 };
+pub use capture::{
+    CaptureAspectLock, format_wall_clock_hhmm, format_wall_clock_with_day, minute_start,
+};
+pub use ytdlp_router::{STREAM_WAIT_KEEP_AWAKE_LEAD_SECS, download_keeps_system_awake};
+pub use ytdlp_router::{
+    PostVideo, TWITTER_VIDEO_INDEX_QUERY, instagram_playlist_index, is_instagram_post_url,
+    is_twitter_post_url, post_needs_picker, post_videos_from_json, twitter_has_attachment_index,
+    twitter_selected_index, twitter_source_url,
+};
 pub use cinema::{
     DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
     ImageSequenceImport, ImfConfig, ImfContentKind, ImfCplParams, ImfItemMetadata, ImfProfile,

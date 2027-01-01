@@ -164,3 +164,9 @@ pub use ytdlp::{
     run_download_routed_with_policy, run_download_with_cookies, run_download_with_options,
     snapshot_download_dir, ytdlp_rs_failure_memory,
 };
+pub use ytdlp::{
+    YtDlpDownloadOutcome, YtDlpStopLevel, YtDlpStopSignal, YtDlpUpcomingStream,
+    fetch_post_videos, fetch_upcoming_stream_start, parse_upcoming_stream_json,
+    is_stream_not_started_error, parse_already_downloaded, recover_stopped_partial,
+    run_download_routed_with_control, short_failure_reason,
+};

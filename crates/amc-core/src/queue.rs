@@ -59,7 +59,7 @@ impl ConversionStatus {
 }
 
 /// Tracks an active, scheduled, or completed web download backed by a main-queue placeholder card.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueueDownloadState {
     pub job_id: Uuid,
     pub url: String,
@@ -86,6 +86,94 @@ pub struct QueueDownloadState {
     pub audio_only: bool,
     #[serde(default)]
     pub is_completed: bool,
+    /// yt-dlp-rs failed and yt-dlp took over: why (Swift `downloadEngineFallbackReason`).
+    #[serde(default)]
+    pub engine_fallback_reason: Option<String>,
+    /// Stop was pressed: the downloader is finishing the file; a second press forces it.
+    #[serde(default)]
+    pub is_stopping: bool,
+    /// Recording a live stream (LIVE pill).
+    #[serde(default)]
+    pub is_live: bool,
+    /// Recorded duration of a live recording so far.
+    #[serde(default)]
+    pub live_recorded_secs: Option<f64>,
+    /// Bytes a live recording has written so far.
+    #[serde(default)]
+    pub live_recorded_bytes: Option<u64>,
+    /// yt-dlp-rs `--growing-file` recording: row actions point at it while it is written.
+    #[serde(default)]
+    pub growing_file: Option<PathBuf>,
+    /// Waiting for a scheduled stream or premiere to start (UPCOMING pill).
+    #[serde(default)]
+    pub waiting_for_stream: bool,
+    /// Announced start of the awaited stream (UTC epoch seconds).
+    #[serde(default)]
+    pub stream_starts_at_utc: Option<u64>,
+    /// `--no-overwrites` found this file already downloaded; the row offers Redownload.
+    #[serde(default)]
+    pub file_already_exists_path: Option<PathBuf>,
+    /// Encode automatically once downloaded (per-row toggle, Swift `autoEncodeAfterDownload`).
+    #[serde(default)]
+    pub auto_encode: bool,
+    /// Playlist entry waiting for its turn to download (Swift `isQueuedForDownload`).
+    #[serde(default)]
+    pub queued_for_download: bool,
+    /// Playlist batch this row was queued with (Swift `playlistDownloadBatchID`).
+    #[serde(default)]
+    pub playlist_batch_id: Option<Uuid>,
+}
+
+impl QueueDownloadState {
+    /// Which downloader is fetching (or fetched) this row, for tooltips (Swift
+    /// `downloadEngineDescription`). `None` while the engine is not known yet.
+    pub fn engine_description(&self, downloading: bool) -> Option<String> {
+        let engine = self.engine_label.as_deref()?;
+        let verb = if downloading { "Downloading" } else { "Downloaded" };
+        Some(match self.engine_fallback_reason.as_deref() {
+            Some(reason) if engine == "yt-dlp" => {
+                format!("{verb} with yt-dlp (yt-dlp-rs failed: {reason})")
+            }
+            _ => format!("{verb} with {engine}"),
+        })
+    }
+
+    /// "Recording 1:02:03 · 1.2 GB" for a live recording; parts not known yet are left out
+    /// (Swift `liveRecordingText`).
+    pub fn live_recording_text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(secs) = self.live_recorded_secs.filter(|s| s.is_finite() && *s >= 0.0) {
+            let total = secs as u64;
+            parts.push(if total >= 3600 {
+                format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
+            } else {
+                format!("{}:{:02}", total / 60, total % 60)
+            });
+        }
+        if let Some(bytes) = self.live_recorded_bytes.filter(|b| *b > 0) {
+            parts.push(crate::format_bytes(bytes));
+        }
+        if parts.is_empty() {
+            return "Recording…".to_string();
+        }
+        let details = parts.join(" · ");
+        if self.growing_file.is_some() {
+            format!("Recording growing file {details}")
+        } else {
+            format!("Recording {details}")
+        }
+    }
+
+    /// Clears per-attempt live and stop state (Swift `clearLiveState`).
+    pub fn clear_live_state(&mut self) {
+        self.is_stopping = false;
+        self.is_live = false;
+        self.live_recorded_secs = None;
+        self.live_recorded_bytes = None;
+        self.growing_file = None;
+        self.waiting_for_stream = false;
+        self.stream_starts_at_utc = None;
+    }
 }
 
 /// Lifecycle state for an automatic post-conversion follow-up task (quality analytics,
@@ -692,6 +780,36 @@ mod tests {
     }
 
     #[test]
+    fn download_engine_description_and_live_recording_text() {
+        let mut dl = QueueDownloadState {
+            engine_label: Some("yt-dlp-rs".into()),
+            ..Default::default()
+        };
+        assert_eq!(dl.engine_description(true).as_deref(), Some("Downloading with yt-dlp-rs"));
+        dl.engine_label = Some("yt-dlp".into());
+        dl.engine_fallback_reason = Some("HTTP Error 403".into());
+        assert_eq!(
+            dl.engine_description(false).as_deref(),
+            Some("Downloaded with yt-dlp (yt-dlp-rs failed: HTTP Error 403)")
+        );
+        dl.engine_label = None;
+        assert_eq!(dl.engine_description(true), None);
+
+        assert_eq!(dl.live_recording_text(), "Recording…");
+        dl.live_recorded_secs = Some(3723.4);
+        assert_eq!(dl.live_recording_text(), "Recording 1:02:03");
+        dl.live_recorded_secs = Some(65.0);
+        dl.live_recorded_bytes = Some(2048);
+        dl.growing_file = Some(PathBuf::from("/dl/live.mov"));
+        assert_eq!(dl.live_recording_text(), format!("Recording growing file 1:05 · {}", crate::format_bytes(2048)));
+        dl.is_stopping = true;
+        dl.waiting_for_stream = true;
+        dl.clear_live_state();
+        assert!(!dl.is_stopping && !dl.waiting_for_stream && dl.growing_file.is_none());
+        assert_eq!(dl.live_recorded_secs, None);
+    }
+
+    #[test]
     fn download_placeholder_and_quick_action_file_paths() {
         let dir = tempfile::tempdir().unwrap();
         let dl_state = QueueDownloadState {
@@ -709,6 +827,7 @@ mod tests {
             section_padding_secs: 0.0,
             audio_only: false,
             is_completed: false,
+            ..Default::default()
         };
         let mut item = QueueItem::new_download_placeholder(dl_state, dir.path());
         assert!(item.is_downloading());

@@ -27,7 +27,7 @@ use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
 };
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
-use crate::queue_card::{QueueCardCallbacks, render_queue_card};
+use crate::queue_card::{QueueCardCallbacks, QueueDownloadAction, render_queue_card};
 use crate::scene_encode_view::{SceneEncodeView, SceneEncodeViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
@@ -300,6 +300,14 @@ pub(super) struct UrlOverlayState {
     pub(super) input: Entity<InputState>,
     pub(super) clip_start: Entity<InputState>,
     pub(super) clip_end: Entity<InputState>,
+    /// Wall-clock "HH:MM" start for a scheduled download (Swift schedule date picker).
+    pub(super) schedule_time: Entity<InputState>,
+    /// Instagram carousel / X post picker (Swift post picker): the post URL and its videos
+    /// or the error listing them.
+    pub(super) post_videos: Option<(String, Result<Vec<amc_core::PostVideo>, String>)>,
+    pub(super) post_loading: bool,
+    /// Chosen video numbers (`PostVideo::index`).
+    pub(super) post_selected: HashSet<usize>,
 }
 
 /// Grouped selection and inline-edit state for the Audio & Subtitle Routing sheets.

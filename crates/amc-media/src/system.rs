@@ -12,16 +12,31 @@ use std::sync::{Mutex, OnceLock};
 
 struct AssertionState {
     holders: usize,
-    child: Option<Child>,
+    children: Vec<Child>,
+}
+
+/// What a [`PowerAssertionGuard`] keeps awake (Swift `PowerAssertion.shared` / `.display`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerAssertionKind {
+    /// Prevents idle system sleep; the display may still blank.
+    System,
+    /// Also keeps the display on and the session unlocked (screen recording needs this: a
+    /// locked or blanked session stops delivering frames).
+    Display,
 }
 
 static POWER_ASSERTION: OnceLock<Mutex<AssertionState>> = OnceLock::new();
+static DISPLAY_POWER_ASSERTION: OnceLock<Mutex<AssertionState>> = OnceLock::new();
 
-fn state() -> &'static Mutex<AssertionState> {
-    POWER_ASSERTION.get_or_init(|| {
+fn state(kind: PowerAssertionKind) -> &'static Mutex<AssertionState> {
+    let cell = match kind {
+        PowerAssertionKind::System => &POWER_ASSERTION,
+        PowerAssertionKind::Display => &DISPLAY_POWER_ASSERTION,
+    };
+    cell.get_or_init(|| {
         Mutex::new(AssertionState {
             holders: 0,
-            child: None,
+            children: Vec::new(),
         })
     })
 }
@@ -29,22 +44,37 @@ fn state() -> &'static Mutex<AssertionState> {
 /// RAII token that keeps the system awake while held (ref-counted across concurrent jobs).
 ///
 /// - On Linux: spawns `systemd-inhibit --what=idle:sleep --mode=block sleep infinity` when available.
-/// - On macOS: spawns `caffeinate -i -s -w <pid>`.
+/// - On macOS: spawns `caffeinate -i -s -w <pid>` (plus `-d` for [`Self::acquire_display`]).
 /// - Gracefully no-ops if the OS helper binary is unavailable.
 pub struct PowerAssertionGuard {
     active: bool,
+    kind: PowerAssertionKind,
 }
 
 impl PowerAssertionGuard {
+    /// Prevents idle system sleep (downloads, conversions, watch folders).
     pub fn acquire(reason: &str) -> Self {
-        let Ok(mut guard) = state().lock() else {
-            return Self { active: false };
+        Self::acquire_kind(PowerAssertionKind::System, reason)
+    }
+
+    /// Prevents idle display sleep and screen locking as well as system sleep, for screen
+    /// recordings and the wait for a scheduled one (Swift `PowerAssertion.display`).
+    pub fn acquire_display(reason: &str) -> Self {
+        Self::acquire_kind(PowerAssertionKind::Display, reason)
+    }
+
+    fn acquire_kind(kind: PowerAssertionKind, reason: &str) -> Self {
+        let Ok(mut guard) = state(kind).lock() else {
+            return Self {
+                active: false,
+                kind,
+            };
         };
         guard.holders += 1;
-        if guard.holders == 1 && guard.child.is_none() {
-            guard.child = spawn_inhibitor(reason);
+        if guard.holders == 1 && guard.children.is_empty() {
+            guard.children = spawn_inhibitors(kind, reason);
         }
-        Self { active: true }
+        Self { active: true, kind }
     }
 }
 
@@ -53,18 +83,18 @@ impl Drop for PowerAssertionGuard {
         if !self.active {
             return;
         }
-        let child_to_stop = {
-            let Ok(mut guard) = state().lock() else {
+        let children_to_stop = {
+            let Ok(mut guard) = state(self.kind).lock() else {
                 return;
             };
             guard.holders = guard.holders.saturating_sub(1);
             if guard.holders == 0 {
-                guard.child.take()
+                std::mem::take(&mut guard.children)
             } else {
-                None
+                Vec::new()
             }
         };
-        if let Some(mut child) = child_to_stop {
+        for mut child in children_to_stop {
             terminate_inhibitor_child(&mut child);
         }
     }
@@ -101,26 +131,80 @@ fn terminate_inhibitor_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn spawn_inhibitor(reason: &str) -> Option<Child> {
+fn spawn_inhibitors(kind: PowerAssertionKind, reason: &str) -> Vec<Child> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::process::CommandExt;
+        let mut children: Vec<Child> = spawn_inhibitor(reason).into_iter().collect();
+        // logind's `idle` inhibitor covers hypridle, swayidle and KDE, but GNOME blanks and
+        // locks the screen on its own session-manager idle state. Hold that too while
+        // recording, unless it is already the inhibitor in use.
+        if kind == PowerAssertionKind::Display
+            && !children.is_empty()
+            && let Some(child) = spawn_gnome_idle_inhibitor(reason)
+        {
+            children.push(child);
+        }
+        children
+    }
+    #[cfg(target_os = "macos")]
+    {
+        spawn_caffeinate(kind == PowerAssertionKind::Display)
+            .into_iter()
+            .collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (kind, reason);
+        Vec::new()
+    }
+}
 
-        let spawn_pgroup = |mut cmd: Command| -> Option<Child> {
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            unsafe {
-                cmd.pre_exec(|| {
-                    unsafe extern "C" {
-                        fn setpgid(pid: i32, pgid: i32) -> i32;
-                    }
-                    let _ = setpgid(0, 0);
-                    Ok(())
-                });
+#[cfg(target_os = "linux")]
+fn spawn_in_own_pgroup(mut cmd: Command) -> Option<Child> {
+    use std::os::unix::process::CommandExt;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            unsafe extern "C" {
+                fn setpgid(pid: i32, pgid: i32) -> i32;
             }
-            cmd.spawn().ok()
-        };
+            let _ = setpgid(0, 0);
+            Ok(())
+        });
+    }
+    cmd.spawn().ok()
+}
+
+/// `gnome-session-inhibit --inhibit idle`, only when the primary inhibitor is
+/// `systemd-inhibit` (otherwise `spawn_inhibitor` already fell back to GNOME's).
+#[cfg(target_os = "linux")]
+fn spawn_gnome_idle_inhibitor(reason: &str) -> Option<Child> {
+    let primary_is_systemd =
+        !Path::new("/.flatpak-info").exists() && which::which("systemd-inhibit").is_ok();
+    if !primary_is_systemd {
+        return None;
+    }
+    let gnome_inhibit = which::which("gnome-session-inhibit").ok()?;
+    let mut cmd = Command::new(gnome_inhibit);
+    cmd.args([
+        "--inhibit",
+        "idle",
+        "--app-id",
+        "com.aagedal.MediaConverter",
+        "--reason",
+        reason,
+        "sleep",
+        "infinity",
+    ]);
+    spawn_in_own_pgroup(cmd)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_inhibitor(reason: &str) -> Option<Child> {
+    {
+        let spawn_pgroup = spawn_in_own_pgroup;
 
         let in_flatpak = Path::new("/.flatpak-info").exists();
         if !in_flatpak && let Ok(inhibit) = which::which("systemd-inhibit") {
@@ -157,32 +241,31 @@ fn spawn_inhibitor(reason: &str) -> Option<Child> {
         }
         None
     }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::process::CommandExt;
-        let _ = reason;
-        let pid = std::process::id().to_string();
-        let mut cmd = Command::new("caffeinate");
-        cmd.args(["-i", "-s", "-w", &pid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        unsafe {
-            cmd.pre_exec(|| {
-                unsafe extern "C" {
-                    fn setpgid(pid: i32, pgid: i32) -> i32;
-                }
-                let _ = setpgid(0, 0);
-                Ok(())
-            });
-        }
-        cmd.spawn().ok()
+}
+
+/// `caffeinate -i -s -w <pid>`, with `-d` to keep the display awake too.
+#[cfg(target_os = "macos")]
+fn spawn_caffeinate(keep_display_awake: bool) -> Option<Child> {
+    use std::os::unix::process::CommandExt;
+    let pid = std::process::id().to_string();
+    let mut cmd = Command::new("caffeinate");
+    if keep_display_awake {
+        cmd.arg("-d");
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = reason;
-        None
+    cmd.args(["-i", "-s", "-w", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            unsafe extern "C" {
+                fn setpgid(pid: i32, pgid: i32) -> i32;
+            }
+            let _ = setpgid(0, 0);
+            Ok(())
+        });
     }
+    cmd.spawn().ok()
 }
 
 // ============================================================================

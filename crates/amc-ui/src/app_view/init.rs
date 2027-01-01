@@ -211,6 +211,8 @@ impl ConverterAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Start (e.g. 1:30)"));
         let url_overlay_clip_end =
             cx.new(|cx| InputState::new(window, cx).placeholder("End (e.g. 4:10)"));
+        let url_overlay_schedule_time =
+            cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
         let pkg_title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Title shown on server / player"));
         let pkg_annotation_input =
@@ -254,6 +256,22 @@ impl ConverterAppView {
                     cx.notify();
                 }
             });
+        let url_schedule_time_sub = cx.subscribe_in(
+            &url_overlay_schedule_time,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    // A typed start time replaces the relative presets.
+                    if !state.read(cx).value().trim().is_empty() {
+                        this.url_overlay.schedule_delay_secs = None;
+                    }
+                    this.url_overlay.error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.submit_url_overlay(window, cx),
+                _ => {}
+            },
+        );
         let meta_search_sub =
             cx.subscribe_in(&metadata_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -971,6 +989,11 @@ impl ConverterAppView {
                 CaptureEvent::RecordingStateChanged { .. } => {
                     cx.notify();
                 }
+                CaptureEvent::ShowCapturePage => {
+                    this.show_tools_menu = false;
+                    this.active_page = ActivePage::Capture;
+                    cx.notify();
+                }
                 CaptureEvent::Close => {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
@@ -1105,6 +1128,24 @@ impl ConverterAppView {
                 this.active_page = ActivePage::Queue;
                 cx.notify();
             }
+            UploadEvent::PathStatus { local_path, status } => {
+                let mut changed = false;
+                for item in this
+                    .items
+                    .iter_mut()
+                    .chain(this.groups.iter_mut().flat_map(|g| g.items.iter_mut()))
+                {
+                    let uploads_path = item.output_path.as_deref() == Some(local_path.as_path())
+                        || (item.upload_source_file && item.source_path == *local_path);
+                    if uploads_path && item.upload_status != *status {
+                        item.upload_status = status.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            }
         });
 
         let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
@@ -1117,9 +1158,14 @@ impl ConverterAppView {
                     thumbnail_url,
                     requested_section,
                     audio_only,
-                    auto_encode: _,
+                    auto_encode,
                     auto_upload,
                 } => {
+                    if this.items.iter().any(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        return;
+                    }
                     let dl_state = QueueDownloadState {
                         job_id: *job_id,
                         url: url.clone(),
@@ -1139,6 +1185,8 @@ impl ConverterAppView {
                         },
                         audio_only: *audio_only,
                         is_completed: false,
+                        auto_encode: *auto_encode,
+                        ..Default::default()
                     };
                     let mut placeholder = QueueItem::new_download_placeholder(
                         dl_state,
@@ -1165,10 +1213,11 @@ impl ConverterAppView {
                     requested_section,
                     section_padding_secs,
                     audio_only,
-                    auto_encode: _,
+                    auto_encode,
                     auto_upload,
                 } => {
-                    // Reuse existing scheduled placeholder if transitioning from scheduled -> active.
+                    // Reuse the scheduled placeholder (scheduled -> active) or the failed row
+                    // being retried.
                     let existing_idx = scheduled_id.and_then(|sid| {
                         this.items.iter().position(|i| {
                             i.download.as_ref().is_some_and(|d| d.job_id == sid)
@@ -1198,6 +1247,13 @@ impl ConverterAppView {
                             dl.requested_section = requested_section.clone();
                             dl.section_padding_secs = *section_padding_secs;
                             dl.audio_only = *audio_only;
+                            dl.is_completed = false;
+                            dl.engine_label = None;
+                            dl.engine_fallback_reason = None;
+                            dl.file_already_exists_path = None;
+                            dl.auto_encode = *auto_encode;
+                            dl.queued_for_download = false;
+                            dl.clear_live_state();
                         }
                         item.id
                     } else {
@@ -1216,6 +1272,8 @@ impl ConverterAppView {
                             section_padding_secs: *section_padding_secs,
                             audio_only: *audio_only,
                             is_completed: false,
+                            auto_encode: *auto_encode,
+                            ..Default::default()
                         };
                         let mut placeholder = QueueItem::new_download_placeholder(
                             dl_state,
@@ -1252,6 +1310,12 @@ impl ConverterAppView {
                     eta,
                     filename,
                     engine_label,
+                    fallback_reason,
+                    is_live,
+                    recorded_secs,
+                    recorded_bytes,
+                    growing_file,
+                    waiting_for_stream,
                 } => {
                     if let Some(item) = this.items.iter_mut().find(|i| {
                         i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
@@ -1259,17 +1323,44 @@ impl ConverterAppView {
                         item.progress = *progress;
                         if let Some(dl) = item.download.as_mut() {
                             dl.progress = *progress;
-                            dl.stage = stage.clone();
+                            if !dl.is_stopping {
+                                dl.stage = stage.clone();
+                            }
                             dl.speed = speed.clone();
                             dl.eta = eta.clone();
                             if let Some(eng) = engine_label {
                                 dl.engine_label = Some(eng.clone());
+                            }
+                            if let Some(reason) = fallback_reason {
+                                dl.engine_fallback_reason = Some(reason.clone());
+                            }
+                            if let Some(live) = is_live {
+                                dl.is_live = *live;
+                            }
+                            if recorded_secs.is_some() {
+                                dl.live_recorded_secs = *recorded_secs;
+                            }
+                            if recorded_bytes.is_some() {
+                                dl.live_recorded_bytes = *recorded_bytes;
+                            }
+                            if let Some(waiting) = waiting_for_stream {
+                                dl.waiting_for_stream = *waiting;
+                                if !*waiting {
+                                    dl.stream_starts_at_utc = None;
+                                }
                             }
                             if let Some(fname) = filename
                                 && !fname.trim().is_empty()
                             {
                                 dl.display_title = fname.clone();
                                 item.source_path = this.settings.download_dir.join(fname);
+                            }
+                            // Row actions (reveal, drag, copy path) point at the growing
+                            // recording while it is written (Swift `growingRecordingURL`).
+                            if let Some(growing) = growing_file {
+                                dl.is_live = true;
+                                dl.growing_file = Some(growing.clone());
+                                item.source_path = growing.clone();
                             }
                         }
                         cx.notify();
@@ -1285,6 +1376,8 @@ impl ConverterAppView {
                     auto_enqueue,
                     auto_encode,
                     auto_upload,
+                    fallback_reason,
+                    recovered_partial,
                 } => {
                     let existing_id = this
                         .items
@@ -1316,9 +1409,16 @@ impl ConverterAppView {
                                 if let Some(dl) = item.download.as_mut() {
                                     dl.is_completed = true;
                                     dl.progress = 1.0;
-                                    dl.stage = format!("Downloaded ({engine_label})");
+                                    dl.stage = if *recovered_partial {
+                                        format!("Stopped — partial file kept ({engine_label})")
+                                    } else {
+                                        format!("Downloaded ({engine_label})")
+                                    };
                                     dl.engine_label = Some(engine_label.clone());
+                                    dl.engine_fallback_reason = fallback_reason.clone();
                                     dl.scheduled_at_utc = None;
+                                    dl.file_already_exists_path = None;
+                                    dl.clear_live_state();
                                 }
                                 queued_id = Some(item_id);
                             }
@@ -1358,31 +1458,50 @@ impl ConverterAppView {
 
                     if let Some(id) = queued_id {
                         this.persist_last_session();
-                        this.status_notice = Some(format!(
-                            "Downloaded: {}",
-                            path.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("media file")
-                        ));
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("media file");
+                        this.status_notice = Some(if *recovered_partial {
+                            format!("Stopped — partial file kept: {name}")
+                        } else {
+                            format!("Downloaded: {name}")
+                        });
                         if *auto_encode {
                             this.schedule_auto_encode_after_probe(vec![id], Some(id), cx);
                         }
                     }
                     cx.notify();
                 }
-                DownloadEvent::Failed { job_id, error } => {
+                DownloadEvent::Failed {
+                    job_id,
+                    error,
+                    existing_path,
+                } => {
                     if let Some(item) = this.items.iter_mut().find(|i| {
                         i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
                     }) {
                         item.status = ConversionStatus::Failed;
                         item.progress = 0.0;
-                        item.error_message = Some(error.clone());
+                        item.error_message = Some(match existing_path {
+                            Some(p) => format!("{error}: {}", p.display()),
+                            None => error.clone(),
+                        });
                         if let Some(dl) = item.download.as_mut() {
                             dl.scheduled_at_utc = None;
-                            dl.stage = "Download failed".to_string();
+                            dl.queued_for_download = false;
+                            dl.clear_live_state();
+                            dl.file_already_exists_path = existing_path.clone();
+                            dl.stage = if existing_path.is_some() {
+                                "File already exists".to_string()
+                            } else {
+                                "Download failed".to_string()
+                            };
                         }
                         let has_partial = item.is_partial_download();
-                        this.status_notice = Some(if has_partial {
+                        this.status_notice = Some(if existing_path.is_some() {
+                            "File already exists — use Redownload on the item to overwrite it.".to_string()
+                        } else if has_partial {
                             "Download failed (partial file saved) — click the warning icon on the item for details.".to_string()
                         } else {
                             "Download failed — click the warning icon on the item for details.".to_string()
@@ -1399,10 +1518,48 @@ impl ConverterAppView {
                         item.progress = 0.0;
                         if let Some(dl) = item.download.as_mut() {
                             dl.scheduled_at_utc = None;
+                            dl.queued_for_download = false;
                             dl.stage = "Cancelled".to_string();
+                            dl.clear_live_state();
                         }
                         cx.notify();
                     }
+                }
+                DownloadEvent::PlaylistEntryQueued {
+                    job_id,
+                    batch_id,
+                    url,
+                    title,
+                    audio_only,
+                    auto_encode,
+                    auto_upload,
+                } => {
+                    if this.items.iter().any(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        return;
+                    }
+                    let dl_state = QueueDownloadState {
+                        job_id: *job_id,
+                        url: url.clone(),
+                        display_title: title.clone(),
+                        stage: "Queued".to_string(),
+                        audio_only: *audio_only,
+                        auto_encode: *auto_encode,
+                        queued_for_download: true,
+                        playlist_batch_id: Some(*batch_id),
+                        ..Default::default()
+                    };
+                    let mut placeholder = QueueItem::new_download_placeholder(
+                        dl_state,
+                        &this.settings.download_dir,
+                    );
+                    this.apply_default_item_flags(&mut placeholder);
+                    if *auto_upload {
+                        placeholder.auto_upload = true;
+                    }
+                    this.items.push(placeholder);
+                    cx.notify();
                 }
                 DownloadEvent::EnqueueFile(path) => {
                     this.enqueue_paths(vec![path.clone()], cx);
@@ -1431,6 +1588,57 @@ impl ConverterAppView {
                 }
                 DownloadEvent::Close => {
                     this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                DownloadEvent::Stopping { job_id, forced } => {
+                    if let Some(dl) = this
+                        .items
+                        .iter_mut()
+                        .filter_map(|i| i.download.as_mut())
+                        .find(|d| d.job_id == *job_id)
+                    {
+                        dl.is_stopping = true;
+                        dl.stage = if *forced {
+                            "Stopping immediately…".to_string()
+                        } else if dl.is_live {
+                            "Finishing recording…".to_string()
+                        } else {
+                            "Stopping…".to_string()
+                        };
+                        cx.notify();
+                    }
+                }
+                DownloadEvent::UpcomingStreamInfo {
+                    job_id,
+                    starts_at_utc,
+                    title,
+                    thumbnail_url,
+                } => {
+                    let mut fetch_thumb = None;
+                    if let Some(item) = this.items.iter_mut().find(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        let item_id = item.id;
+                        if let Some(dl) = item.download.as_mut()
+                            && dl.waiting_for_stream
+                        {
+                            dl.stream_starts_at_utc = *starts_at_utc;
+                            if let Some(t) = title
+                                && dl.display_title == dl.url
+                            {
+                                dl.display_title = t.clone();
+                            }
+                            if dl.thumbnail_url.is_none() {
+                                dl.thumbnail_url = thumbnail_url.clone();
+                                fetch_thumb = thumbnail_url.clone().map(|u| (item_id, u));
+                            }
+                        }
+                    }
+                    if let Some((item_id, url)) = fetch_thumb
+                        && !this.thumbnails.contains_key(&item_id)
+                    {
+                        this.spawn_remote_thumbnail(item_id, url, cx);
+                    }
                     cx.notify();
                 }
             }
@@ -1733,6 +1941,10 @@ impl ConverterAppView {
                 input: url_overlay_input,
                 clip_start: url_overlay_clip_start,
                 clip_end: url_overlay_clip_end,
+                schedule_time: url_overlay_schedule_time,
+                post_videos: None,
+                post_loading: false,
+                post_selected: HashSet::new(),
             },
             dcp_draft_kind: init_dcp_kind,
             imf_draft_kind: init_imf_kind,
@@ -1832,10 +2044,15 @@ impl ConverterAppView {
                 url_overlay_sub,
                 url_clip_start_sub,
                 url_clip_end_sub,
+                url_schedule_time_sub,
             ],
         };
 
         view.start_watch_folder_loop(cx);
+        // Scheduled downloads return to the queue after a relaunch (Swift
+        // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
+        view.download_view
+            .update(cx, |dv, cx| dv.restore_scheduled_placeholders(cx));
         if view.settings.output_cleanup_enabled {
             view.run_output_folder_cleanup(cx);
         }
