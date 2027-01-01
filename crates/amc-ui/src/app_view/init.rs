@@ -639,7 +639,7 @@ impl ConverterAppView {
                 clips,
                 markers,
                 master_name,
-                loaded_item_ids,
+                loaded_trims,
             } => {
                 // A save from the unsaved-edits prompt that goes on to another timeline
                 // keeps the editor open.
@@ -652,6 +652,7 @@ impl ConverterAppView {
                     .chain(this.groups.iter().filter(|g| g.id != *group_id).flat_map(|g| g.items.iter()))
                     .map(|i| i.id)
                     .collect();
+                let mut saved_timeline = None;
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
                     if amc_core::merge::group_timeline_locked(group) {
                         // Swift disables the editor while the group encodes; never rewrite
@@ -665,7 +666,8 @@ impl ConverterAppView {
                     }
                     // The editor's copy may predate queue changes (files added to the group,
                     // clips dragged out of it) made while it was left open.
-                    let loaded: HashSet<QueueItemId> = loaded_item_ids.iter().copied().collect();
+                    let loaded: HashMap<QueueItemId, TrimPlan> =
+                        loaded_trims.iter().cloned().collect();
                     let (clips, markers) = amc_core::merge::reconcile_timeline_save_with_group(
                         group, clips, markers, &loaded, &taken_ids,
                     );
@@ -675,6 +677,7 @@ impl ConverterAppView {
                         &markers,
                         master_name,
                     );
+                    saved_timeline = Some((clips, markers));
                     let new_ids: Vec<QueueItemId> = group
                         .items
                         .iter()
@@ -695,7 +698,12 @@ impl ConverterAppView {
                 // The editor now matches the group (or the group is gone); stop guarding.
                 this.merge_view.update(cx, |mv, cx| {
                     if mv.editing_group_id() == Some(*group_id) {
-                        mv.mark_group_saved(cx);
+                        match saved_timeline {
+                            Some((clips, markers)) => {
+                                mv.adopt_saved_group_timeline(clips, markers, cx);
+                            }
+                            None => mv.mark_group_saved(cx),
+                        }
                     }
                 });
                 if !continues {

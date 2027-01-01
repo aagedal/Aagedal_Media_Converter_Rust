@@ -44,9 +44,9 @@ pub enum MergeEvent {
         clips: Vec<MergeClip>,
         markers: Vec<TimelineMarker>,
         master_name: String,
-        /// The group's clips as the editor last loaded or saved them, so the save can keep
-        /// queue changes made since (see `reconcile_timeline_save_with_group`).
-        loaded_item_ids: Vec<QueueItemId>,
+        /// The group's clips and trims as the editor last loaded or saved them, so the save
+        /// can keep queue changes made since (see `reconcile_timeline_save_with_group`).
+        loaded_trims: Vec<(QueueItemId, TrimPlan)>,
     },
     Completed {
         output_path: PathBuf,
@@ -1424,6 +1424,34 @@ impl MergeView {
         self.mark_group_saved(cx);
     }
 
+    /// Shows the timeline a save wrote to the group, which keeps queue changes made while the
+    /// editor was open (see `reconcile_timeline_save_with_group`), and records it as saved.
+    pub fn adopt_saved_group_timeline(
+        &mut self,
+        clips: Vec<MergeClip>,
+        markers: Vec<TimelineMarker>,
+        cx: &mut Context<Self>,
+    ) {
+        if clips != self.clips || markers != self.markers {
+            self.pause_playback(cx);
+            self.trim_drag = None;
+            self.range_in = None;
+            self.range_out = None;
+            self.clips = clips;
+            self.markers = markers;
+            let ids: HashSet<QueueItemId> = self.clips.iter().map(|c| c.id).collect();
+            self.selected_clip_ids.retain(|id| ids.contains(id));
+            if self.selected_clip_id.is_some_and(|id| !ids.contains(&id)) {
+                self.selected_clip_id = self.clips.first().map(|c| c.id);
+            }
+            // Clips the queue added need their visuals and durations.
+            self.schedule_clip_visuals(cx);
+            self.probe_clips_without_duration(cx);
+            self.seek_sequence(self.playhead, false, cx);
+        }
+        self.mark_group_saved(cx);
+    }
+
     /// Records the current timeline as the group's saved state.
     pub fn mark_group_saved(&mut self, cx: &mut Context<Self>) {
         self.group_baseline = self.editing_group_id.map(|_| GroupBaseline {
@@ -1493,17 +1521,17 @@ impl MergeView {
             return;
         };
         self.pause_playback(cx);
-        let loaded_item_ids = self
+        let loaded_trims = self
             .group_baseline
             .as_ref()
-            .map(|b| b.clips.iter().map(|c| c.id).collect())
+            .map(|b| b.clips.iter().map(|c| (c.id, c.trim.clone())).collect())
             .unwrap_or_default();
         cx.emit(MergeEvent::SaveGroupEdits {
             group_id,
             clips: self.clips.clone(),
             markers: self.markers.clone(),
             master_name: self.resolved_stem(cx),
-            loaded_item_ids,
+            loaded_trims,
         });
     }
 
