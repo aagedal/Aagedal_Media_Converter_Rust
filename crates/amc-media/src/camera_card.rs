@@ -726,9 +726,11 @@ pub fn prune_p2_rewrap_cache(
         return 0;
     };
     let shot_key = |name: &str| name.split('.').next().unwrap_or(name).to_string();
+    // Match in-use files by shot key alone, not by parent folder: the saved session may spell
+    // the cache folder differently (a symlinked home or cache dir), and a stray match only
+    // keeps an extra shot.
     let used_keys: HashSet<String> = in_use
         .iter()
-        .filter(|p| p.parent() == Some(cache_dir))
         .filter_map(|p| p.file_name()?.to_str().map(shot_key))
         .collect();
     let is_stale = |modified: Option<std::time::SystemTime>| {
@@ -1500,8 +1502,9 @@ mod tests {
         write("P2-USED-1.mxf", old);
         write("P2-USED-1.mxf.amc-p2-card-root", old);
         write("P2-USED-1.mkv", old);
+        // The saved session may spell the cache folder differently (a symlinked home).
         let in_use: std::collections::HashSet<PathBuf> =
-            [dir.path().join("P2-USED-1.mxf"), PathBuf::from("/elsewhere/P2-OLD-1.mxf")].into();
+            [PathBuf::from("/var/home/u/.cache/aagedal-media-converter/p2-rewraps/P2-USED-1.mxf")].into();
 
         let removed = prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION, &in_use);
         assert_eq!(removed, 5);
