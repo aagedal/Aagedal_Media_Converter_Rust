@@ -1965,7 +1965,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
         let opts = &self.settings.preset_options;
         match selected {
             ExportPreset::ProRes => {
@@ -2174,81 +2173,6 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
-                    )
-                    .into_any_element(),
-                );
-                detail_rows.push(
-                    Self::preset_form_row(fg, 
-                        "Custom Hex Colors",
-                        vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(muted).child("FG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("BG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("Grad"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                                .child(
-                                    Button::new("pmd-wf-hex-apply")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Apply Hex")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let parse_opt = |s: &str| {
-                                                let t = s.trim();
-                                                if t.is_empty() {
-                                                    None
-                                                } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                    Some(t.to_string())
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
-                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
-                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
-                                            this.settings.preset_options.waveform_custom_fg_hex =
-                                                parse_opt(&fg_raw);
-                                            this.settings.preset_options.waveform_custom_bg_hex =
-                                                parse_opt(&bg_raw);
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex =
-                                                parse_opt(&gr_raw);
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pmd-wf-hex-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.settings.preset_options.waveform_custom_fg_hex = None;
-                                            this.settings.preset_options.waveform_custom_bg_hex = None;
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex = None;
-                                            this.wf_fg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_bg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_grad_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        ],
                     )
                     .into_any_element(),
                 );
@@ -2784,81 +2708,6 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
-                    )
-                    .into_any_element(),
-                );
-                detail_rows.push(
-                    Self::preset_form_row(fg, 
-                        "Custom Hex Colors",
-                        vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(muted).child("FG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("BG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("Grad"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                                .child(
-                                    Button::new("pmd-wf-hex-apply")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Apply Hex")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let parse_opt = |s: &str| {
-                                                let t = s.trim();
-                                                if t.is_empty() {
-                                                    None
-                                                } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                    Some(t.to_string())
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
-                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
-                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
-                                            this.settings.preset_options.waveform_custom_fg_hex =
-                                                parse_opt(&fg_raw);
-                                            this.settings.preset_options.waveform_custom_bg_hex =
-                                                parse_opt(&bg_raw);
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex =
-                                                parse_opt(&gr_raw);
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pmd-wf-hex-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.settings.preset_options.waveform_custom_fg_hex = None;
-                                            this.settings.preset_options.waveform_custom_bg_hex = None;
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex = None;
-                                            this.wf_fg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_bg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_grad_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        ],
                     )
                     .into_any_element(),
                 );
@@ -3563,81 +3412,6 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
-                    )
-                    .into_any_element(),
-                );
-                detail_rows.push(
-                    Self::preset_form_row(fg, 
-                        "Custom Hex Colors",
-                        vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(muted).child("FG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("BG"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                                .child(div().text_xs().text_color(muted).child("Grad"))
-                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                                .child(
-                                    Button::new("pmd-wf-hex-apply")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Apply Hex")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let parse_opt = |s: &str| {
-                                                let t = s.trim();
-                                                if t.is_empty() {
-                                                    None
-                                                } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                    Some(t.to_string())
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
-                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
-                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
-                                            this.settings.preset_options.waveform_custom_fg_hex =
-                                                parse_opt(&fg_raw);
-                                            this.settings.preset_options.waveform_custom_bg_hex =
-                                                parse_opt(&bg_raw);
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex =
-                                                parse_opt(&gr_raw);
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pmd-wf-hex-clear")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.settings.preset_options.waveform_custom_fg_hex = None;
-                                            this.settings.preset_options.waveform_custom_bg_hex = None;
-                                            this.settings
-                                                .preset_options
-                                                .waveform_custom_bg_gradient_hex = None;
-                                            this.wf_fg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_bg_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.wf_grad_hex_input.update(cx, |i, cx| {
-                                                i.set_value(String::new(), window, cx)
-                                            });
-                                            this.render_waveform_preview_frame();
-                                            this.commit(cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        ],
                     )
                     .into_any_element(),
                 );
