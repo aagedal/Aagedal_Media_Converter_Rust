@@ -2,10 +2,10 @@ use crate::binaries::MediaBinaries;
 use crate::converter::CancelFlag;
 use crate::probe::probe_file;
 use crate::watch_folder::is_supported_media_file;
+use amc_core::camera_card::{RecordingStamp, extract_local_recording_stamp, local_recording_stamp};
 use amc_core::{
-    CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, extract_recording_time_display,
-    extract_recording_timestamp, group_p2_clips_into_shots, is_removable_media_path, natural_cmp,
-    parse_iso8601_date, parse_iso8601_time_display, parse_p2_clip_xml, sorted_for_import,
+    CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, group_p2_clips_into_shots,
+    is_removable_media_path, natural_cmp, parse_p2_clip_xml, sorted_for_import,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -306,8 +306,87 @@ fn collect_recursive_depth(
     }
 }
 
+/// Local offset east of UTC, in seconds, at the UTC instant `epoch_secs` (daylight saving
+/// included). Falls back to UTC where the platform offers no zone database.
+pub fn local_utc_offset_at(epoch_secs: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const std::ffi::c_char,
+        }
+        unsafe extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        // SAFETY: `localtime_r` only writes the caller-owned `tm` and reads `epoch_secs`.
+        let ptr = unsafe { localtime_r(&epoch_secs, tm.as_mut_ptr()) };
+        if !ptr.is_null() {
+            // SAFETY: a non-null result means `tm` was fully written.
+            let tm = unsafe { tm.assume_init() };
+            return tm.tm_gmtoff as i64;
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = epoch_secs;
+        0
+    }
+}
+
+/// Name of the time zone recording days are grouped in (`Europe/Oslo`), or `UTC+02:00`
+/// when the zone has no name.
+pub fn local_time_zone_name() -> String {
+    let from_env = std::env::var("TZ")
+        .ok()
+        .map(|tz| tz.trim().trim_start_matches(':').to_string())
+        .filter(|tz| !tz.is_empty() && !tz.starts_with('/'));
+    let from_etc = || {
+        std::fs::read_to_string("/etc/timezone")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let from_link = || {
+        std::fs::read_link("/etc/localtime").ok().and_then(|target| {
+            let text = target.to_string_lossy().into_owned();
+            text.split_once("zoneinfo/")
+                .map(|(_, zone)| zone.to_string())
+                .filter(|zone| !zone.is_empty())
+        })
+    };
+    from_env.or_else(from_etc).or_else(from_link).unwrap_or_else(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let offset = local_utc_offset_at(now);
+        let sign = if offset < 0 { '-' } else { '+' };
+        let abs = offset.abs();
+        format!("UTC{sign}{:02}:{:02}", abs / 3600, abs % 3600 / 60)
+    })
+}
+
+fn split_stamp(stamp: Option<RecordingStamp>) -> (Option<String>, Option<i64>, Option<String>) {
+    match stamp {
+        Some(s) => (Some(s.day), Some(s.epoch_secs), Some(s.time_display)),
+        None => (None, None, None),
+    }
+}
+
 /// Probes discovered clips (files or P2 shots) and builds `CardClipEntry` records
-/// ready for grouping and compatibility checking.
+/// ready for grouping and compatibility checking. Recording days are local days.
 pub fn probe_card_entries(
     scan: &CameraCardScanResult,
     binaries: &MediaBinaries,
@@ -327,20 +406,18 @@ pub fn probe_card_entries(
                     .ffprobe
                     .as_deref()
                     .and_then(|p| probe_file(p, &first_video).ok());
-                let (recording_day, recording_epoch_secs) = shot
-                    .clips
-                    .first()
-                    .and_then(|c| c.recording_date.as_deref())
-                    .and_then(parse_iso8601_date)
-                    .or_else(|| meta.as_ref().and_then(extract_recording_timestamp))
-                    .map(|(d, ts)| (Some(d), Some(ts)))
-                    .unwrap_or((None, None));
-                let recording_time_display = shot
-                    .clips
-                    .first()
-                    .and_then(|c| c.recording_date.as_deref())
-                    .and_then(parse_iso8601_time_display)
-                    .or_else(|| meta.as_ref().and_then(extract_recording_time_display));
+                let (recording_day, recording_epoch_secs, recording_time_display) =
+                    split_stamp(
+                        shot.clips
+                            .first()
+                            .and_then(|c| c.recording_date.as_deref())
+                            .and_then(|raw| local_recording_stamp(raw, &local_utc_offset_at))
+                            .or_else(|| {
+                                meta.as_ref().and_then(|m| {
+                                    extract_local_recording_stamp(m, &local_utc_offset_at)
+                                })
+                            }),
+                    );
                 CardClipEntry {
                     id: Uuid::new_v4(),
                     display_name: shot.name().to_string(),
@@ -364,12 +441,10 @@ pub fn probe_card_entries(
                 .ffprobe
                 .as_deref()
                 .and_then(|p| probe_file(p, path).ok());
-            let (recording_day, recording_epoch_secs) = meta
-                .as_ref()
-                .and_then(extract_recording_timestamp)
-                .map(|(d, ts)| (Some(d), Some(ts)))
-                .unwrap_or((None, None));
-            let recording_time_display = meta.as_ref().and_then(extract_recording_time_display);
+            let (recording_day, recording_epoch_secs, recording_time_display) = split_stamp(
+                meta.as_ref()
+                    .and_then(|m| extract_local_recording_stamp(m, &local_utc_offset_at)),
+            );
             let display_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -946,6 +1021,14 @@ mod tests {
         assert!(!is_sequence_frame(Path::new("/x/a_002.png"), "a_%03d.jpg"));
         let single = expand_dropped_paths(&[root.join("voice.wav")]);
         assert_eq!(single.entries.len(), 1);
+    }
+
+    #[test]
+    fn local_time_zone_is_named_and_offsets_are_bounded() {
+        assert!(!local_time_zone_name().is_empty());
+        for epoch in [0, 1_750_000_000, 1_767_225_600] {
+            assert!(local_utc_offset_at(epoch).abs() <= 14 * 3600);
+        }
     }
 
     #[test]

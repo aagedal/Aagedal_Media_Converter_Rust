@@ -671,6 +671,96 @@ pub fn extract_recording_time_display(meta: &MediaMetadata) -> Option<String> {
     None
 }
 
+/// True when an ISO-8601 timestamp names its zone (`Z`, `+02:00`, `-0500`). Without one the
+/// text is camera wall-clock time.
+pub fn iso8601_has_zone(raw: &str) -> bool {
+    let Some(rest) = raw.trim().get(19..) else {
+        return false;
+    };
+    let rest = rest.trim();
+    let rest = match rest.strip_prefix('.') {
+        Some(frac) => frac.trim_start_matches(|c: char| c.is_ascii_digit()),
+        None => rest,
+    };
+    let rest = rest.trim_start();
+    rest.starts_with(['Z', 'z', '+', '-'])
+}
+
+/// Civil `(YYYY-MM-DD, HH:MM)` for seconds since 1970-01-01 (no zone applied).
+pub fn civil_day_and_time(secs: i64) -> (String, String) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{:02}:{:02}", rem / 3600, rem % 3600 / 60),
+    )
+}
+
+/// A recording start resolved in the import's local time zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingStamp {
+    /// Local `YYYY-MM-DD` used for recording-day grouping.
+    pub day: String,
+    /// UTC seconds since 1970, used for the two-hour gap.
+    pub epoch_secs: i64,
+    /// Local `HH:MM` for the review list.
+    pub time_display: String,
+}
+
+/// Resolves a camera/container timestamp in the local time zone. `utc_offset_at` gives the
+/// local offset east of UTC, in seconds, at a UTC instant (so daylight saving applies per
+/// recording). Zoned timestamps are converted to local time, so a `23:30Z` recording lands
+/// on the next day east of UTC; zoneless ones are already camera wall-clock time. Swift groups
+/// recording days in one chosen time zone (`CameraCardRecordingGrouping.groups`).
+pub fn local_recording_stamp(raw: &str, utc_offset_at: &dyn Fn(i64) -> i64) -> Option<RecordingStamp> {
+    let (naive_day, epoch) = parse_iso8601_date(raw)?;
+    if iso8601_has_zone(raw) {
+        let (day, time_display) = civil_day_and_time(epoch + utc_offset_at(epoch));
+        return Some(RecordingStamp {
+            day,
+            epoch_secs: epoch,
+            time_display,
+        });
+    }
+    // `epoch` read the wall-clock text as UTC; shift it to the real instant.
+    let guess = epoch - utc_offset_at(epoch);
+    let epoch_secs = epoch - utc_offset_at(guess);
+    let time_display = parse_iso8601_time_display(raw).unwrap_or_else(|| civil_day_and_time(epoch).1);
+    Some(RecordingStamp {
+        day: naive_day,
+        epoch_secs,
+        time_display,
+    })
+}
+
+/// `local_recording_stamp` for probed metadata: camera dates take precedence over XMP and
+/// container dates (Swift `CameraCardRecordingGrouping.Recording`).
+pub fn extract_local_recording_stamp(
+    meta: &MediaMetadata,
+    utc_offset_at: &dyn Fn(i64) -> i64,
+) -> Option<RecordingStamp> {
+    let camera = meta.camera.as_ref().and_then(|c| c.creation_date.as_deref());
+    let xmp = meta.xmp.as_ref().and_then(|x| x.create_date.as_deref());
+    let tags = ["creation_time", "com.apple.quicktime.creationdate", "date"]
+        .into_iter()
+        .filter_map(|key| meta.tags.get(key).map(String::as_str));
+    camera
+        .into_iter()
+        .chain(xmp)
+        .chain(tags)
+        .find_map(|raw| local_recording_stamp(raw, utc_offset_at))
+}
+
 /// Gap-splitting threshold matching Swift `CameraCardRecordingGrouping.swift` (2 hours).
 const LONG_GAP_SECONDS: i64 = 2 * 60 * 60;
 
@@ -790,7 +880,7 @@ pub fn propose_card_groups(
                     (last_clip.recording_epoch_secs, first_clip.recording_epoch_secs)
             {
                 let prev_end = prev_ts + last_clip.duration().unwrap_or(0.0).round() as i64;
-                (cur_ts - prev_end).abs() > LONG_GAP_SECONDS
+                cur_ts - prev_end > LONG_GAP_SECONDS
             } else {
                 false
             };
@@ -874,6 +964,51 @@ fn push_proposed_group(
 mod tests {
     use super::*;
     use crate::metadata::{AudioStream, FrameRate, VideoStream};
+
+    #[test]
+    fn recording_days_use_local_time_for_zoned_timestamps() {
+        let oslo_summer = |_: i64| 2 * 3600;
+        // 23:30 UTC is 01:30 the next day in Oslo.
+        let stamp = local_recording_stamp("2026-04-12T23:30:00Z", &oslo_summer).unwrap();
+        assert_eq!(stamp.day, "2026-04-13");
+        assert_eq!(stamp.time_display, "01:30");
+        assert_eq!(stamp.epoch_secs, parse_iso8601_date("2026-04-12T23:30:00Z").unwrap().1);
+        // An explicit camera offset is honoured before converting to local time.
+        let stamp = local_recording_stamp("2026-04-12T20:15:00-05:00", &oslo_summer).unwrap();
+        assert_eq!(stamp.day, "2026-04-13");
+        assert_eq!(stamp.time_display, "03:15");
+        // Zoneless text is wall-clock time: the day is kept, the instant moves to UTC.
+        let stamp = local_recording_stamp("2026:04:12 23:30:00", &oslo_summer).unwrap();
+        assert_eq!(stamp.day, "2026-04-12");
+        assert_eq!(stamp.time_display, "23:30");
+        assert_eq!(stamp.epoch_secs, parse_iso8601_date("2026-04-12T21:30:00Z").unwrap().1);
+        // West of UTC an early-morning UTC recording belongs to the previous local day.
+        let new_york = |_: i64| -4 * 3600;
+        let stamp = local_recording_stamp("2026-04-13T02:00:00.500Z", &new_york).unwrap();
+        assert_eq!(stamp.day, "2026-04-12");
+        assert_eq!(stamp.time_display, "22:00");
+        assert!(iso8601_has_zone("2026-04-12T10:00:00+0200"));
+        assert!(!iso8601_has_zone("2026-04-12T10:00:00"));
+        assert!(!iso8601_has_zone("2026-04-12"));
+        assert_eq!(civil_day_and_time(0), ("1970-01-01".to_string(), "00:00".to_string()));
+        assert_eq!(civil_day_and_time(951_825_600).0, "2000-02-29");
+    }
+
+    #[test]
+    fn local_recording_stamp_prefers_camera_dates() {
+        let mut meta = MediaMetadata::default();
+        meta.tags
+            .insert("creation_time".into(), "2026-05-01T22:00:00Z".into());
+        let utc = |_: i64| 0;
+        assert_eq!(extract_local_recording_stamp(&meta, &utc).unwrap().day, "2026-05-01");
+        let plus3 = |_: i64| 3 * 3600;
+        assert_eq!(extract_local_recording_stamp(&meta, &plus3).unwrap().day, "2026-05-02");
+        meta.camera = Some(amc_metadata::CameraMetadata {
+            creation_date: Some("2026-05-03T08:00:00Z".into()),
+            ..Default::default()
+        });
+        assert_eq!(extract_local_recording_stamp(&meta, &utc).unwrap().day, "2026-05-03");
+    }
 
     #[test]
     fn sorts_camera_clips_naturally_by_directory() {

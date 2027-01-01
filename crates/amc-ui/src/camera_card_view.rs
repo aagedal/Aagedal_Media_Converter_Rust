@@ -90,6 +90,8 @@ pub struct CameraCardImportView {
     /// Preset settings, used for the output-name preview's extension.
     preset_options: PresetOptions,
     grouping_mode: CardGroupingMode,
+    /// Time zone recording days are grouped in, shown with the recording-day modes.
+    time_zone_name: String,
     concat_enabled: bool,
     upload_enabled: bool,
     upload_profiles: Vec<(Uuid, String)>,
@@ -145,6 +147,7 @@ impl CameraCardImportView {
             stream_copy_container: StreamCopyContainer::KeepCurrent,
             preset_options: PresetOptions::default(),
             grouping_mode: CardGroupingMode::SingleTimeline,
+            time_zone_name: amc_media::camera_card::local_time_zone_name(),
             concat_enabled: true,
             upload_enabled: false,
             upload_profiles: Vec::new(),
@@ -1297,6 +1300,26 @@ impl Render for CameraCardImportView {
                                                 cx.notify();
                                             }))
                                         })),
+                                )
+                                // Time-zone note for recording-day grouping (Swift review sheet)
+                                .when(
+                                    matches!(
+                                        self.grouping_mode,
+                                        CardGroupingMode::RecordingDay
+                                            | CardGroupingMode::RecordingDayAndGaps
+                                    ),
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .pl(px(113.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child(format!(
+                                                    "Dates use {}. Camera dates take precedence over container dates. Files without either date stay together in their own consecutive groups. Mark every segment that continues the recording above it before importing.",
+                                                    self.time_zone_name
+                                                )),
+                                        )
+                                    },
                                 )
                                 // Concat, Upload & Auto-Encode toggles (Swift CameraCardImportView)
                                 .child(
