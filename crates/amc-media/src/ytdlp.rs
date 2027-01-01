@@ -807,10 +807,11 @@ pub fn build_ytdlp_args_with_options(
     }
     if options.live_from_start {
         extra.push("--live-from-start".into());
-    }
-    if options.growing_file_recording {
         extra.push("--no-part".into());
     }
+    // Growing-file recording is a yt-dlp-rs flag added per attempt (`rs_attempt_flags`);
+    // yt-dlp records as usual, like Swift. `--no-part` here would leave an interrupted
+    // ordinary download at its final name, where the next try reports it as downloaded.
     if options.force_overwrite {
         extra.push("--force-overwrites".into());
     }
@@ -2606,9 +2607,23 @@ mod tests {
         assert!(ext_args.contains(&"--force-overwrites".to_string()));
         assert!(ext_args.contains(&"--restrict-filenames".to_string()));
         assert!(ext_args.contains(&"chrome:Profile 2".to_string()));
-        assert!(ext_args.contains(&"--no-part".to_string()));
+        assert!(!ext_args.contains(&"--no-part".to_string()));
+        assert!(!ext_args.contains(&"--growing-file".to_string()));
         assert!(ext_args
             .windows(2)
             .any(|w| w[0] == "--js-runtimes" && w[1] == "deno:/opt/deno/bin/deno"));
+        let live_args = build_ytdlp_args_with_options(
+            "https://example.com/watch?v=3",
+            Path::new("/tmp/dl"),
+            YtDlpQuality::Best,
+            YtDlpCookieSource::None,
+            None,
+            &DownloadRequestOptions {
+                live_from_start: true,
+                ..Default::default()
+            },
+        );
+        assert!(live_args.contains(&"--live-from-start".to_string()));
+        assert!(live_args.contains(&"--no-part".to_string()));
     }
 }
