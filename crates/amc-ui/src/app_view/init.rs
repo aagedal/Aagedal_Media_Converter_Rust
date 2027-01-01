@@ -1034,21 +1034,29 @@ impl ConverterAppView {
                         this.settings.preset_options.stream_copy_container = *container;
                         this.save_settings_safely();
                     }
-                    let existing_len = this.items.len();
-                    this.enqueue_paths(paths.clone(), cx);
-                    let mut wait_ids = Vec::new();
-                    for item in this.items.iter_mut().skip(existing_len) {
-                        item.preset_override = Some(*preset);
-                        if *upload_enabled {
-                            item.auto_upload = true;
-                        }
-                        wait_ids.push(item.id);
-                    }
-                    this.persist_last_session();
+                    // P2 card files are added once rewrapped, so the import's preset,
+                    // upload and encode choices go to the added items then.
+                    let (preset, upload_enabled, auto_encode) = (*preset, *upload_enabled, *auto_encode);
+                    this.enqueue_paths_then(
+                        paths.clone(),
+                        move |this, added, cx| {
+                            for &id in &added {
+                                if let Some(item) = this.find_item_mut(id) {
+                                    item.preset_override = Some(preset);
+                                    if upload_enabled {
+                                        item.auto_upload = true;
+                                    }
+                                }
+                            }
+                            this.persist_last_session();
+                            if auto_encode {
+                                this.schedule_auto_encode_after_probe(added, None, cx);
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    );
                     this.active_page = ActivePage::Queue;
-                    if *auto_encode {
-                        this.schedule_auto_encode_after_probe(wait_ids, None, cx);
-                    }
                     cx.notify();
                 }
                 CameraCardEvent::Close => {
@@ -2262,29 +2270,7 @@ impl ConverterAppView {
         }
 
         if !launch_opts.initial_files.is_empty() {
-            view.enqueue_paths(launch_opts.initial_files, cx);
-            if launch_opts.auto_start && !view.items.is_empty() {
-                // Allow initial async ffprobe tasks a brief head-start before launching conversion.
-                cx.spawn(async move |this, cx| {
-                    for _ in 0..25 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                        let ready = this
-                            .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
-                            .unwrap_or(true);
-                        if ready {
-                            break;
-                        }
-                    }
-                    let _ = this.update(cx, |v, cx| {
-                        if !v.is_converting && !v.items.is_empty() {
-                            v.start_conversion(cx);
-                        }
-                    });
-                })
-                .detach();
-            }
+            view.enqueue_cli_files(launch_opts.initial_files, launch_opts.auto_start, cx);
         }
 
         view

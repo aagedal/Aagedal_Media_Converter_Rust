@@ -1506,10 +1506,17 @@ impl Render for ConverterAppView {
                     });
                     cx.notify();
                 } else {
-                    this.enqueue_paths(list.to_vec(), cx);
-                    if this.active_page == ActivePage::Merge {
-                        this.sync_merge_clips_from_queue(cx);
-                    } else if this.active_page != ActivePage::Queue {
+                    // P2 card files are added once rewrapped, so sync the timeline then.
+                    this.enqueue_paths_then(
+                        list.to_vec(),
+                        |this, _, cx| {
+                            if this.active_page == ActivePage::Merge {
+                                this.sync_merge_clips_from_queue(cx);
+                            }
+                        },
+                        cx,
+                    );
+                    if !matches!(this.active_page, ActivePage::Merge | ActivePage::Queue) {
                         this.active_page = ActivePage::Queue;
                     }
                     cx.notify();

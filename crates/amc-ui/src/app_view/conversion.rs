@@ -238,17 +238,16 @@ impl ConverterAppView {
                     let _ = this.update(cx, |view, cx| {
                         view.watch_ingested_count += count;
                         view.watch_pending_count = pending_len;
-                        let existing_len = view.items.len();
-                        view.enqueue_paths(new_files, cx);
-                        let wait_ids: Vec<QueueItemId> = view
-                            .items
-                            .iter()
-                            .skip(existing_len)
-                            .map(|i| i.id)
-                            .collect();
-                        if auto_convert {
-                            view.schedule_auto_encode_after_probe(wait_ids, None, cx);
-                        }
+                        // P2 card files are added once rewrapped; encode what was added then.
+                        view.enqueue_paths_then(
+                            new_files,
+                            move |view, added, cx| {
+                                if auto_convert {
+                                    view.schedule_auto_encode_after_probe(added, None, cx);
+                                }
+                            },
+                            cx,
+                        );
                         cx.notify();
                     });
                 } else if pending_changed {

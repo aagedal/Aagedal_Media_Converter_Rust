@@ -858,40 +858,7 @@ impl ConverterAppView {
         if opts.quit_on_complete {
             self.quit_on_complete = true;
         }
-        let had_new_files = !opts.initial_files.is_empty();
-        if had_new_files {
-            self.enqueue_paths(opts.initial_files, cx);
-        }
-        if opts.auto_start {
-            if self.is_converting {
-                self.pending_auto_encode_all = true;
-            } else if !self.items.is_empty() {
-                if had_new_files {
-                    // Allow async ffprobe tasks on newly enqueued files to complete before encoding.
-                    cx.spawn(async move |this, cx| {
-                        for _ in 0..25 {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(60))
-                                .await;
-                            let ready = this
-                                .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
-                                .unwrap_or(true);
-                            if ready {
-                                break;
-                            }
-                        }
-                        let _ = this.update(cx, |v, cx| {
-                            if !v.is_converting && !v.items.is_empty() {
-                                v.start_conversion(cx);
-                            }
-                        });
-                    })
-                    .detach();
-                } else {
-                    self.start_conversion(cx);
-                }
-            }
-        }
+        self.enqueue_cli_files(opts.initial_files, opts.auto_start, cx);
         cx.activate(true);
         cx.notify();
     }
@@ -1639,6 +1606,18 @@ impl ConverterAppView {
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.enqueue_paths_then(paths, |_, _, _| {}, cx);
+    }
+
+    /// [`Self::enqueue_paths`], then `on_added` with the ids of the items it added once
+    /// they're in the queue: right away, or after P2 card files are rewrapped, which
+    /// happens in the background. Follow-up work on the new items belongs in `on_added`.
+    pub(super) fn enqueue_paths_then(
+        &mut self,
+        paths: Vec<PathBuf>,
+        on_added: impl FnOnce(&mut Self, Vec<QueueItemId>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         // Expand dropped folders into supported media files (Swift FolderImportScanner parity):
         // natural import order, image sequences beside other media, IMF packages with CPL
         // virtual track display stems. See `amc_media::camera_card::expand_dropped_paths`.
@@ -1676,22 +1655,49 @@ impl ConverterAppView {
                             (p, seq, stem)
                         })
                         .collect();
-                    this.enqueue_expanded_paths(entries, imf_notes, cx);
+                    let added = this.enqueue_expanded_paths(entries, imf_notes, cx);
+                    on_added(this, added, cx);
                 },
                 cx,
             );
             return;
         }
-        self.enqueue_expanded_paths(expanded, imf_notes, cx);
+        let added = self.enqueue_expanded_paths(expanded, imf_notes, cx);
+        on_added(self, added, cx);
     }
 
-    /// Adds expanded drop entries (path, image sequence, display stem) to the queue.
+    /// Adds files given on the command line (or forwarded from a second launch) and, with
+    /// `auto_start`, encodes once they're in the queue and probed.
+    pub(super) fn enqueue_cli_files(&mut self, files: Vec<PathBuf>, auto_start: bool, cx: &mut Context<Self>) {
+        if files.is_empty() {
+            if auto_start {
+                if self.is_converting {
+                    self.pending_auto_encode_all = true;
+                } else if !self.items.is_empty() {
+                    self.start_conversion(cx);
+                }
+            }
+            return;
+        }
+        self.enqueue_paths_then(
+            files,
+            move |view, added, cx| {
+                if auto_start && !view.items.is_empty() {
+                    view.schedule_auto_encode_after_probe(added, None, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Adds expanded drop entries (path, image sequence, display stem) to the queue and
+    /// returns the ids of the items added (paths already queued are skipped).
     fn enqueue_expanded_paths(
         &mut self,
         expanded: Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
         imf_notes: Vec<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Vec<QueueItemId> {
         let mut added_ids = Vec::new();
         for (path, detected_seq, custom_stem) in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
@@ -1715,13 +1721,14 @@ impl ConverterAppView {
             self.selected_item_id = added_ids.first().copied();
         }
 
-        for id in added_ids {
+        for &id in &added_ids {
             self.spawn_probe_and_thumbnail(id, cx);
         }
 
         self.persist_last_session();
         self.status_notice = (!imf_notes.is_empty()).then(|| imf_notes.join(" · "));
         cx.notify();
+        added_ids
     }
 
     /// Rewraps the P2 shots of a drop one by one, with progress and Cancel in the P2 overlay
