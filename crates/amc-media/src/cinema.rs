@@ -67,8 +67,26 @@ fn push_trim_input(args: &mut Vec<String>, input: &Path, trim: &TrimPlan) {
     }
 }
 
+/// Writes one package manifest, recording its path first so a failed export can remove it.
+fn write_manifest(
+    written: &mut Vec<PathBuf>,
+    path: impl AsRef<Path>,
+    contents: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    written.push(path.as_ref().to_path_buf());
+    std::fs::write(path, contents)
+}
+
+/// Removes what a failed package export wrote: its MXF essence and any manifests.
+fn remove_package_files<'a>(files: impl IntoIterator<Item = &'a Path>) {
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_smpte_manifests(
+    written: &mut Vec<PathBuf>,
     pkg_dir: &Path,
     title: &str,
     content_kind: &str,
@@ -101,7 +119,8 @@ fn write_smpte_manifests(
 
     let cpl_name = format!("CPL_{cpl_uuid}.xml");
     let cpl_path = pkg_dir.join(&cpl_name);
-    std::fs::write(
+    write_manifest(
+        written,
         &cpl_path,
         build_cpl_xml_with_aspect(
             cpl_uuid,
@@ -155,7 +174,8 @@ fn write_smpte_manifests(
 
     let pkl_name = format!("PKL_{pkl_uuid}.xml");
     let pkl_path = pkg_dir.join(&pkl_name);
-    std::fs::write(
+    write_manifest(
+        written,
         &pkl_path,
         build_pkl_xml_with_metadata(pkl_uuid, title, issuer, ann_opt, &assets),
     )?;
@@ -168,8 +188,9 @@ fn write_smpte_manifests(
         true,
     )?);
 
-    std::fs::write(pkg_dir.join("VOLINDEX.xml"), build_volindex_xml())?;
-    std::fs::write(
+    write_manifest(written, pkg_dir.join("VOLINDEX.xml"), build_volindex_xml())?;
+    write_manifest(
+        written,
         pkg_dir.join("ASSETMAP.xml"),
         build_assetmap_xml_with_issuer(map_uuid, issuer, &assets),
     )?;
@@ -179,6 +200,7 @@ fn write_smpte_manifests(
 /// Writes SMPTE ST 2067-3 IMF manifests (`CPL_*.xml` with `EssenceDescriptorList` +
 /// `SourceEncoding` + rational `EditRate`, `PKL_*.xml`, `VOLINDEX.xml`, `ASSETMAP.xml`).
 fn write_imf_smpte_manifests(
+    written: &mut Vec<PathBuf>,
     pkg_dir: &Path,
     config: &ImfConfig,
     duration_secs: f64,
@@ -258,7 +280,7 @@ fn write_imf_smpte_manifests(
         audio_language: (!config.audio_language.trim().is_empty())
             .then_some(config.audio_language.clone()),
     });
-    std::fs::write(&cpl_path, cpl_xml)?;
+    write_manifest(written, &cpl_path, cpl_xml)?;
 
     let mut assets = vec![hash_file_asset(
         video_mxf,
@@ -296,7 +318,8 @@ fn write_imf_smpte_manifests(
 
     let pkl_name = format!("PKL_{pkl_uuid}.xml");
     let pkl_path = pkg_dir.join(&pkl_name);
-    std::fs::write(
+    write_manifest(
+        written,
         &pkl_path,
         build_pkl_xml_with_metadata(
             pkl_uuid,
@@ -315,8 +338,9 @@ fn write_imf_smpte_manifests(
         true,
     )?);
 
-    std::fs::write(pkg_dir.join("VOLINDEX.xml"), build_volindex_xml())?;
-    std::fs::write(
+    write_manifest(written, pkg_dir.join("VOLINDEX.xml"), build_volindex_xml())?;
+    write_manifest(
+        written,
         pkg_dir.join("ASSETMAP.xml"),
         build_assetmap_xml_with_issuer(map_uuid, &config.issuer, &assets),
     )?;
@@ -665,7 +689,9 @@ where
         None
     };
 
-    write_smpte_manifests(
+    let mut manifests = Vec::new();
+    if let Err(err) = write_smpte_manifests(
+        &mut manifests,
         package_dir,
         &config.content_title,
         &config.content_kind,
@@ -678,7 +704,16 @@ where
         eff_dur,
         &video_mxf,
         audio_mxf_opt.as_deref(),
-    )?;
+    ) {
+        remove_package_files(
+            manifests
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([video_mxf.as_path()])
+                .chain(audio_mxf_opt.as_deref()),
+        );
+        return Err(err);
+    }
     jp2_frames.keep = config.keep_jp2_frames;
 
     on_progress(FfmpegProgress {
@@ -838,13 +873,24 @@ where
         None
     };
 
-    write_imf_smpte_manifests(
+    let mut manifests = Vec::new();
+    if let Err(err) = write_imf_smpte_manifests(
+        &mut manifests,
         package_dir,
         config,
         eff_dur,
         &video_mxf,
         audio_mxf_opt.as_deref(),
-    )?;
+    ) {
+        remove_package_files(
+            manifests
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([video_mxf.as_path()])
+                .chain(audio_mxf_opt.as_deref()),
+        );
+        return Err(err);
+    }
 
     on_progress(FfmpegProgress {
         fraction: 1.0,
@@ -1064,6 +1110,70 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(!stale.exists(), "frames from the earlier export must not stay behind");
+    }
+
+    #[test]
+    fn failed_dcp_manifests_leave_no_package_files() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.mp4");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=0.3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let package = dir.path().join("Film_DCP");
+        // A folder where ASSETMAP.xml goes makes the last manifest write fail.
+        std::fs::create_dir_all(package.join("ASSETMAP.xml")).unwrap();
+        let cfg = DcpConfig {
+            resolution: DcpResolution::Flat2K,
+            fps: 24,
+            ..Default::default()
+        };
+        let result = run_dcp_package(
+            &ffmpeg,
+            &src,
+            &package,
+            &cfg,
+            &TrimPlan::default(),
+            true,
+            Some(0.3),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        // An I/O error from the manifest write, not an FFmpeg failure earlier on.
+        assert!(
+            matches!(result, Err(ConversionError::Spawn(_))),
+            "{result:?}"
+        );
+        let left: Vec<String> = std::fs::read_dir(&package)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["ASSETMAP.xml".to_string()], "left behind: {left:?}");
     }
 
     #[test]

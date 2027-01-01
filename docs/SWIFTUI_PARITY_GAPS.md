@@ -281,7 +281,6 @@ These are smaller problems that reviewers noticed and that weren't fixed on the 
 - **Downloads:** if yt-dlp is missing when a playlist starts, the first entry starts the install, and the other entries fail at once.
 - **Presets and export:**
   - Custom presets whose `-c:a copy` is switched to AAC (for example, for loudness) use the shared audio bitrate, which only the VP9 pane sets.
-  - If writing the DCP manifests fails, the MXF files are left behind.
 - **Shortcuts:** the Alt+click row actions may be taken by window managers that move windows with Alt+drag (Xfce, Openbox, KDE Plasma 5).
 - **Launcher:** when quit-on-complete fires, the app quits without clearing the launcher progress. Docks normally clear it when the app exits.
 - **Untested platforms:**
