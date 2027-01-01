@@ -2285,6 +2285,75 @@ impl AnalyticsView {
             .into_any_element()
     }
 
+    /// Whole-source phase scope: one dot per non-empty mid/side bin, brighter with more samples
+    /// (log scale), mid up and side across (Swift `AudioPhaseAnalysisView.phaseScope`).
+    fn render_phase_scope(&self, scope: &amc_core::AudioPhaseScope, cx: &mut Context<Self>) -> AnyElement {
+        const SIZE: f32 = 120.0;
+        const DOT: f32 = 4.0;
+        let theme_muted = cx.theme().muted_foreground;
+        let dim = scope.dimension.max(2);
+        let max = scope.bins.iter().copied().max().unwrap_or(0).max(1) as f64;
+        let step = SIZE / (dim - 1) as f32;
+        let dots = scope.bins.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| {
+            let (row, col) = (i / dim, i % dim);
+            let strength = ((*n as f64).ln_1p() / max.ln_1p()) as f32;
+            div()
+                .absolute()
+                .left(px(col as f32 * step - DOT / 2.0))
+                .top(px((dim - 1 - row) as f32 * step - DOT / 2.0))
+                .w(px(DOT))
+                .h(px(DOT))
+                .rounded_full()
+                .bg(hsla(217.0 / 360.0, 0.91, 0.6, 0.2 + 0.8 * strength))
+        });
+        let caption = |text: &'static str| div().text_xs().text_color(theme_muted).child(text);
+        div()
+            .mt_1()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(caption("Mid"))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(SIZE))
+                            .h(px(SIZE))
+                            .flex_shrink_0()
+                            .bg(design::surface::WELL)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .child(div().absolute().left_0().right_0().top(px(SIZE / 2.0)).h(px(1.0)).bg(rgba(0x9ca3af66)))
+                            .child(div().absolute().top_0().bottom_0().left(px(SIZE / 2.0)).w(px(1.0)).bg(rgba(0x9ca3af66)))
+                            .children(dots),
+                    )
+                    .child(caption("Side")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Whole-source phase scope"))
+                    .child(caption(
+                        "Each dot shows source-sample density: matching channels form a vertical line; opposite polarity forms a horizontal line. Fixed ±1 full-scale axes; samples outside the display are clamped to its edges.",
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme_muted)
+                            .child(format!("Clamped samples: {}", scope.clipped_samples)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Peak marker mode, its threshold, and the channel difference threshold (Swift
     /// `AudioPeakAnalysisView.settings`).
     fn render_peak_controls(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5232,6 +5301,9 @@ impl Render for AnalyticsView {
                                                         },
                                                     )),
                                             )
+                                        })
+                                        .when_some(ph.scope.clone(), |col, scope| {
+                                            col.child(self.render_phase_scope(&scope, cx))
                                         })
                                     }),
                             ),

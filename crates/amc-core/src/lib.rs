@@ -60,6 +60,7 @@ pub use analytics::{
     AnalysisPresentation, AudioChannelPeakInterval, audio_peak_report_json, format_utc_iso8601,
     loudness_report_json, silence_report_json,
 };
+pub use analytics::{AudioPhaseScope, PhaseScopeAccumulator};
 pub use analytics::{
     QualityComparison, QualitySourceRange, QualityTiming, VmafModel, canonical_vmaf_model_key,
     quality_timing_warnings,

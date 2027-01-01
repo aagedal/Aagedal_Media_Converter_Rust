@@ -716,6 +716,91 @@ pub struct AudioPhaseReport {
     /// True when `mono_folddown_db` was measured directly via FFmpeg mono-sum instead of estimated.
     #[serde(default)]
     pub mono_folddown_measured: bool,
+    /// Whole-source mid/side sample density, when the sample pass ran.
+    #[serde(default)]
+    pub scope: Option<AudioPhaseScope>,
+}
+
+/// Whole-source phase scope (Swift `AudioPhaseScope`): a `dimension`² grid, row-major with
+/// rows along mid = (L+R)/2 and columns along side = (L-R)/2, both on fixed ±1 full-scale
+/// axes. Samples outside the grid are clamped to its edge and counted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioPhaseScope {
+    pub dimension: usize,
+    pub bins: Vec<u64>,
+    pub clipped_samples: u64,
+}
+
+/// Accumulates stereo samples into the phase scope and the energy sums for the mono
+/// fold-down change (Swift `AudioPhaseSampleCollector`).
+#[derive(Debug, Clone)]
+pub struct PhaseScopeAccumulator {
+    bins: Vec<u64>,
+    clipped: u64,
+    count: u64,
+    left: f64,
+    right: f64,
+    mid: f64,
+}
+
+impl Default for PhaseScopeAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhaseScopeAccumulator {
+    pub const DIMENSION: usize = 33;
+
+    pub fn new() -> Self {
+        Self { bins: vec![0; Self::DIMENSION * Self::DIMENSION], clipped: 0, count: 0, left: 0.0, right: 0.0, mid: 0.0 }
+    }
+
+    pub fn push(&mut self, l: f64, r: f64) {
+        if !l.is_finite() || !r.is_finite() {
+            return;
+        }
+        let m = l / 2.0 + r / 2.0;
+        let side = l / 2.0 - r / 2.0;
+        let half = (Self::DIMENSION - 1) as f64 / 2.0;
+        let cell = |v: f64| ((v.clamp(-1.0, 1.0) + 1.0) * half).round() as usize;
+        self.bins[cell(m) * Self::DIMENSION + cell(side)] += 1;
+        if m.abs() > 1.0 || side.abs() > 1.0 {
+            self.clipped += 1;
+        }
+        self.left += l * l;
+        self.right += r * r;
+        self.mid += m * m;
+        self.count += 1;
+    }
+
+    /// Consumes whole interleaved little-endian f32 stereo frames and returns the bytes used
+    /// (a multiple of 8); keep the rest for the next chunk.
+    pub fn push_f32le_stereo(&mut self, bytes: &[u8]) -> usize {
+        let (frames, _) = bytes.as_chunks::<8>();
+        for frame in frames {
+            let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            self.push(f64::from(l), f64::from(r));
+        }
+        frames.len() * 8
+    }
+
+    pub fn sample_count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn scope(&self) -> AudioPhaseScope {
+        AudioPhaseScope { dimension: Self::DIMENSION, bins: self.bins.clone(), clipped_samples: self.clipped }
+    }
+
+    /// Mono fold-down energy relative to the mean channel energy, in dB (Swift
+    /// `monoFoldDownDeltaDB`). `None` when both channels are silent; negative infinity when
+    /// non-silent channels cancel exactly.
+    pub fn mono_folddown_db(&self) -> Option<f64> {
+        let reference = self.left / 2.0 + self.right / 2.0;
+        (reference > 0.0).then(|| if self.mid == 0.0 { f64::NEG_INFINITY } else { 10.0 * (self.mid / reference).log10() })
+    }
 }
 
 impl AudioPhaseReport {
@@ -827,6 +912,7 @@ pub fn parse_audio_phase_output(output: &str, warn_threshold: f64) -> Option<Aud
         samples,
         mono_folddown_db: Some(estimated_folddown),
         mono_folddown_measured: false,
+        scope: None,
     })
 }
 
@@ -2910,6 +2996,38 @@ lavfi.astats.Overall.Peak_level=-0.9
         assert_eq!(v["result"]["settings"]["thresholdDBFS"], -50.0);
         assert_eq!(v["result"]["intervals"].as_array().unwrap().len(), 1, "open interval left out");
         assert_eq!(v["result"]["intervals"][0]["duration"], 1.5);
+    }
+
+    #[test]
+    fn phase_scope_bins_mid_and_side_and_measures_folddown() {
+        let mut acc = PhaseScopeAccumulator::new();
+        // Matching channels: side is 0 (centre column), mid spans the rows.
+        acc.push(0.5, 0.5);
+        acc.push(-1.0, -1.0);
+        let scope = acc.scope();
+        assert_eq!(scope.bins.len(), 33 * 33);
+        assert_eq!(scope.bins[24 * 33 + 16], 1, "mid 0.5 -> row 24, side 0 -> column 16");
+        assert_eq!(scope.bins[16], 1, "mid -1 -> row 0");
+        assert_eq!(acc.mono_folddown_db(), Some(0.0), "identical channels fold down without loss");
+
+        let mut inverted = PhaseScopeAccumulator::new();
+        inverted.push(0.5, -0.5);
+        assert_eq!(inverted.scope().bins[16 * 33 + 24], 1, "opposite polarity lies on the side axis");
+        assert_eq!(inverted.mono_folddown_db(), Some(f64::NEG_INFINITY));
+
+        let mut hot = PhaseScopeAccumulator::new();
+        hot.push(1.5, 1.5);
+        assert_eq!(hot.scope().clipped_samples, 1);
+        assert_eq!(hot.scope().bins[32 * 33 + 16], 1, "clamped to the top edge");
+        assert_eq!(PhaseScopeAccumulator::new().mono_folddown_db(), None, "silence");
+
+        let mut bytes = Vec::new();
+        for v in [0.25f32, 0.25, 0.5] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut streamed = PhaseScopeAccumulator::new();
+        assert_eq!(streamed.push_f32le_stereo(&bytes), 8, "half a frame waits for more bytes");
+        assert_eq!(streamed.sample_count(), 1);
     }
 
     #[test]

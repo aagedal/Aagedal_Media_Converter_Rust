@@ -1,6 +1,6 @@
 use crate::converter::CancelFlag;
 use amc_core::{
-    AudioPeakReport, AudioPhaseReport, AudioTruePeakResult, BitrateAnalysisReport, LoudnessConfig,
+    AudioPeakReport, AudioPhaseReport, AudioTruePeakResult, PhaseScopeAccumulator, BitrateAnalysisReport, LoudnessConfig,
     LoudnessMeasurement, QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
     downsample_quality_frames, escape_ffmpeg_filter_path, parse_audio_peak_output,
     parse_audio_phase_output, parse_ebur128_timeline_stderr, parse_loudness_readings,
@@ -1397,53 +1397,76 @@ pub fn analyze_audio_phase_with_selector(
     let mut report =
         parse_audio_phase_output(&stdout, warn_threshold).ok_or(AnalyticsError::NoAudioPhaseData)?;
 
-    // Measure actual mono fold-down level change by comparing stereo integrated volume vs
-    // equal-gain L+R mono fold-down (`pan=mono|c0=0.5*c0+0.5*c1`) via `volumedetect`.
+    // One pass over the decoded stereo samples: the whole-source mid/side scope and the
+    // measured mono fold-down change (Swift `AudioPhaseSampleCollector`).
     if !cancel.load(Ordering::Relaxed) {
-        let fold_args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-nostdin".into(),
-            "-i".into(),
-            input.to_string_lossy().into_owned(),
-            "-vn".into(),
-            "-sn".into(),
-            "-dn".into(),
-            "-filter_complex".into(),
-            {
-                let (sel_prefix, sel_label) = selector.build_input_prefix();
-                format!(
-                    "{sel_prefix}{sel_label}asplit=2[st][mo];[st]volumedetect[o1];[mo]pan=mono|c0=0.5*c0+0.5*c1,volumedetect[o2]"
-                )
-            },
-            "-map".into(),
-            "[o1]".into(),
-            "-map".into(),
-            "[o2]".into(),
-            "-f".into(),
-            "null".into(),
-            "-".into(),
-        ];
-        match run_ffmpeg_stderr_capture(ffmpeg_path, &fold_args, cancel) {
-            Ok(fold_stderr) => {
-                let means: Vec<f64> = fold_stderr
-                    .lines()
-                    .filter_map(|line| {
-                        let rest = line.split("mean_volume:").nth(1)?;
-                        let num = rest.split_whitespace().next()?;
-                        num.parse::<f64>().ok().filter(|v| v.is_finite())
-                    })
-                    .collect();
-                if means.len() >= 2 {
-                    report.mono_folddown_db = Some(means[1] - means[0]);
+        match accumulate_phase_scope(ffmpeg_path, input, selector, cancel) {
+            Ok(acc) if acc.sample_count() > 0 => {
+                if let Some(db) = acc.mono_folddown_db() {
+                    report.mono_folddown_db = Some(db);
                     report.mono_folddown_measured = true;
                 }
+                report.scope = Some(acc.scope());
             }
+            Ok(_) => {}
             Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
             Err(_) => {}
         }
     }
 
     Ok(report)
+}
+
+/// Streams the selected program as interleaved f32 stereo from FFmpeg's stdout into a
+/// [`PhaseScopeAccumulator`], without buffering the decoded audio.
+fn accumulate_phase_scope(
+    ffmpeg_path: &Path,
+    input: &Path,
+    selector: &LoudnessAudioSelector,
+    cancel: CancelFlag,
+) -> Result<PhaseScopeAccumulator, AnalyticsError> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-nostats".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+    ];
+    args.extend(selector.audio_filter_args("aformat=sample_fmts=flt:channel_layouts=stereo"));
+    args.extend(["-c:a".into(), "pcm_f32le".into(), "-f".into(), "f32le".into(), "pipe:1".into()]);
+    let mut child = Command::new(ffmpeg_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().ok_or(AnalyticsError::NoAudioPhaseData)?;
+    let mut acc = PhaseScopeAccumulator::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut pending = 0usize;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AnalyticsError::Cancelled);
+        }
+        let n = stdout.read(&mut buf[pending..])?;
+        if n == 0 {
+            break;
+        }
+        let filled = pending + n;
+        let used = acc.push_f32le_stereo(&buf[..filled]);
+        buf.copy_within(used..filled, 0);
+        pending = filled - used;
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(AnalyticsError::FfmpegFailed { code: status.code(), stderr: "Phase scope pass failed.".into() });
+    }
+    Ok(acc)
 }
 
 /// Detects black frames, freeze frames, and scene cuts in a single FFmpeg pass
@@ -1912,6 +1935,44 @@ mod tests {
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["results"][0]["samples"].as_array().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn phase_scope_separates_matching_and_inverted_channels() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        for (name, right, expect_folddown) in [("same.wav", "0.5*sin(2*PI*440*t)", 0.0), ("inverted.wav", "-0.5*sin(2*PI*440*t)", f64::NEG_INFINITY)] {
+            let src = dir.path().join(name);
+            let expr = format!("aevalsrc=0.5*sin(2*PI*440*t)|{right}:s=48000:d=1");
+            let ok = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &expr, "-c:a", "pcm_f32le"])
+                .arg(&src)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let report = analyze_audio_phase_with_selector(
+                &ffmpeg, &src, 0.0, &LoudnessAudioSelector::Default, cancel.clone(),
+            )
+            .unwrap();
+            let scope = report.scope.expect("sample pass ran");
+            assert_eq!(scope.bins.iter().sum::<u64>(), 48_000, "{name}: every sample binned");
+            assert_eq!(scope.clipped_samples, 0);
+            let centre_column: u64 = (0..33).map(|row| scope.bins[row * 33 + 16]).sum();
+            let centre_row: u64 = scope.bins[16 * 33..17 * 33].iter().sum();
+            if expect_folddown == 0.0 {
+                assert_eq!(centre_column, 48_000, "matching channels form a vertical line");
+                assert!(report.mono_folddown_db.unwrap().abs() < 1e-6);
+            } else {
+                assert_eq!(centre_row, 48_000, "opposite polarity forms a horizontal line");
+                assert!(report.mono_folddown_measured);
+                assert!(report.mono_folddown_db.unwrap() < -60.0 || report.mono_folddown_db == Some(f64::NEG_INFINITY));
+            }
+        }
     }
 
     #[test]
