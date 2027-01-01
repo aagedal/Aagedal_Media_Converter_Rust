@@ -127,9 +127,11 @@ pub use cinema_validate::{
     validate_dcp_directory, validate_dcp_directory_with_progress, validate_imf_package,
 };
 pub use command::{
-    CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
-    resolve_output_path_with_comment, resolve_output_path_with_processing,
+    CommandExtras, FfmpegCommand, FfmpegCommandBuilder, MATTE_EXTRACTION_FILTER, TrimPlan,
+    matte_output_options, matte_sidecar_command, matte_sidecar_path, output_keeps_alpha,
+    resolve_output_path, resolve_output_path_with_comment, resolve_output_path_with_processing,
     resolve_output_path_with_template, sanitize_ffmpeg_channel_layout, shell_quote_arg,
+    unique_matte_sidecar_path,
 };
 pub use crop::{CropAspectPreset, CropEditor, CropHandle, CropRect, crop_output_size};
 pub use dcp_color::{

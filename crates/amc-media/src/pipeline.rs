@@ -25,7 +25,8 @@ use amc_core::{
     MetadataSidecarFormat, MxfWrapperMode, NativeWaveformRenderConfig, PackageMetadataSettings,
     PresetOptions, Rgb, StreamCopyEndCut, SubtitleAttachment, SubtitleRoutingConfig, TrimPlan,
     build_mca_labels_file_with_defaults, compute_mxf_temporal_offsets,
-    local_history_device_identity, now_utc_secs, parse_framecrc_packets,
+    local_history_device_identity, matte_sidecar_command, now_utc_secs, output_keeps_alpha,
+    parse_framecrc_packets, pixel_format_has_alpha, unique_matte_sidecar_path,
     renumber_mxf_mpeg2_first_gop, render_metadata_sidecar, sidecar_path_for, validate_timecode,
     write_mxf_index_temporal_offsets,
 };
@@ -537,6 +538,40 @@ impl ConversionJob {
         effective_output_target(self.preset, &self.output_path)
     }
 
+    /// The matte sidecar pass for a source with alpha whose export drops it, when the preset
+    /// asks for one (Swift `FFMPEGConverter`). Not for recursive encodes.
+    fn matte_sidecar_command(
+        &self,
+        main: &FfmpegCommand,
+        warnings: &mut Vec<String>,
+    ) -> Option<FfmpegCommand> {
+        let recursive = self
+            .recursive_generations
+            .is_some_and(|n| n >= 2 && self.preset.supports_recursive_encoding());
+        let source_has_alpha = self
+            .source_metadata
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .is_some_and(|v| {
+                v.has_alpha || v.pixel_format.as_deref().is_some_and(pixel_format_has_alpha)
+            });
+        if recursive
+            || !self.options.exports_matte_sidecar_for(self.preset)
+            || !source_has_alpha
+            || output_keeps_alpha(&main.args)
+        {
+            return None;
+        }
+        let path = unique_matte_sidecar_path(&self.output_path, &self.input_path);
+        let matte = matte_sidecar_command(main, &path);
+        if matte.is_none() {
+            warnings.push(
+                "Matte sidecar skipped: the video is built by a filter graph.".to_string(),
+            );
+        }
+        matte
+    }
+
     /// Builds the FFmpeg command for non-package/non-AV2 presets using the exact shared
     /// [`CommandExtras`] mapping across UI, CLI, and MCP.
     pub fn build_ffmpeg_command(
@@ -939,6 +974,7 @@ pub fn execute_conversion_job_with_phase(
             let cmd = job
                 .build_ffmpeg_command(measured.as_ref(), stream_copy_end_cut)
                 .map_err(|e| ConversionJobError::Failed(e.to_string()))?;
+            let matte_cmd = job.matte_sidecar_command(&cmd, &mut warnings);
 
             on_phase(ConversionPhase::Encoding);
 
@@ -1029,6 +1065,9 @@ pub fn execute_conversion_job_with_phase(
                     prog.fraction *= 0.90;
                     prog.finished = false;
                 }
+                if matte_cmd.is_some() {
+                    prog.finished = false;
+                }
                 on_progress(prog);
             }) {
                 Ok(()) => {}
@@ -1062,11 +1101,11 @@ pub fn execute_conversion_job_with_phase(
                     tools.mca_defaults.as_ref(),
                     tc,
                     clip_name,
-                    cancel,
+                    cancel.clone(),
                     |frac| {
                         on_progress(FfmpegProgress {
                             fraction: 0.90 + frac * 0.10,
-                            finished: frac >= 1.0,
+                            finished: frac >= 1.0 && matte_cmd.is_none(),
                             ..Default::default()
                         });
                     },
@@ -1087,6 +1126,26 @@ pub fn execute_conversion_job_with_phase(
                         "Broadcast MXF post-processing failed ({err}); kept FFmpeg MXF output."
                     )),
                 }
+            }
+
+            if let Some(matte) = matte_cmd {
+                let writing = |finished| FfmpegProgress {
+                    fraction: 1.0,
+                    status_message: Some("Writing matte…".to_string()),
+                    finished,
+                    ..Default::default()
+                };
+                match run_conversion(&tools.ffmpeg, &matte, cancel, |_| {
+                    on_progress(writing(false))
+                }) {
+                    Ok(()) => CompletedOutputLedger::update_default(|ledger| {
+                        ledger.mark_completed(&matte.output_path);
+                    }),
+                    Err(ConversionError::Cancelled) => return Err(ConversionJobError::Cancelled),
+                    // The export itself is fine; only the matte is missing.
+                    Err(err) => warnings.push(format!("Matte sidecar failed: {err}")),
+                }
+                on_progress(writing(true));
             }
 
             Ok(ConversionJobOutcome {
@@ -1370,5 +1429,111 @@ mod tests {
             !phases.contains(&ConversionPhase::LoudnessPass1),
             "silent source must not enter LoudnessPass1"
         );
+    }
+}
+
+#[cfg(test)]
+mod matte_tests {
+    use super::*;
+    use crate::MediaBinaries;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// Mean of the 8-bit gray values in one column of the first frame.
+    fn column_mean(ffmpeg: &Path, video: &Path, x: u32, width: u32, height: u32) -> f64 {
+        let out = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(video)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), (width * height) as usize);
+        let column: Vec<f64> = (0..height)
+            .map(|y| out.stdout[(y * width + x) as usize] as f64)
+            .collect();
+        column.iter().sum::<f64>() / column.len() as f64
+    }
+
+    #[test]
+    fn writes_a_matte_sidecar_when_h264_drops_the_source_alpha() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("alpha.mov");
+        // Opaque on the left half, transparent on the right.
+        let status = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=red:s=160x120:d=1:r=10")
+            .args([
+                "-vf",
+                "format=rgba,geq=r='255':g='0':b='0':a='if(lt(X,80),255,0)'",
+                "-c:v",
+                "png",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let metadata = probe_file(&ffprobe, &source).unwrap();
+        assert!(metadata.primary_video().is_some_and(|v| v.has_alpha));
+
+        let mut options = PresetOptions::default();
+        options.set_matte_sidecar_for(ExportPreset::H264, true);
+        let output = dir.path().join("alpha_h264.mp4");
+        let job = ConversionJob {
+            input_path: source.clone(),
+            output_path: output.clone(),
+            preset: ExportPreset::H264,
+            options,
+            trim: TrimPlan::default(),
+            crop: None,
+            adjustments: None,
+            audio_routing: None,
+            subtitle_routing: None,
+            loudness: LoudnessConfig::default(),
+            metadata_edits: None,
+            comment: None,
+            subtitle: None,
+            image_sequence: None,
+            keep_subtitles: false,
+            source_metadata: Some(metadata),
+            source_url: None,
+            dims: Some((160, 120)),
+            duration: Some(1.0),
+            has_audio: false,
+            audio_waveform_av2: false,
+            waveform_background_image: None,
+            dcp_config: None,
+            imf_config: None,
+            recursive_generations: None,
+        };
+        let tools = ConversionExecTools {
+            ffmpeg: ffmpeg.clone(),
+            avmenc: None,
+            bmxtranswrap: None,
+            mca_defaults: None,
+        };
+        let mut finished = Vec::new();
+        let outcome = execute_conversion_job(
+            &job,
+            &tools,
+            Arc::new(AtomicBool::new(false)),
+            |p| finished.push(p.finished),
+        )
+        .unwrap();
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        // Only the matte pass reports the end.
+        assert_eq!(finished.iter().filter(|f| **f).count(), 1);
+        assert_eq!(finished.last(), Some(&true));
+
+        let matte = dir.path().join("alpha_h264_matte.mp4");
+        assert!(output.is_file() && matte.is_file());
+        assert!(column_mean(&ffmpeg, &matte, 20, 160, 120) > 200.0);
+        assert!(column_mean(&ffmpeg, &matte, 140, 160, 120) < 40.0);
+        // The main file is red all over, alpha dropped.
+        assert!(column_mean(&ffmpeg, &output, 140, 160, 120) > 40.0);
     }
 }

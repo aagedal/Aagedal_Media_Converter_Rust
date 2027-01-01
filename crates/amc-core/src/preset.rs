@@ -6,7 +6,7 @@ use crate::cinema::{
 use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,6 +133,28 @@ impl ExportPreset {
             Self::Custom9 => "custom_9",
             Self::Custom10 => "custom_10",
         }
+    }
+
+    /// Whether the preset can write a matte sidecar (Swift `supportsMatteSidecar`): single-file
+    /// video outputs whose format may drop alpha. Packages, image sequences, stream copy, AV2,
+    /// Waveform Video and formats that always keep alpha (FFV1) are left out.
+    pub fn supports_matte_sidecar(self) -> bool {
+        matches!(
+            self,
+            Self::VideoLoop
+                | Self::VideoLoopWithSound
+                | Self::H264
+                | Self::H265
+                | Self::Av1
+                | Self::TvHevc
+                | Self::TvAvcIntra
+                | Self::ProRes
+                | Self::Proxy
+                | Self::DnxHr
+                | Self::CineForm
+                | Self::XdcamHd422
+                | Self::Vp9
+        ) || self.custom_slot_index().is_some()
     }
 
     /// Whether this preset supports multi-generation recursive re-encoding (Swift `supportsRecursiveEncoding`).
@@ -2146,6 +2168,10 @@ pub struct PresetOptions {
     /// Optional per-preset metadata preservation overrides keyed by `ExportPreset::settings_key()`.
     #[serde(default)]
     pub preserve_metadata_overrides: BTreeMap<String, bool>,
+    /// Presets (by `ExportPreset::settings_key()`) that write a `_matte` sidecar when the
+    /// source's alpha would be lost (Swift `matteSidecar.<preset>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub matte_sidecar_presets: BTreeSet<String>,
     #[serde(default = "CustomPresetSlot::defaults")]
     pub custom_slots: Vec<CustomPresetSlot>,
     #[serde(default)]
@@ -2281,6 +2307,20 @@ impl PresetOptions {
             .get(preset.settings_key())
             .copied()
             .unwrap_or(self.preserve_metadata)
+    }
+
+    /// Whether `preset` writes a matte sidecar when the source's alpha would be lost.
+    pub fn exports_matte_sidecar_for(&self, preset: ExportPreset) -> bool {
+        preset.supports_matte_sidecar() && self.matte_sidecar_presets.contains(preset.settings_key())
+    }
+
+    pub fn set_matte_sidecar_for(&mut self, preset: ExportPreset, enabled: bool) {
+        let key = preset.settings_key().to_string();
+        if enabled {
+            self.matte_sidecar_presets.insert(key);
+        } else {
+            self.matte_sidecar_presets.remove(&key);
+        }
     }
 
     /// Sets a per-preset metadata preservation override.
@@ -2597,6 +2637,7 @@ impl Default for PresetOptions {
             animated_still: AnimatedStillOptions::default(),
             preserve_metadata: true,
             preserve_metadata_overrides: BTreeMap::new(),
+            matte_sidecar_presets: BTreeSet::new(),
             custom_slots: CustomPresetSlot::defaults(),
             loudness: LoudnessConfig::default(),
             waveform_style: WaveformStyle::default(),

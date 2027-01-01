@@ -176,7 +176,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
 - [x] **E1 H.264, H.265 and AV1 share one set of options.** Changing the H.265 CRF also changes H.264 and AV1 (`settings_view/presets.rs:1027`, `amc-core/src/preset.rs:1934-1940`). Swift stores each codec separately (`PresetSettingsView.swift:805-1240`). **M–L**
 - [x] **E2 A stray waveform "Custom Hex Colors" row** appears in TV AVC-Intra, Animated Still and DCP details (`settings_view/presets.rs:2182, 2792, 3571`). **S**
 - [x] **E3 Agent Access help text says an empty folder list is "Unrestricted",** but the policy denies everything (`settings_view/tools_agent.rs:555`, `amc-mcp/src/policy.rs:146`). **S**
-- [ ] **E4 Per-preset "Export matte sidecar when alpha would be lost" doesn't exist** (`PresetSettingsView.swift:208, 2310-2340`). **L**
+- [x] **E4 Per-preset "Export matte sidecar when alpha would be lost" doesn't exist** (`PresetSettingsView.swift:208, 2310-2340`). **L**
+
+  Status: Done for source alpha. The toggle appears for the same presets as in Swift. When the source has alpha and the export drops it, a second FFmpeg pass writes `<output>_matte.<ext>`. It reuses the main command's inputs, trim, encoder settings and video filters, adds `alphaextract` before any hardware upload, and leaves out audio and subtitles. If the matte pass fails, the export still succeeds, with a warning. Swift's waveform fill + matte case doesn't apply: a transparent Waveform Video always exports ProRes 4444 with alpha here.
 - [x] **E5 DCP options missing:** scaling mode (Fit letterbox / Fill crop) and Keep JP2 images (`PresetSettingsView.swift:523, 534`). **M**
 - [x] **E6 IMF options missing:**
   - resolution, frame rate, J2K colour, bitrate, scaling;

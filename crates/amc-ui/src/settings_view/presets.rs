@@ -161,6 +161,25 @@ impl SettingsView {
             .into_any_element(),
         );
 
+        // Per-preset matte sidecar (Swift `PresetMatteSidecarView`).
+        if selected.supports_matte_sidecar() {
+            detail_rows.push(
+                toggle_row(
+                    "pmd-matte-sidecar",
+                    "Export matte sidecar when alpha would be lost",
+                    "When a source video has an alpha channel and this format can't store alpha, a black-and-white \u{201c}_matte\u{201d} file is written next to the export with the same codec and settings. White is opaque, black is transparent. The main file keeps the original colors with the alpha removed, ready to combine with the matte as a track or luma matte in an editor.",
+                    opts.exports_matte_sidecar_for(selected),
+                    Box::new(move |this, cx| {
+                        let enabled = this.settings.preset_options.exports_matte_sidecar_for(selected);
+                        this.settings.preset_options.set_matte_sidecar_for(selected, !enabled);
+                        this.commit(cx);
+                    }),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
         if selected.custom_slot_index().is_some() {
             detail_rows.push(self.render_custom_slots_tab(cx));
         }

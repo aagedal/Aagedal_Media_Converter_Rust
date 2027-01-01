@@ -1,10 +1,15 @@
 mod audio;
 mod filters;
+mod matte;
 mod output_path;
 mod presets;
 #[cfg(test)]
 mod tests;
 
+pub use matte::{
+    MATTE_EXTRACTION_FILTER, matte_output_options, matte_sidecar_command, matte_sidecar_path,
+    output_keeps_alpha, unique_matte_sidecar_path,
+};
 pub use output_path::{
     resolve_output_path, resolve_output_path_with_comment, resolve_output_path_with_processing,
     resolve_output_path_with_template,
