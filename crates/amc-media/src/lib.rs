@@ -33,6 +33,10 @@ pub use analytics::{
     detect_video_events_with_options, ffmpeg_supports_filter, measure_ssimulacra2_frames,
     measure_video_quality, measure_video_quality_extended, measure_video_quality_with_selection,
 };
+pub use analytics::{
+    analyze_audio_peaks_with_selector, analyze_audio_phase_with_selector,
+    detect_silence_with_selector,
+};
 pub use analytics::{ffmpeg_supports_vmaf_model, resolve_vmaf_model};
 pub use av2::{
     Av2RecoveryStore, Av2RunError, extract_av2_audio_tracks, read_system_memory_snapshot,

@@ -8,10 +8,10 @@ use amc_core::{
 };
 use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
 use amc_media::{
-    AnalyticsError, CancelFlag, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
-    analyze_audio_phase, analyze_bitrate_stream, analyze_loudness, detect_silence,
-    detect_video_events_with_options, extract_frame_png_at, ffmpeg_supports_filter,
-    measure_video_quality_with_selection,
+    AnalyticsError, CancelFlag, LoudnessAudioSelector, MediaBinaries, QualityMetricsSelection,
+    analyze_audio_peaks_with_selector, analyze_audio_phase_with_selector, analyze_bitrate_stream,
+    analyze_loudness, detect_silence_with_selector, detect_video_events_with_options,
+    extract_frame_png_at, ffmpeg_supports_filter, measure_video_quality_with_selection,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -31,6 +31,95 @@ pub struct AnalyticsItemOption {
     pub fps: Option<f64>,
     /// The encode's trim, applied to the source in quality comparisons.
     pub source_range: Option<QualitySourceRange>,
+    /// The source's audio streams, in FFmpeg `0:a:N` order, for the Analyze pickers.
+    pub audio_streams: Vec<amc_core::AudioStream>,
+}
+
+/// What an audio analysis reads (Swift `AudioAnalysisConfiguration.Kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioTargetKind {
+    Track,
+    MonoPair,
+    Surround51,
+}
+
+impl AudioTargetKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Track => "Audio track",
+            Self::MonoPair => "Mono pair",
+            Self::Surround51 => "5.1 multi-mono",
+        }
+    }
+
+    fn roles(self) -> &'static [&'static str] {
+        match self {
+            Self::Track => &["Track"],
+            Self::MonoPair => &["Left", "Right"],
+            Self::Surround51 => &["Left", "Right", "Center", "LFE", "Left surround", "Right surround"],
+        }
+    }
+}
+
+/// Analyze picker state for one audio analysis: a whole track, or mono tracks per channel role.
+#[derive(Debug, Clone, PartialEq)]
+struct AudioTargetPicker {
+    kind: AudioTargetKind,
+    /// Audio-relative stream index for `Track`.
+    track: usize,
+    /// Audio-relative mono stream index per channel role (pair uses the first two).
+    mono: [usize; 6],
+}
+
+impl AudioTargetPicker {
+    /// Swift defaults: the first track (the first stereo track for phase, or a mono pair when
+    /// there is none) and the mono tracks in stream order.
+    fn defaults(channels: &[Option<u32>], stereo_only: bool) -> Self {
+        let mono: Vec<usize> = (0..channels.len()).filter(|&i| channels[i] == Some(1)).collect();
+        let mut roles = [mono.first().copied().unwrap_or(0); 6];
+        for (slot, idx) in mono.iter().take(6).enumerate() {
+            roles[slot] = *idx;
+        }
+        let first_stereo = (0..channels.len()).find(|&i| channels[i] == Some(2));
+        let kind = if stereo_only && first_stereo.is_none() && mono.len() >= 2 {
+            AudioTargetKind::MonoPair
+        } else {
+            AudioTargetKind::Track
+        };
+        let track = if stereo_only { first_stereo.unwrap_or(0) } else { 0 };
+        Self { kind, track, mono: roles }
+    }
+
+    fn selector(&self) -> LoudnessAudioSelector {
+        match self.kind {
+            AudioTargetKind::Track => LoudnessAudioSelector::StreamIndex(self.track),
+            AudioTargetKind::MonoPair => LoudnessAudioSelector::MonoPair(self.mono[0], self.mono[1]),
+            AudioTargetKind::Surround51 => LoudnessAudioSelector::Surround51(self.mono),
+        }
+    }
+}
+
+/// Which audio analysis an Analyze picker belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioSlot {
+    Silence,
+    Peaks,
+    Phase,
+}
+
+impl AudioSlot {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Silence => "silence",
+            Self::Peaks => "peaks",
+            Self::Phase => "phase",
+        }
+    }
+
+    /// Phase needs two channels: a stereo track or a mono pair.
+    fn stereo_only(self) -> bool {
+        self == Self::Phase
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +257,12 @@ pub struct AnalyticsView {
     audio_peak_threshold_dbfs: f64,
     audio_peak_result: Option<AudioPeakReport>,
     audio_phase_result: Option<AudioPhaseReport>,
+    /// Analyze pickers for Silence, Peaks and Phase.
+    silence_audio: AudioTargetPicker,
+    peak_audio: AudioTargetPicker,
+    phase_audio: AudioTargetPicker,
+    /// Selected item and its audio stream count the pickers were last reset for.
+    audio_targets_key: Option<(QueueItemId, usize)>,
     video_events_result: Option<VideoEventReport>,
     video_event_filter: Option<VideoEventKind>,
     video_event_black_min_dur: f64,
@@ -261,6 +356,10 @@ impl AnalyticsView {
             audio_peak_threshold_dbfs: -0.5,
             audio_peak_result: None,
             audio_phase_result: None,
+            silence_audio: AudioTargetPicker::defaults(&[], false),
+            peak_audio: AudioTargetPicker::defaults(&[], false),
+            phase_audio: AudioTargetPicker::defaults(&[], true),
+            audio_targets_key: None,
             video_events_result: None,
             video_event_filter: None,
             video_event_black_min_dur: 0.5,
@@ -422,6 +521,7 @@ impl AnalyticsView {
                 self.clear_results();
             }
         }
+        self.refresh_audio_targets();
         cx.notify();
     }
 
@@ -447,6 +547,86 @@ impl AnalyticsView {
         self.preview_frame = None;
         self.preview_frame_loading = false;
         self.notice = None;
+        self.refresh_audio_targets();
+    }
+
+    /// Audio channel counts of the analyzed file, in `0:a:N` order. Empty for a picked file,
+    /// which has no probed streams; its analyses use FFmpeg's default audio stream.
+    fn audio_channels(&self) -> Vec<Option<u32>> {
+        if self.custom_file_path.is_some() {
+            return Vec::new();
+        }
+        self.selected_item()
+            .map(|i| i.audio_streams.iter().map(|a| a.channels).collect())
+            .unwrap_or_default()
+    }
+
+    /// Resets the Analyze pickers when the selected item or its stream list changes
+    /// (metadata can arrive after the item is first listed).
+    fn refresh_audio_targets(&mut self) {
+        let channels = self.audio_channels();
+        let key = self
+            .selected_item_id
+            .filter(|_| self.custom_file_path.is_none())
+            .map(|id| (id, channels.len()));
+        if key == self.audio_targets_key {
+            return;
+        }
+        self.audio_targets_key = key;
+        self.silence_audio = AudioTargetPicker::defaults(&channels, false);
+        self.peak_audio = AudioTargetPicker::defaults(&channels, false);
+        self.phase_audio = AudioTargetPicker::defaults(&channels, true);
+    }
+
+    fn audio_picker(&self, slot: AudioSlot) -> &AudioTargetPicker {
+        match slot {
+            AudioSlot::Silence => &self.silence_audio,
+            AudioSlot::Peaks => &self.peak_audio,
+            AudioSlot::Phase => &self.phase_audio,
+        }
+    }
+
+    /// Changes an Analyze picker and drops that analysis's result, which no longer matches.
+    fn update_audio_picker(&mut self, slot: AudioSlot, f: impl FnOnce(&mut AudioTargetPicker)) {
+        let picker = match slot {
+            AudioSlot::Silence => &mut self.silence_audio,
+            AudioSlot::Peaks => &mut self.peak_audio,
+            AudioSlot::Phase => &mut self.phase_audio,
+        };
+        let before = picker.clone();
+        f(picker);
+        if *picker == before {
+            return;
+        }
+        match slot {
+            AudioSlot::Silence => self.silence_results = None,
+            AudioSlot::Peaks => self.audio_peak_result = None,
+            AudioSlot::Phase => self.audio_phase_result = None,
+        }
+    }
+
+    /// The selector an analysis should use, or `Err` with a reason when the picker is invalid.
+    /// Files without probed streams use the default audio stream.
+    fn audio_selector(&self, slot: AudioSlot) -> Result<LoudnessAudioSelector, &'static str> {
+        let channels = self.audio_channels();
+        if channels.len() < 2 && !(slot.stereo_only() && channels.first() == Some(&Some(1))) {
+            return Ok(LoudnessAudioSelector::Default);
+        }
+        let picker = self.audio_picker(slot);
+        let selector = picker.selector();
+        if slot.stereo_only()
+            && picker.kind == AudioTargetKind::Track
+            && channels.get(picker.track).copied().flatten() != Some(2)
+        {
+            return Err("Choose a stereo track or two distinct mono tracks.");
+        }
+        if slot.stereo_only() && picker.kind == AudioTargetKind::Surround51 {
+            return Err("Choose a stereo track or two distinct mono tracks.");
+        }
+        if !selector.is_valid_for(&channels) {
+            return Err("Choose a different mono track for each channel.");
+        }
+        Ok(selector)
     }
 
     fn selected_item(&self) -> Option<&AnalyticsItemOption> {
@@ -557,12 +737,20 @@ impl AnalyticsView {
             return;
         };
 
+        let selector = match self.audio_selector(AudioSlot::Silence) {
+            Ok(sel) => sel,
+            Err(reason) => {
+                self.notice = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         let noise_db = self.silence_noise_db;
         let min_dur = self.silence_min_duration;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
-        self.running_label = format!("Scanning silence below {noise_db:.0} dB…");
+        self.running_label = format!("Scanning silence below {noise_db:.0} dB{}…", audio_target_suffix(&selector));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -570,7 +758,9 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { detect_silence(&ffmpeg, &path, noise_db, min_dur, cancel) })
+                .spawn(async move {
+                    detect_silence_with_selector(&ffmpeg, &path, noise_db, min_dur, &selector, cancel)
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
@@ -969,11 +1159,22 @@ impl AnalyticsView {
             return;
         };
 
+        let selector = match self.audio_selector(AudioSlot::Peaks) {
+            Ok(sel) => sel,
+            Err(reason) => {
+                self.notice = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         let peak_th = self.audio_peak_threshold_dbfs;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
-        self.running_label = format!("Scanning audio peaks (threshold {peak_th:.1} dBFS)…");
+        self.running_label = format!(
+            "Scanning audio peaks (threshold {peak_th:.1} dBFS){}…",
+            audio_target_suffix(&selector)
+        );
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -981,7 +1182,9 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_audio_peaks(&ffmpeg, &path, peak_th, cancel) })
+                .spawn(async move {
+                    analyze_audio_peaks_with_selector(&ffmpeg, &path, peak_th, &selector, cancel)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != run_gen {
@@ -1020,10 +1223,18 @@ impl AnalyticsView {
             return;
         };
 
+        let selector = match self.audio_selector(AudioSlot::Phase) {
+            Ok(sel) => sel,
+            Err(reason) => {
+                self.notice = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
-        self.running_label = "Measuring stereo phase correlation…".into();
+        self.running_label = format!("Measuring stereo phase correlation{}…", audio_target_suffix(&selector));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -1031,7 +1242,9 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_audio_phase(&ffmpeg, &path, 0.0, cancel) })
+                .spawn(async move {
+                    analyze_audio_phase_with_selector(&ffmpeg, &path, 0.0, &selector, cancel)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != run_gen {
@@ -1215,6 +1428,120 @@ impl AnalyticsView {
 
     /// Comparison summary, timing warnings and the "Additional Metrics" list shown under the
     /// quality results (Swift `AnalyticsResultsView` comparison + `missingMetricsSection`).
+    /// Swift's "Analyze" picker: a whole track, a mono pair, or six mono tracks as 5.1. Hidden
+    /// when the file has fewer than two audio streams (nothing to choose).
+    fn render_audio_target_picker(&self, slot: AudioSlot, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let streams: Vec<amc_core::AudioStream> = if self.custom_file_path.is_some() {
+            Vec::new()
+        } else {
+            self.selected_item().map(|i| i.audio_streams.clone()).unwrap_or_default()
+        };
+        if streams.len() < 2 {
+            return None;
+        }
+        let theme_muted = cx.theme().muted_foreground;
+        let picker = self.audio_picker(slot).clone();
+        let mono: Vec<usize> = (0..streams.len()).filter(|&i| streams[i].channels == Some(1)).collect();
+        let tracks: Vec<usize> = (0..streams.len())
+            .filter(|&i| !slot.stereo_only() || streams[i].channels == Some(2))
+            .collect();
+        let mut kinds = Vec::new();
+        if !tracks.is_empty() {
+            kinds.push(AudioTargetKind::Track);
+        }
+        if mono.len() >= 2 {
+            kinds.push(AudioTargetKind::MonoPair);
+        }
+        if mono.len() >= 6 && !slot.stereo_only() {
+            kinds.push(AudioTargetKind::Surround51);
+        }
+        let error = self.audio_selector(slot).err();
+        let sid = slot.id();
+
+        let kind_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(theme_muted).child("Analyze:"))
+            .children(kinds.into_iter().enumerate().map(|(k, kind)| {
+                let b = Button::new(SharedString::from(format!("an-{sid}-kind-{k}")))
+                    .xsmall()
+                    .label(kind.label());
+                let b = if picker.kind == kind { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_audio_picker(slot, |p| p.kind = kind);
+                    cx.notify();
+                }))
+            }));
+
+        let detail = if picker.kind == AudioTargetKind::Track {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .children(tracks.into_iter().map(|idx| {
+                    let b = Button::new(SharedString::from(format!("an-{sid}-track-{idx}")))
+                        .xsmall()
+                        .label(audio_track_label(idx, &streams[idx]));
+                    let b = if picker.track == idx { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_audio_picker(slot, |p| p.track = idx);
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(picker.kind.roles().iter().enumerate().map(|(role_idx, role)| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(96.0))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme_muted)
+                                .child(*role),
+                        )
+                        .children(mono.iter().copied().map(|idx| {
+                            let b = Button::new(SharedString::from(format!(
+                                "an-{sid}-role-{role_idx}-{idx}"
+                            )))
+                            .xsmall()
+                            .label(format!("A{}", idx + 1))
+                            .tooltip(audio_track_label(idx, &streams[idx]));
+                            let b = if picker.mono[role_idx] == idx { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_audio_picker(slot, |p| p.mono[role_idx] = idx);
+                                cx.notify();
+                            }))
+                        }))
+                }))
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(kind_row)
+                .child(detail)
+                .when_some(error, |el, reason| {
+                    el.child(div().text_xs().text_color(rgb(0xfbbf24)).child(reason))
+                })
+                .into_any_element(),
+        )
+    }
+
     /// "Averaging window" picker: Automatic plus the windows offered for the loaded duration.
     fn render_bitrate_window_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme_muted = cx.theme().muted_foreground;
@@ -2477,7 +2804,9 @@ impl Render for AnalyticsView {
                                                     .primary()
                                                     .small()
                                                     .disabled(
-                                                        self.is_running || active_path.is_none(),
+                                                        self.is_running
+                                                            || active_path.is_none()
+                                                            || self.audio_selector(AudioSlot::Silence).is_err(),
                                                     )
                                                     .label("Scan Silence")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2486,6 +2815,7 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
+                            .children(self.render_audio_target_picker(AudioSlot::Silence, cx))
                             // Threshold + min duration pills
                             .child(
                                 div()
@@ -3551,13 +3881,18 @@ impl Render for AnalyticsView {
                                                 Button::new("an-run-peak")
                                                     .primary()
                                                     .small()
-                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .disabled(
+                                                        self.is_running
+                                                            || active_path.is_none()
+                                                            || self.audio_selector(AudioSlot::Peaks).is_err(),
+                                                    )
                                                     .label("Scan Peaks")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.run_audio_peak_analysis(cx);
                                                     })),
                                             ),
                                     )
+                                    .children(self.render_audio_target_picker(AudioSlot::Peaks, cx))
                                     .child(
                                         div()
                                             .flex()
@@ -3730,13 +4065,18 @@ impl Render for AnalyticsView {
                                                 Button::new("an-run-phase")
                                                     .primary()
                                                     .small()
-                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .disabled(
+                                                        self.is_running
+                                                            || active_path.is_none()
+                                                            || self.audio_selector(AudioSlot::Phase).is_err(),
+                                                    )
                                                     .label("Measure Phase")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.run_audio_phase_analysis(cx);
                                                     })),
                                             ),
                                     )
+                                    .children(self.render_audio_target_picker(AudioSlot::Phase, cx))
                                     .when_some(self.audio_phase_result.clone(), |el, ph| {
                                         let bad = ph.out_of_phase_percent > 1.0;
                                         let phase_bars = downsample_phase_bars_timed(&ph.samples, 64);
@@ -4807,6 +5147,32 @@ fn downsample_phase_bars_timed(samples: &[(f64, f64)], max_bars: usize) -> Vec<(
         .collect()
 }
 
+/// " (A1 + A2)" for running labels, or nothing for the default audio stream.
+fn audio_target_suffix(selector: &LoudnessAudioSelector) -> String {
+    if matches!(selector, LoudnessAudioSelector::Default) {
+        String::new()
+    } else {
+        format!(" ({})", selector.short_label())
+    }
+}
+
+/// Picker label for an audio stream, e.g. "A2 · 2 ch · NOR · AAC".
+fn audio_track_label(index: usize, stream: &amc_core::AudioStream) -> String {
+    let mut parts = vec![format!("A{}", index + 1)];
+    if let Some(ch) = stream.channels {
+        parts.push(format!("{ch} ch"));
+    }
+    if let Some(lang) = stream.language.as_deref().filter(|l| !l.is_empty() && *l != "und") {
+        parts.push(lang.to_uppercase());
+    }
+    if let Some(title) = stream.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        parts.push(title.trim().to_string());
+    } else if let Some(codec) = stream.codec.as_deref() {
+        parts.push(codec.to_uppercase());
+    }
+    parts.join(" · ")
+}
+
 /// Window length label, e.g. "0.5 s" or "10 s" (Swift `BitrateAnalysisView.windowLabel`).
 fn bitrate_window_label(secs: f64) -> String {
     if (secs - secs.round()).abs() < 1e-9 {
@@ -4819,6 +5185,47 @@ fn bitrate_window_label(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn audio_target_defaults_follow_swift() {
+        // Phase picks the first stereo track.
+        let p = AudioTargetPicker::defaults(&[Some(1), Some(1), Some(2)], true);
+        assert_eq!(p.kind, AudioTargetKind::Track);
+        assert_eq!(p.selector(), LoudnessAudioSelector::StreamIndex(2));
+        // No stereo track: phase falls back to the first mono pair.
+        let p = AudioTargetPicker::defaults(&[Some(6), Some(1), Some(1)], true);
+        assert_eq!(p.selector(), LoudnessAudioSelector::MonoPair(1, 2));
+        // Silence and Peaks start on the first track; roles take mono tracks in order.
+        let channels = [Some(2), Some(1), Some(1), Some(1), Some(1), Some(1), Some(1)];
+        let mut p = AudioTargetPicker::defaults(&channels, false);
+        assert_eq!(p.selector(), LoudnessAudioSelector::StreamIndex(0));
+        p.kind = AudioTargetKind::Surround51;
+        assert_eq!(p.selector(), LoudnessAudioSelector::Surround51([1, 2, 3, 4, 5, 6]));
+        assert!(p.selector().is_valid_for(&channels));
+        // With fewer mono tracks than roles, the rest repeat the first (invalid until changed).
+        let p = AudioTargetPicker::defaults(&[Some(1), Some(1)], false);
+        assert_eq!(p.mono, [0, 1, 0, 0, 0, 0]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn audio_track_labels_are_compact() {
+        let stream = amc_core::AudioStream {
+            channels: Some(2),
+            language: Some("nor".into()),
+            codec: Some("aac".into()),
+            ..Default::default()
+        };
+        assert_eq!(audio_track_label(1, &stream), "A2 · 2 ch · NOR · AAC");
+        let titled = amc_core::AudioStream {
+            channels: Some(1),
+            language: Some("und".into()),
+            title: Some("Boom".into()),
+            ..Default::default()
+        };
+        assert_eq!(audio_track_label(0, &titled), "A1 · 1 ch · Boom");
+        assert_eq!(audio_target_suffix(&LoudnessAudioSelector::Default), "");
+        assert_eq!(audio_target_suffix(&LoudnessAudioSelector::StreamIndex(0)), " (A1)");
+    }
     use amc_core::AudioPeakSample;
 
     #[::core::prelude::v1::test]

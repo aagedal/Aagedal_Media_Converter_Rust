@@ -73,6 +73,52 @@ impl LoudnessAudioSelector {
             }
         }
     }
+
+    /// FFmpeg arguments that run `chain` on the selected audio. The default stream keeps the
+    /// plain `-af` path (FFmpeg's own audio stream choice); other targets use a filter graph.
+    fn audio_filter_args(&self, chain: &str) -> Vec<String> {
+        if matches!(self, Self::Default) {
+            return vec!["-af".into(), chain.to_string()];
+        }
+        let (prefix, label) = self.build_input_prefix();
+        vec![
+            "-filter_complex".into(),
+            format!("{prefix}{label}{chain}[aout]"),
+            "-map".into(),
+            "[aout]".into(),
+        ]
+    }
+
+    /// Whether the target exists for audio streams with these channel counts (audio-relative
+    /// order). Pairs and 5.1 groups need distinct mono streams, as in Swift
+    /// `LoudnessPresentation.isValid(for:)`.
+    pub fn is_valid_for(&self, channels: &[Option<u32>]) -> bool {
+        let is_mono = |i: &usize| channels.get(*i).copied().flatten() == Some(1);
+        let distinct = |ids: &[usize]| {
+            let mut sorted = ids.to_vec();
+            sorted.sort_unstable();
+            sorted.windows(2).all(|w| w[0] != w[1])
+        };
+        match self {
+            Self::Default => !channels.is_empty(),
+            Self::StreamIndex(i) => *i < channels.len(),
+            Self::MonoPair(a, b) => distinct(&[*a, *b]) && is_mono(a) && is_mono(b),
+            Self::Surround51(ids) => distinct(ids) && ids.iter().all(is_mono),
+        }
+    }
+
+    /// Short description, e.g. "A2", "A1 + A2" or "5.1 (A1, A2, A3, A4, A5, A6)" (1-based).
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Default => "Default audio".to_string(),
+            Self::StreamIndex(i) => format!("A{}", i + 1),
+            Self::MonoPair(a, b) => format!("A{} + A{}", a + 1, b + 1),
+            Self::Surround51(ids) => format!(
+                "5.1 ({})",
+                ids.iter().map(|i| format!("A{}", i + 1)).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
 }
 
 /// Checks whether the given FFmpeg binary supports a named filter (e.g. `libvmaf`, `loudnorm`),
@@ -289,9 +335,30 @@ pub fn detect_silence(
     min_duration_secs: f64,
     cancel: CancelFlag,
 ) -> Result<Vec<SilenceInterval>, AnalyticsError> {
+    detect_silence_with_selector(
+        ffmpeg_path,
+        input,
+        noise_db,
+        min_duration_secs,
+        &LoudnessAudioSelector::Default,
+        cancel,
+    )
+}
+
+/// Silence detection on a specific audio stream, mono pair, or 5.1 mono group
+/// (Swift `SilenceAnalysisView` "Analyze" picker). A multichannel target is silent only
+/// when every channel is.
+pub fn detect_silence_with_selector(
+    ffmpeg_path: &Path,
+    input: &Path,
+    noise_db: f64,
+    min_duration_secs: f64,
+    selector: &LoudnessAudioSelector,
+    cancel: CancelFlag,
+) -> Result<Vec<SilenceInterval>, AnalyticsError> {
     let noise_db = noise_db.clamp(-90.0, -5.0);
     let min_dur = min_duration_secs.clamp(0.05, 60.0);
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
         "-i".into(),
@@ -299,12 +366,11 @@ pub fn detect_silence(
         "-vn".into(),
         "-sn".into(),
         "-dn".into(),
-        "-af".into(),
-        format!("silencedetect=noise={noise_db:.1}dB:d={min_dur:.2}"),
-        "-f".into(),
-        "null".into(),
-        "-".into(),
     ];
+    args.extend(selector.audio_filter_args(&format!(
+        "silencedetect=noise={noise_db:.1}dB:d={min_dur:.2}"
+    )));
+    args.extend(["-f".into(), "null".into(), "-".into()]);
 
     let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?;
     Ok(parse_silencedetect_stderr(&stderr))
@@ -1178,7 +1244,25 @@ pub fn analyze_audio_peaks(
     clip_threshold_dbfs: f64,
     cancel: CancelFlag,
 ) -> Result<AudioPeakReport, AnalyticsError> {
-    let args: Vec<String> = vec![
+    analyze_audio_peaks_with_selector(
+        ffmpeg_path,
+        input,
+        clip_threshold_dbfs,
+        &LoudnessAudioSelector::Default,
+        cancel,
+    )
+}
+
+/// Peak & RMS analysis on a specific audio stream, mono pair, or 5.1 mono group
+/// (Swift `AudioPeakAnalysisView` "Analyze" picker).
+pub fn analyze_audio_peaks_with_selector(
+    ffmpeg_path: &Path,
+    input: &Path,
+    clip_threshold_dbfs: f64,
+    selector: &LoudnessAudioSelector,
+    cancel: CancelFlag,
+) -> Result<AudioPeakReport, AnalyticsError> {
+    let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
         "-i".into(),
@@ -1186,12 +1270,11 @@ pub fn analyze_audio_peaks(
         "-vn".into(),
         "-sn".into(),
         "-dn".into(),
-        "-af".into(),
-        "asetnsamples=n=12000,astats=metadata=1:reset=1,ametadata=print:file=-".into(),
-        "-f".into(),
-        "null".into(),
-        "-".into(),
     ];
+    args.extend(selector.audio_filter_args(
+        "asetnsamples=n=12000,astats=metadata=1:reset=1,ametadata=print:file=-",
+    ));
+    args.extend(["-f".into(), "null".into(), "-".into()]);
     let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel)?;
     parse_audio_peak_output(&stdout, clip_threshold_dbfs).ok_or(AnalyticsError::NoAudioPeakData)
 }
@@ -1204,7 +1287,25 @@ pub fn analyze_audio_phase(
     warn_threshold: f64,
     cancel: CancelFlag,
 ) -> Result<AudioPhaseReport, AnalyticsError> {
-    let args: Vec<String> = vec![
+    analyze_audio_phase_with_selector(
+        ffmpeg_path,
+        input,
+        warn_threshold,
+        &LoudnessAudioSelector::Default,
+        cancel,
+    )
+}
+
+/// Phase correlation on a specific stereo stream or a pair of mono streams
+/// (Swift `AudioPhaseAnalysisView` "Analyze" picker).
+pub fn analyze_audio_phase_with_selector(
+    ffmpeg_path: &Path,
+    input: &Path,
+    warn_threshold: f64,
+    selector: &LoudnessAudioSelector,
+    cancel: CancelFlag,
+) -> Result<AudioPhaseReport, AnalyticsError> {
+    let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
         "-i".into(),
@@ -1212,12 +1313,11 @@ pub fn analyze_audio_phase(
         "-vn".into(),
         "-sn".into(),
         "-dn".into(),
-        "-af".into(),
-        "asetnsamples=n=12000,aphasemeter=video=0,ametadata=print:file=-".into(),
-        "-f".into(),
-        "null".into(),
-        "-".into(),
     ];
+    args.extend(selector.audio_filter_args(
+        "asetnsamples=n=12000,aphasemeter=video=0,ametadata=print:file=-",
+    ));
+    args.extend(["-f".into(), "null".into(), "-".into()]);
     let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
     let mut report =
         parse_audio_phase_output(&stdout, warn_threshold).ok_or(AnalyticsError::NoAudioPhaseData)?;
@@ -1234,8 +1334,12 @@ pub fn analyze_audio_phase(
             "-sn".into(),
             "-dn".into(),
             "-filter_complex".into(),
-            "[0:a]asplit=2[st][mo];[st]volumedetect[o1];[mo]pan=mono|c0=0.5*c0+0.5*c1,volumedetect[o2]"
-                .into(),
+            {
+                let (sel_prefix, sel_label) = selector.build_input_prefix();
+                format!(
+                    "{sel_prefix}{sel_label}asplit=2[st][mo];[st]volumedetect[o1];[mo]pan=mono|c0=0.5*c0+0.5*c1,volumedetect[o2]"
+                )
+            },
             "-map".into(),
             "[o1]".into(),
             "-map".into(),
@@ -1548,6 +1652,88 @@ mod tests {
         assert!(g.ends_with("[vds][vrc]libvmaf=X"), "{g}");
 
         assert!(build_quality_filter_graph(&[], None, true).is_none());
+    }
+
+    #[test]
+    fn audio_selector_validates_tracks_and_builds_filter_args() {
+        let channels = [Some(2), Some(1), Some(1), None];
+        assert!(LoudnessAudioSelector::Default.is_valid_for(&channels));
+        assert!(!LoudnessAudioSelector::Default.is_valid_for(&[]));
+        assert!(LoudnessAudioSelector::StreamIndex(3).is_valid_for(&channels));
+        assert!(!LoudnessAudioSelector::StreamIndex(4).is_valid_for(&channels));
+        assert!(LoudnessAudioSelector::MonoPair(1, 2).is_valid_for(&channels));
+        assert!(!LoudnessAudioSelector::MonoPair(1, 1).is_valid_for(&channels), "distinct tracks");
+        assert!(!LoudnessAudioSelector::MonoPair(0, 1).is_valid_for(&channels), "stereo is not mono");
+        assert!(!LoudnessAudioSelector::Surround51([1, 2, 1, 2, 1, 2]).is_valid_for(&channels));
+        let six_mono = [Some(1); 6];
+        assert!(LoudnessAudioSelector::Surround51([0, 1, 2, 3, 4, 5]).is_valid_for(&six_mono));
+
+        assert_eq!(
+            LoudnessAudioSelector::Default.audio_filter_args("silencedetect"),
+            vec!["-af".to_string(), "silencedetect".to_string()]
+        );
+        assert_eq!(
+            LoudnessAudioSelector::StreamIndex(2).audio_filter_args("astats"),
+            vec!["-filter_complex", "[0:a:2]astats[aout]", "-map", "[aout]"]
+        );
+        assert_eq!(
+            LoudnessAudioSelector::MonoPair(0, 3).audio_filter_args("aphasemeter"),
+            vec![
+                "-filter_complex",
+                "[0:a:0][0:a:3]amerge=inputs=2[sel];[sel]aphasemeter[aout]",
+                "-map",
+                "[aout]"
+            ]
+        );
+        assert_eq!(LoudnessAudioSelector::MonoPair(0, 3).short_label(), "A1 + A4");
+    }
+
+    #[test]
+    fn audio_analyses_read_the_selected_track_or_pair() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("mono3.mov");
+        // A1: tone for 3 s; A2: silent; A3: the same tone as A1.
+        let ok = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "sine=f=440:d=3",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=3",
+                "-f", "lavfi", "-i", "sine=f=440:d=3",
+                "-map", "0", "-map", "1", "-map", "2", "-t", "3", "-c:a", "pcm_s16le",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+
+        let tone = detect_silence_with_selector(
+            &ffmpeg, &src, -50.0, 0.5, &LoudnessAudioSelector::StreamIndex(0), cancel.clone(),
+        )
+        .unwrap();
+        assert!(tone.is_empty(), "A1 has no silence: {tone:?}");
+        let silent = detect_silence_with_selector(
+            &ffmpeg, &src, -50.0, 0.5, &LoudnessAudioSelector::StreamIndex(1), cancel.clone(),
+        )
+        .unwrap();
+        assert!(!silent.is_empty(), "A2 is silent");
+
+        let peaks = analyze_audio_peaks_with_selector(
+            &ffmpeg, &src, -0.5, &LoudnessAudioSelector::StreamIndex(1), cancel.clone(),
+        );
+        assert!(peaks.map_or(true, |p| p.max_peak_dbfs < -80.0), "A2 peaks stay silent");
+
+        // Identical mono tracks as a pair are fully correlated.
+        let phase = analyze_audio_phase_with_selector(
+            &ffmpeg, &src, 0.0, &LoudnessAudioSelector::MonoPair(0, 2), cancel,
+        )
+        .unwrap();
+        assert!(phase.average_phase > 0.95, "identical pair correlates: {}", phase.average_phase);
     }
 
     #[test]

@@ -589,6 +589,7 @@ impl ConverterAppView {
                     .and_then(|v| v.frame_rate.as_ref())
                     .map(|f| f.as_f64()),
                 source_range: amc_core::QualitySourceRange::from_trim(i.trim.start, i.trim.end),
+                audio_streams: i.metadata.as_ref().map(|m| m.audio_streams.clone()).unwrap_or_default(),
             })
             .collect();
         let an_src_res = self.settings.analytics_comparison_use_source_res;
