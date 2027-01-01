@@ -444,6 +444,41 @@ pub struct AttachmentStream {
     pub size_bytes: Option<u64>,
 }
 
+/// Where a start timecode was read from (Swift `TimecodeSource`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TimecodeSource {
+    TmcdTrack,
+    QuicktimeUdta,
+    XmpDm,
+    XmpDmAlt,
+    MxfMaterialPackage,
+    MxfFilePackage,
+    SonyNrt,
+    RedR3d,
+}
+
+impl TimecodeSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TmcdTrack => "QuickTime Timecode Track",
+            Self::QuicktimeUdta => "QuickTime User Data",
+            Self::XmpDm => "XMP Start",
+            Self::XmpDmAlt => "XMP Alternate",
+            Self::MxfMaterialPackage => "MXF Material Package",
+            Self::MxfFilePackage => "MXF File Package",
+            Self::SonyNrt => "Sony NRT",
+            Self::RedR3d => "RED R3D",
+        }
+    }
+}
+
+/// One start timecode and the place it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimecodeEntry {
+    pub source: TimecodeSource,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MediaMetadata {
     pub duration: Option<f64>,
@@ -475,9 +510,214 @@ pub struct MediaMetadata {
     pub camera: Option<CameraMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<XmpData>,
+    /// Every start timecode found, one per source, in [`TimecodeSource`] order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timecodes: Vec<TimecodeEntry>,
+    /// MPEG-TS service names, with the provider in brackets when the SDT carries one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broadcast_services: Vec<String>,
+    /// Problems the prober reported while reading the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// File system creation time (seconds since 1970), the fallback for "Date Created".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_created_secs: Option<i64>,
+    /// File system modification time (seconds since 1970), the fallback for "Date Modified".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_modified_secs: Option<i64>,
+}
+
+/// `value` when it's an http(s) URL with a host (Swift `ContainerTextMetadata.webURL`).
+fn web_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!host.is_empty() && !value.contains(char::is_whitespace)).then(|| value.to_string())
+}
+
+/// Seconds since 1970 for an ISO 8601 date such as `2024-05-01T10:20:30.000000Z` or
+/// `2024-05-01 10:20:30+02:00`. A date without a zone is read as UTC.
+pub fn parse_iso8601_epoch(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    let digits = |s: &str| -> Option<i64> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
+    };
+    let year = digits(raw.get(0..4)?)?;
+    let month = digits(raw.get(5..7)?)?;
+    let day = digits(raw.get(8..10)?)?;
+    if raw.get(4..5)? != "-" || raw.get(7..8)? != "-" || !(1..=12).contains(&month) {
+        return None;
+    }
+    let (hour, minute, second, rest) = match raw.get(10..11) {
+        Some("T" | "t" | " ") => {
+            let hour = digits(raw.get(11..13)?)?;
+            let minute = digits(raw.get(14..16)?)?;
+            let (second, rest) = match raw.get(16..17) {
+                Some(":") => (digits(raw.get(17..19)?)?, raw.get(19..).unwrap_or("")),
+                _ => (0, raw.get(16..).unwrap_or("")),
+            };
+            (hour, minute, second, rest)
+        }
+        _ => (0, 0, 0, raw.get(10..).unwrap_or("")),
+    };
+    let rest = match rest.strip_prefix('.') {
+        Some(frac) => frac.trim_start_matches(|c: char| c.is_ascii_digit()),
+        None => rest,
+    }
+    .trim();
+    let offset = match rest.chars().next() {
+        None | Some('Z' | 'z') => 0,
+        Some(sign @ ('+' | '-')) => {
+            let zone: String = rest[1..].chars().filter(char::is_ascii_digit).collect();
+            let hours = digits(zone.get(0..2)?)?;
+            let minutes = zone.get(2..4).and_then(digits).unwrap_or(0);
+            let secs = hours * 3600 + minutes * 60;
+            if sign == '-' { -secs } else { secs }
+        }
+        Some(_) => return None,
+    };
+    // Howard Hinnant's days-from-civil algorithm.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// `YYYY-MM-DD HH:MM` for an ISO 8601 date: converted to local time when it names a zone,
+/// else shown as the camera's wall-clock time.
+fn display_iso8601_date(raw: &str) -> Option<String> {
+    let epoch = parse_iso8601_epoch(raw)?;
+    if crate::camera_card::iso8601_has_zone(raw) {
+        Some(format_local_date_time(epoch))
+    } else {
+        let (day, time) = crate::camera_card::civil_day_and_time(epoch);
+        Some(if raw.trim().len() > 10 { format!("{day} {time}") } else { day })
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` in the local time zone for seconds since 1970.
+pub fn format_local_date_time(epoch_secs: i64) -> String {
+    let local = epoch_secs + crate::local_time::local_utc_offset_at(epoch_secs);
+    let (day, time) = crate::camera_card::civil_day_and_time(local);
+    format!("{day} {time}")
 }
 
 impl MediaMetadata {
+    fn tag_ci(&self, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|key| {
+            self.tags
+                .iter()
+                .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+                .map(|(_, v)| v.trim().to_string())
+        })
+    }
+
+    /// Where the file was downloaded from: a PURL / source URL / webpage URL tag, or a
+    /// comment that is only a web link (Swift `ContainerTextMetadata.sourceURL`).
+    pub fn source_url(&self) -> Option<String> {
+        self.tag_ci(&["purl", "source_url", "webpage_url"])
+            .and_then(|v| web_url(&v))
+            .or_else(|| self.comment.as_deref().and_then(web_url))
+    }
+
+    /// Apple Live Photo pairing identifier.
+    pub fn live_photo_id(&self) -> Option<String> {
+        self.tag_ci(&["com.apple.quicktime.content.identifier"])
+    }
+
+    /// Container or camera creation date, else the file system's (Swift "Date Created").
+    pub fn date_created_display(&self) -> Option<String> {
+        self.tag_ci(&["creation_time", "com.apple.quicktime.creationdate", "date"])
+            .and_then(|v| display_iso8601_date(&v))
+            .or_else(|| {
+                self.camera
+                    .as_ref()
+                    .and_then(|c| c.creation_date.as_deref())
+                    .and_then(display_iso8601_date)
+            })
+            .or_else(|| {
+                self.xmp
+                    .as_ref()
+                    .and_then(|x| x.create_date.as_deref())
+                    .and_then(display_iso8601_date)
+            })
+            .or_else(|| self.file_created_secs.map(format_local_date_time))
+    }
+
+    /// Container modification date, else the file system's (Swift "Date Modified").
+    pub fn date_modified_display(&self) -> Option<String> {
+        self.tag_ci(&["modification_time"])
+            .and_then(|v| display_iso8601_date(&v))
+            .or_else(|| {
+                self.xmp
+                    .as_ref()
+                    .and_then(|x| x.modify_date.as_deref())
+                    .and_then(display_iso8601_date)
+            })
+            .or_else(|| self.file_modified_secs.map(format_local_date_time))
+    }
+
+    /// The first timecode by source, else the single probed timecode.
+    pub fn primary_timecode(&self) -> Option<String> {
+        self.timecodes
+            .first()
+            .map(|t| t.value.clone())
+            .or_else(|| self.timecode.clone())
+    }
+
+    /// Timecode rows: one per source when the files carry several, so disagreements stand
+    /// out, else a single "Timecode" row (Swift `MetadataTable` general section).
+    pub fn timecode_rows(files: &[&MediaMetadata]) -> Vec<(String, Vec<Option<String>>)> {
+        let max_sources = files.iter().map(|m| m.timecodes.len()).max().unwrap_or(0);
+        if max_sources <= 1 {
+            return vec![(
+                "Timecode".to_string(),
+                files.iter().map(|m| m.primary_timecode()).collect(),
+            )];
+        }
+        let mut sources: Vec<TimecodeSource> = Vec::new();
+        for entry in files.iter().flat_map(|m| m.timecodes.iter()) {
+            if !sources.contains(&entry.source) {
+                sources.push(entry.source);
+            }
+        }
+        sources
+            .into_iter()
+            .map(|source| {
+                let values = files
+                    .iter()
+                    .map(|m| {
+                        m.timecodes
+                            .iter()
+                            .find(|t| t.source == source)
+                            .map(|t| t.value.clone())
+                    })
+                    .collect();
+                (format!("Timecode ({})", source.label()), values)
+            })
+            .collect()
+    }
+
+    /// Adds `value` from `source` unless that source already has one; keeps source order.
+    pub fn add_timecode(&mut self, source: TimecodeSource, value: &str) {
+        let value = value.trim();
+        if value.is_empty() || self.timecodes.iter().any(|t| t.source == source) {
+            return;
+        }
+        self.timecodes.push(TimecodeEntry {
+            source,
+            value: value.to_string(),
+        });
+        self.timecodes.sort_by_key(|t| t.source);
+    }
+
     pub fn primary_video(&self) -> Option<&VideoStream> {
         self.video_streams.first()
     }
@@ -648,14 +888,16 @@ impl MediaMetadata {
                 .map(|m| m.bit_rate.map(format_bitrate).unwrap_or_else(|| dash.to_string()))
                 .collect(),
         );
-        push(
-            "General",
-            "Timecode",
-            files
-                .iter()
-                .map(|m| m.timecode.clone().unwrap_or_else(|| dash.to_string()))
-                .collect(),
-        );
+        for (label, values) in Self::timecode_rows(files) {
+            push(
+                "General",
+                &label,
+                values
+                    .into_iter()
+                    .map(|v| v.unwrap_or_else(|| dash.to_string()))
+                    .collect(),
+            );
+        }
         push(
             "General",
             "Title",
@@ -692,15 +934,26 @@ impl MediaMetadata {
         );
         push(
             "General",
-            "Creation Time",
+            "Source URL",
             files
                 .iter()
-                .map(|m| {
-                    get_tag(
-                        m,
-                        &["creation_time", "com.apple.quicktime.creationdate", "date"],
-                    )
-                })
+                .map(|m| m.source_url().unwrap_or_else(|| dash.to_string()))
+                .collect(),
+        );
+        push(
+            "General",
+            "Date Created",
+            files
+                .iter()
+                .map(|m| m.date_created_display().unwrap_or_else(|| dash.to_string()))
+                .collect(),
+        );
+        push(
+            "General",
+            "Date Modified",
+            files
+                .iter()
+                .map(|m| m.date_modified_display().unwrap_or_else(|| dash.to_string()))
                 .collect(),
         );
         push(
@@ -748,6 +1001,51 @@ impl MediaMetadata {
                 })
                 .collect(),
         );
+        push(
+            "General",
+            "Broadcast Service",
+            files
+                .iter()
+                .map(|m| {
+                    if m.broadcast_services.is_empty() {
+                        dash.to_string()
+                    } else {
+                        m.broadcast_services.join("\n")
+                    }
+                })
+                .collect(),
+        );
+        push(
+            "General",
+            "Live Photo ID",
+            files
+                .iter()
+                .map(|m| m.live_photo_id().unwrap_or_else(|| dash.to_string()))
+                .collect(),
+        );
+        // One row per distinct warning, labelled once (Swift `MetadataTable`).
+        let mut warnings: Vec<&str> = Vec::new();
+        for w in files.iter().flat_map(|m| m.warnings.iter()) {
+            if !warnings.contains(&w.as_str()) {
+                warnings.push(w);
+            }
+        }
+        for (i, warning) in warnings.into_iter().enumerate() {
+            push(
+                "General",
+                if i == 0 { "Warnings" } else { "" },
+                files
+                    .iter()
+                    .map(|m| {
+                        if m.warnings.iter().any(|w| w == warning) {
+                            warning.to_string()
+                        } else {
+                            dash.to_string()
+                        }
+                    })
+                    .collect(),
+            );
+        }
         push(
             "General",
             "C2PA Credentials",
@@ -1357,8 +1655,8 @@ impl MediaMetadata {
         push(
             "Container",
             "Timecode",
-            self.timecode.clone().unwrap_or_else(|| dash.clone()),
-            other.timecode.clone().unwrap_or_else(|| dash.clone()),
+            self.primary_timecode().unwrap_or_else(|| dash.clone()),
+            other.primary_timecode().unwrap_or_else(|| dash.clone()),
         );
         push(
             "Container",
@@ -1762,5 +2060,83 @@ mod tests {
         assert_eq!(value("Closed Captions").as_deref(), Some("Embedded (CEA-608/708)"));
         assert_eq!(value("Hearing Impaired (SDH)").as_deref(), Some("Yes"));
         assert_eq!(value("Language").as_deref(), Some("Norwegian (NOR)"));
+    }
+
+    #[test]
+    fn parses_iso8601_dates_with_and_without_zones() {
+        assert_eq!(parse_iso8601_epoch("2024-05-01T10:20:30.000000Z"), Some(1_714_558_830));
+        assert_eq!(parse_iso8601_epoch("2024-05-01T12:20:30+0200"), Some(1_714_558_830));
+        assert_eq!(parse_iso8601_epoch("2024-05-01 05:20:30-05:00"), Some(1_714_558_830));
+        assert_eq!(parse_iso8601_epoch("2024-05-01T10:20:30"), Some(1_714_558_830));
+        assert_eq!(parse_iso8601_epoch("2024-05-01"), Some(1_714_521_600));
+        assert_eq!(parse_iso8601_epoch("not a date"), None);
+        // A zone-less camera time is shown as written, not shifted.
+        assert_eq!(
+            display_iso8601_date("2024-05-01T10:20:30").as_deref(),
+            Some("2024-05-01 10:20")
+        );
+    }
+
+    #[test]
+    fn source_url_comes_from_url_tags_or_a_link_only_comment() {
+        let mut m = MediaMetadata::default();
+        assert_eq!(m.source_url(), None);
+        m.comment = Some("https://example.com/watch?v=1".into());
+        assert_eq!(m.source_url().as_deref(), Some("https://example.com/watch?v=1"));
+        m.comment = Some("Shot on location https://example.com".into());
+        assert_eq!(m.source_url(), None);
+        m.tags.insert("PURL".into(), "https://video.example/abc".into());
+        assert_eq!(m.source_url().as_deref(), Some("https://video.example/abc"));
+        m.tags.insert("com.apple.quicktime.content.identifier".into(), "ABC-123".into());
+        assert_eq!(m.live_photo_id().as_deref(), Some("ABC-123"));
+    }
+
+    #[test]
+    fn timecode_rows_split_by_source_only_when_a_file_has_several() {
+        let mut a = MediaMetadata::default();
+        a.add_timecode(TimecodeSource::MxfFilePackage, "10:00:00:00");
+        a.add_timecode(TimecodeSource::MxfMaterialPackage, "01:00:00:00");
+        // A second value from the same source is ignored.
+        a.add_timecode(TimecodeSource::MxfMaterialPackage, "02:00:00:00");
+        assert_eq!(a.timecodes[0].source, TimecodeSource::MxfMaterialPackage);
+        assert_eq!(a.primary_timecode().as_deref(), Some("01:00:00:00"));
+
+        let b = MediaMetadata {
+            timecode: Some("01:00:00:00".into()),
+            ..Default::default()
+        };
+        let rows = MediaMetadata::timecode_rows(&[&b]);
+        assert_eq!(rows, vec![("Timecode".into(), vec![Some("01:00:00:00".into())])]);
+
+        let rows = MediaMetadata::timecode_rows(&[&a, &b]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "Timecode (MXF Material Package)");
+        assert_eq!(rows[0].1, vec![Some("01:00:00:00".into()), None]);
+        assert_eq!(rows[1].0, "Timecode (MXF File Package)");
+    }
+
+    #[test]
+    fn comparison_table_lists_services_dates_and_each_warning() {
+        let a = MediaMetadata {
+            broadcast_services: vec!["NRK1 (NRK)".into()],
+            warnings: vec!["moov atom truncated".into(), "bad PPS".into()],
+            file_modified_secs: Some(1_714_558_830),
+            ..Default::default()
+        };
+        let b = MediaMetadata {
+            warnings: vec!["bad PPS".into()],
+            ..Default::default()
+        };
+        let rows = MediaMetadata::comparison_table(&[&a, &b]);
+        let row = |label: &str| rows.iter().find(|r| r.label == label);
+        assert_eq!(row("Broadcast Service").unwrap().values, vec!["NRK1 (NRK)", "—"]);
+        assert!(row("Date Modified").is_some());
+        let warnings: Vec<_> = rows
+            .iter()
+            .filter(|r| r.section == "General" && (r.label == "Warnings" || r.label.is_empty()))
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0].values, vec!["moov atom truncated", "—"]);
+        assert_eq!(warnings[1].values, vec!["bad PPS", "bad PPS"]);
     }
 }

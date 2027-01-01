@@ -1,6 +1,6 @@
 use amc_core::{
     AttachmentStream, AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo,
-    MediaMetadata, Ratio, SubtitleStream, VideoStream,
+    MediaMetadata, Ratio, SubtitleStream, TimecodeSource, VideoStream,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -28,7 +28,15 @@ struct FfprobeOutput {
     streams: Vec<FfprobeStream>,
     #[serde(default)]
     chapters: Vec<FfprobeChapter>,
+    #[serde(default)]
+    programs: Vec<FfprobeProgram>,
     format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeProgram {
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +134,7 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
             "-show_format",
             "-show_streams",
             "-show_chapters",
+            "-show_programs",
             "-i",
         ])
         .arg(safe_arg.as_ref())
@@ -140,15 +149,63 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
     }
 
     let mut meta = parse_ffprobe_json(&output.stdout)?;
+    meta.warnings = probe_warnings(&String::from_utf8_lossy(&output.stderr));
     enrich_with_native_metadata(&mut meta, input);
     Ok(meta)
+}
+
+/// Distinct problems ffprobe printed while reading a file it could still probe.
+fn probe_warnings(stderr: &str) -> Vec<String> {
+    const MAX_WARNINGS: usize = 10;
+    let mut warnings: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        // Drop the `[mov,mp4,… @ 0x…] ` context prefix FFmpeg puts on demuxer messages.
+        let line = match line.trim().strip_prefix('[') {
+            Some(rest) => rest.split_once("] ").map_or(line.trim(), |(_, msg)| msg),
+            None => line.trim(),
+        }
+        .trim();
+        if line.is_empty() || warnings.iter().any(|w| w == line) {
+            continue;
+        }
+        if warnings.len() == MAX_WARNINGS {
+            break;
+        }
+        warnings.push(line.to_string());
+    }
+    warnings
+}
+
+/// File system creation and modification times, in seconds since 1970.
+fn file_times(path: &Path) -> (Option<i64>, Option<i64>) {
+    let Ok(md) = std::fs::metadata(path) else {
+        return (None, None);
+    };
+    let secs = |t: std::io::Result<std::time::SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+    };
+    (secs(md.created()), secs(md.modified()))
 }
 
 /// Enriches a `MediaMetadata` struct with pure-Rust native container, C2PA, XMP, EXIF,
 /// and Sony NRT camera metadata parsed in-process via `amc-metadata`.
 pub fn enrich_with_native_metadata(meta: &mut MediaMetadata, input: &Path) {
+    (meta.file_created_secs, meta.file_modified_secs) = file_times(input);
     if let Ok(native) = amc_metadata::probe_path(input) {
         meta.native_format = native.format.map(|f| f.display_name().to_string());
+        let is_quicktime = matches!(
+            native.format,
+            Some(amc_metadata::MediaFormat::Video(
+                amc_metadata::VideoFormat::Mp4
+                    | amc_metadata::VideoFormat::Mov
+                    | amc_metadata::VideoFormat::M4v
+            ))
+        );
+        if is_quicktime && let Some(tc) = native.start_timecode.as_deref() {
+            meta.add_timecode(TimecodeSource::TmcdTrack, tc);
+        }
 
         if let Some(c2pa) = native.c2pa {
             if !c2pa.manifests.is_empty() {
@@ -166,6 +223,11 @@ pub fn enrich_with_native_metadata(meta: &mut MediaMetadata, input: &Path) {
         if let Some(cam) = native.camera {
             if meta.timecode.is_none() {
                 meta.timecode = cam.start_timecode.clone();
+            }
+            if let Some(tc) = cam.start_timecode.as_deref()
+                && cam.make.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("sony"))
+            {
+                meta.add_timecode(TimecodeSource::SonyNrt, tc);
             }
             meta.camera = Some(cam);
         }
@@ -188,6 +250,12 @@ pub fn enrich_with_native_metadata(meta: &mut MediaMetadata, input: &Path) {
         }
 
         if let Some(xmp) = native.xmp {
+            if let Some(tc) = xmp.start_timecode.as_deref() {
+                meta.add_timecode(TimecodeSource::XmpDm, tc);
+            }
+            if let Some(tc) = xmp.alt_timecode.as_deref() {
+                meta.add_timecode(TimecodeSource::XmpDmAlt, tc);
+            }
             if meta.title.is_none() {
                 meta.title = xmp.title.clone();
             }
@@ -436,7 +504,49 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 
 pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
     let raw: FfprobeOutput = serde_json::from_slice(bytes)?;
-    let mut meta = MediaMetadata::default();
+    let broadcast_services = raw
+        .programs
+        .iter()
+        .filter_map(|p| {
+            let service = tag_ci(&p.tags, "service_name").filter(|s| !s.trim().is_empty())?;
+            Some(match tag_ci(&p.tags, "service_provider").filter(|s| !s.trim().is_empty()) {
+                Some(provider) => format!("{service} ({provider})"),
+                None => service,
+            })
+        })
+        .collect();
+    let mut meta = MediaMetadata {
+        broadcast_services,
+        ..Default::default()
+    };
+    let format_name = raw
+        .format
+        .as_ref()
+        .and_then(|f| f.format_name.clone())
+        .unwrap_or_default();
+    let stream_timecode = raw
+        .streams
+        .iter()
+        .find_map(|st| tag_ci(&st.tags, "timecode").filter(|t| !t.trim().is_empty()));
+    let format_timecode = raw
+        .format
+        .as_ref()
+        .and_then(|f| tag_ci(&f.tags, "timecode"))
+        .filter(|t| !t.trim().is_empty());
+    if format_name.split(',').any(|n| n == "mxf") {
+        // FFmpeg puts the Material Package timecode on the format and File (source) Package
+        // timecodes on the streams.
+        if let Some(tc) = format_timecode.as_deref() {
+            meta.add_timecode(TimecodeSource::MxfMaterialPackage, tc);
+        }
+        if let Some(tc) = stream_timecode.as_deref() {
+            meta.add_timecode(TimecodeSource::MxfFilePackage, tc);
+        }
+    } else if format_name.split(',').any(|n| n == "mov")
+        && let Some(tc) = stream_timecode.as_deref()
+    {
+        meta.add_timecode(TimecodeSource::TmcdTrack, tc);
+    }
 
     if let Some(fmt) = raw.format {
         meta.format_name = fmt.format_name;
@@ -948,5 +1058,50 @@ mod tests {
         assert_eq!(meta.attachments.len(), 2);
         assert_eq!(meta.attachments[0].index, Some(0));
         assert_eq!(meta.attachments[1].index, Some(1));
+    }
+
+    #[test]
+    fn ffprobe_json_yields_mxf_timecode_sources_and_ts_services() {
+        let mxf = br#"{
+            "format": { "format_name": "mxf", "tags": { "timecode": "01:00:00:00" } },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "mpeg2video",
+                  "tags": { "timecode": "10:00:00:00" } }
+            ]
+        }"#;
+        let meta = parse_ffprobe_json(mxf).unwrap();
+        let sources: Vec<_> = meta.timecodes.iter().map(|t| (t.source, t.value.as_str())).collect();
+        assert_eq!(
+            sources,
+            vec![
+                (TimecodeSource::MxfMaterialPackage, "01:00:00:00"),
+                (TimecodeSource::MxfFilePackage, "10:00:00:00"),
+            ]
+        );
+
+        let ts = br#"{
+            "format": { "format_name": "mpegts" },
+            "programs": [
+                { "program_id": 1, "tags": { "service_name": "NRK1", "service_provider": "NRK" } },
+                { "program_id": 2, "tags": { "service_name": "Radio" } },
+                { "program_id": 3, "tags": {} }
+            ],
+            "streams": []
+        }"#;
+        let meta = parse_ffprobe_json(ts).unwrap();
+        assert_eq!(meta.broadcast_services, vec!["NRK1 (NRK)", "Radio"]);
+        assert!(meta.timecodes.is_empty());
+    }
+
+    #[test]
+    fn probe_warnings_strip_context_and_repeat_once() {
+        let stderr = "[h264 @ 0x55d] non-existing PPS 0 referenced\n\
+                      [h264 @ 0x56e] non-existing PPS 0 referenced\n\
+                      \n\
+                      Truncated file\n";
+        assert_eq!(
+            probe_warnings(stderr),
+            vec!["non-existing PPS 0 referenced", "Truncated file"]
+        );
     }
 }

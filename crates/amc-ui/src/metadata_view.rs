@@ -1027,6 +1027,7 @@ fn render_single_metadata(
     let mut sections: Vec<AnyElement> = Vec::new();
 
     // 1. Container & C2PA
+    let timecode_rows = MediaMetadata::timecode_rows(&[meta]);
     let mut container_rows = vec![("File", name.to_string())];
     if let Some(f) = &meta.format_long_name {
         container_rows.push(("Format", f.clone()));
@@ -1045,8 +1046,28 @@ fn render_single_metadata(
     if let Some(br) = meta.bit_rate {
         container_rows.push(("Overall Bitrate", format_bitrate(br)));
     }
-    if let Some(tc) = &meta.timecode {
-        container_rows.push(("Timecode", tc.clone()));
+    if let Some(url) = meta.source_url() {
+        container_rows.push(("Source URL", url));
+    }
+    if let Some(created) = meta.date_created_display() {
+        container_rows.push(("Date Created", created));
+    }
+    if let Some(modified) = meta.date_modified_display() {
+        container_rows.push(("Date Modified", modified));
+    }
+    for (label, values) in &timecode_rows {
+        if let Some(Some(tc)) = values.first() {
+            container_rows.push((label.as_str(), tc.clone()));
+        }
+    }
+    if !meta.broadcast_services.is_empty() {
+        container_rows.push(("Broadcast Service", meta.broadcast_services.join("\n")));
+    }
+    if let Some(id) = meta.live_photo_id() {
+        container_rows.push(("Live Photo ID", id));
+    }
+    if !meta.warnings.is_empty() {
+        container_rows.push(("Warnings", meta.warnings.join("\n")));
     }
     container_rows.push(("C2PA Content Credentials", meta.c2pa.label()));
 
