@@ -662,6 +662,9 @@ pub struct MpvPreviewView {
     loudness_active: bool,
     last_ffmpeg_path: Option<PathBuf>,
     has_alpha: bool,
+    /// False for audio-only media: black viewport, no crop tool, no still capture (Swift
+    /// `item.hasVideoStream`).
+    has_video: bool,
     is_stream_copy: bool,
     capturing_screenshot: bool,
     is_image_sequence: bool,
@@ -807,6 +810,7 @@ impl MpvPreviewView {
             loudness_active: false,
             last_ffmpeg_path: None,
             has_alpha: false,
+            has_video: true,
             is_stream_copy: false,
             capturing_screenshot: false,
             is_image_sequence: false,
@@ -1262,6 +1266,15 @@ impl MpvPreviewView {
         cx.notify();
     }
 
+    /// Marks the next loaded clip as video or audio-only. Call before [`Self::load_item_at`].
+    pub fn set_has_video(&mut self, has_video: bool, cx: &mut Context<Self>) {
+        self.has_video = has_video;
+        if !has_video {
+            self.crop_editing = false;
+        }
+        cx.notify();
+    }
+
     pub fn current_position_secs(&self) -> f64 {
         self.state.position.max(0.0)
     }
@@ -1409,7 +1422,11 @@ impl MpvPreviewView {
         if let Some(ffmpeg) = ffmpeg_path {
             let clip_path = path.to_path_buf();
             let ff_strip = ffmpeg.clone();
+            let has_video = self.has_video;
             cx.spawn(async move |this, cx| {
+                if !has_video {
+                    return;
+                }
                 let strip = cx
                     .background_executor()
                     .spawn(async move {
@@ -2196,7 +2213,15 @@ impl MpvPreviewView {
         let resolved = self
             .shortcuts
             .resolve(ShortcutScope::Preview, key, primary, alt, shift)
-            .filter(|cmd| !is_crop_tool_command(*cmd) || self.crop_editing);
+            .filter(|cmd| !is_crop_tool_command(*cmd) || self.crop_editing)
+            // Audio-only clips have no crop tool or still capture (Swift hides and disables them).
+            .filter(|cmd| {
+                self.has_video
+                    || !matches!(
+                        cmd,
+                        ShortcutCommand::PreviewToggleCropMode | ShortcutCommand::PreviewScreenshot
+                    )
+            });
         // Shift+←/→ step 10 frames (a Rust addition kept from earlier releases).
         if resolved.is_none() && shift && !primary && !alt {
             let nk = amc_core::normalize_key(key);
@@ -2599,6 +2624,9 @@ impl MpvPreviewView {
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.has_video {
+            return None;
+        }
         // While editing, an uncropped frame shows a full-frame box whose handles start a crop.
         let full_frame = CropRect::full_frame();
         let crop = match self.crop.as_ref() {
@@ -2972,7 +3000,7 @@ impl Render for MpvPreviewView {
 
         let has_crop = self.crop.as_ref().is_some_and(|c| !c.is_full_frame());
         // Swift shows the crop controls only while the crop tool is open.
-        let show_crop_panel = self.crop_editing;
+        let show_crop_panel = self.crop_editing && self.has_video;
         if show_crop_panel {
             self.sync_crop_inputs(window, cx);
         }
@@ -3379,6 +3407,7 @@ impl Render for MpvPreviewView {
                                     .is_some_and(|e| e.eq_ignore_ascii_case("ivf"));
                                 #[cfg(target_os = "macos")]
                                 let hide_metal = self.loaded_file.is_none()
+                                    || !self.has_video
                                     || self.init_error.is_some()
                                     || self.capturing_screenshot
                                     || self.native_layer_suppressed
@@ -3451,7 +3480,7 @@ impl Render for MpvPreviewView {
                                 .absolute()
                                 .inset_0()
                             })
-                            .when(self.has_alpha && self.current_frame.is_some(), |el| {
+                            .when(self.has_alpha && self.has_video && self.current_frame.is_some(), |el| {
                                 el.child(
                                     img(alpha_checkerboard_image())
                                         .absolute()
@@ -3460,8 +3489,12 @@ impl Render for MpvPreviewView {
                                         .object_fit(ObjectFit::Cover),
                                 )
                             })
-                            .when_some(self.current_frame.clone(), |el, frame| {
+                            .when_some(self.current_frame.clone().filter(|_| self.has_video), |el, frame| {
                                 el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                            })
+                            // Audio-only clips play over a black viewport (Swift `playbackBackground`).
+                            .when(!self.has_video && self.loaded_file.is_some(), |el| {
+                                el.child(div().absolute().inset_0().bg(rgb(0x000000)))
                             })
                             .when(self.capturing_screenshot, |el| {
                                 el.child(
@@ -3490,7 +3523,7 @@ impl Render for MpvPreviewView {
                             .when(
                                 self.init_error.is_some()
                                     || self.loaded_file.is_none()
-                                    || (!self.native_metal && self.current_frame.is_none())
+                                    || (!self.native_metal && self.has_video && self.current_frame.is_none())
                                     || self
                                         .loaded_file
                                         .as_ref()
@@ -4548,7 +4581,7 @@ impl Render for MpvPreviewView {
                             .items_center()
                             .flex_wrap()
                             .gap_1p5()
-                            .child(
+                            .when(self.has_video, |el| el.child(
                                 div()
                                     .id("mpv-crop-toggle")
                                     .w(px(28.0))
@@ -4597,7 +4630,7 @@ impl Render for MpvPreviewView {
                                             rgb(0xd4d4d8)
                                         },
                                     )),
-                            )
+                            ))
                             .child(
                                 div()
                                     .id("mpv-mute")
@@ -4688,9 +4721,17 @@ impl Render for MpvPreviewView {
                                     icon_btn(
                                         "mpv-snapshot",
                                         self.capturing_screenshot,
-                                        format!("Capture full-resolution still frame ({})", key_hint(ShortcutCommand::PreviewScreenshot)).into(),
+                                        if self.has_video {
+                                            format!("Capture full-resolution still frame ({})", key_hint(ShortcutCommand::PreviewScreenshot)).into()
+                                        } else {
+                                            "Screenshot capture is unavailable for audio-only clips".into()
+                                        },
                                     )
+                                    .when(!self.has_video, |b| b.opacity(0.4).cursor_default())
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.has_video {
+                                            return;
+                                        }
                                         let ts = this.state.position.max(0.0);
                                         this.capturing_screenshot = true;
                                         cx.emit(MpvPreviewEvent::TakeScreenshot {

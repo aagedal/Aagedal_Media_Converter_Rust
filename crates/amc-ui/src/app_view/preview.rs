@@ -62,6 +62,8 @@ impl ConverterAppView {
             let eff_preset = item.effective_preset(self.selected_preset);
             let is_stream_copy = eff_preset == ExportPreset::StreamCopy;
             let is_img_seq = item.image_sequence.is_some();
+            // Unprobed items count as video until metadata says otherwise.
+            let has_video = is_img_seq || item.metadata.as_ref().is_none_or(|m| m.has_video());
             let seq_fps = item
                 .image_sequence
                 .as_ref()
@@ -168,6 +170,7 @@ impl ConverterAppView {
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
                 preview.set_audio_track_channels(audio_track_channels, cx);
                 preview.set_track_labels(audio_labels, sub_labels, cx);
+                preview.set_has_video(has_video, cx);
                 preview.load_item_at(
                     id,
                     &path,
@@ -251,6 +254,8 @@ impl ConverterAppView {
             .and_then(|m| m.duration)
             .or_else(|| item.image_sequence.as_ref().map(|s| s.estimated_duration()));
         let seq_fs = item.image_sequence.clone();
+        let has_video_fs =
+            seq_fs.is_some() || item.metadata.as_ref().is_none_or(|m| m.has_video());
         let fps = fps.or_else(|| seq_fs.as_ref().map(|s| s.effective_fps()));
         let trim = item.trim.clone();
         let crop_fs = item.crop.clone();
@@ -411,6 +416,8 @@ impl ConverterAppView {
                     .and_then(|m| m.primary_video())
                     .and_then(|v| v.bit_depth)
                     .unwrap_or(8) as u8,
+                has_video: q.image_sequence.is_some()
+                    || q.metadata.as_ref().is_none_or(|m| m.has_video()),
             })
             .collect();
         let playlist_idx_fs = playlist_fs
@@ -544,6 +551,7 @@ impl ConverterAppView {
                     audio_tracks,
                     sub_tracks,
                 )
+                .with_has_video(has_video_fs)
                 .with_track_labels(audio_track_labels, subtitle_track_labels)
                 .with_audio_track_channels(audio_track_channels_fs, cx)
                 .with_initial_position(handoff_pos_secs);

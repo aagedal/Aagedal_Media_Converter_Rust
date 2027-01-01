@@ -20,7 +20,7 @@ use amc_media::{
     probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -59,6 +59,8 @@ pub struct FullscreenPlaylistItem {
     pub subtitle_track_labels: Vec<String>,
     pub has_alpha: bool,
     pub bit_depth: u8,
+    /// False for audio-only media (black viewport, no still capture).
+    pub has_video: bool,
 }
 
 pub struct FullscreenPlayerView {
@@ -84,6 +86,7 @@ pub struct FullscreenPlayerView {
     adjustments: Option<MediaAdjustments>,
     bit_depth: u8,
     has_alpha: bool,
+    has_video: bool,
     audio_track_count: usize,
     audio_track_labels: Vec<String>,
     audio_track_channels: Vec<u32>,
@@ -236,6 +239,7 @@ impl FullscreenPlayerView {
             adjustments: None,
             bit_depth: 8,
             has_alpha: false,
+            has_video: true,
             audio_track_count: 0,
             audio_track_labels: Vec::new(),
             audio_track_channels: Vec::new(),
@@ -1279,7 +1283,18 @@ impl FullscreenPlayerView {
         cx.notify();
     }
 
+    /// Marks the opening clip as video or audio-only (playlist entries carry their own flag).
+    pub fn with_has_video(mut self, has_video: bool) -> Self {
+        self.has_video = has_video;
+        self
+    }
+
     fn take_screenshot(&mut self, cx: &mut Context<Self>) {
+        if !self.has_video {
+            self.notice = Some("Screenshot capture is unavailable for audio-only clips".into());
+            cx.notify();
+            return;
+        }
         let Some(ffmpeg) = self.ffmpeg_path.clone() else {
             self.notice = Some("ffmpeg unavailable for frame capture.".into());
             cx.notify();
@@ -1408,6 +1423,7 @@ impl FullscreenPlayerView {
         self.subtitle_track_count = entry.subtitle_track_count;
         self.subtitle_track_labels = entry.subtitle_track_labels;
         self.has_alpha = entry.has_alpha;
+        self.has_video = entry.has_video;
         self.bit_depth = entry.bit_depth;
         self.open_track_menu = None;
         self.selected_audio_track = None;
@@ -1869,7 +1885,7 @@ impl Render for FullscreenPlayerView {
                         #[cfg(target_os = "macos")]
                         let pending_scrub_paint = self.pending_scrub.clone();
                         #[cfg(target_os = "macos")]
-                        let hide_metal = self.init_error.is_some();
+                        let hide_metal = self.init_error.is_some() || !self.has_video;
                         canvas(
                             move |bounds, window, _| {
                                 canvas_bounds_ref.set(bounds);
@@ -1894,7 +1910,7 @@ impl Render for FullscreenPlayerView {
                         .absolute()
                         .inset_0()
                     })
-                    .when(self.has_alpha && self.current_frame.is_some(), |el| {
+                    .when(self.has_alpha && self.has_video && self.current_frame.is_some(), |el| {
                         if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
                             el.child(
                                 img(alpha_checkerboard_image())
@@ -1915,11 +1931,17 @@ impl Render for FullscreenPlayerView {
                             )
                         }
                     })
-                    .when_some(self.current_frame.clone(), |el, frame| {
+                    .when_some(self.current_frame.clone().filter(|_| self.has_video), |el, frame| {
                         el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                     })
+                    // Audio-only clips play over a black viewport (Swift `videoContent`).
+                    .when(!self.has_video, |el| {
+                        el.child(div().absolute().inset_0().bg(rgb(0x000000)))
+                    })
                     // Active crop bounding-box preview overlay aligned to exact video picture rect
-                    .when_some(self.crop.clone().filter(|c| !c.is_full_frame()), |el, c| {
+                    .when_some(
+                        self.crop.clone().filter(|c| self.has_video && !c.is_full_frame()),
+                        |el, c| {
                         let x64 = c.x.clamp(0.0, 0.99);
                         let y64 = c.y.clamp(0.0, 0.99);
                         let max_w = (1.0 - x64).max(0.0);
@@ -1953,10 +1975,11 @@ impl Render for FullscreenPlayerView {
                                     .rounded(px(2.0)),
                             )
                         }
-                    })
+                    },
+                    )
                     .when(
                         self.init_error.is_some()
-                            || (!self.native_metal && self.current_frame.is_none()),
+                            || (!self.native_metal && self.has_video && self.current_frame.is_none()),
                         |el| {
                         if let Some(err) = self.init_error.clone() {
                             el.child(
@@ -2334,7 +2357,13 @@ impl Render for FullscreenPlayerView {
                                 Button::new("fs-snapshot")
                                     .outline()
                                     .xsmall()
-                                    .label("Snapshot [S]")
+                                    .label(format!(
+                                        "Snapshot [{}]",
+                                        self.shortcuts
+                                            .binding_for(ShortcutCommand::FullscreenScreenshot)
+                                            .display_label()
+                                    ))
+                                    .disabled(!self.has_video)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.take_screenshot(cx);
                                     })),
