@@ -1502,6 +1502,7 @@ impl ConverterAppView {
             preset
         };
         let locked = amc_core::merge::group_timeline_locked(grp);
+        let merges_clips = grp.concat_enabled;
         let app = cx.entity().downgrade();
         let lock_probe: crate::merge_view::GroupLockProbe = std::rc::Rc::new(move |cx: &App| {
             app.upgrade().is_some_and(|app| {
@@ -1528,6 +1529,7 @@ impl ConverterAppView {
                 cx,
             );
             mv.set_group_lock_probe(locked, Some(lock_probe), cx);
+            mv.set_merges_clips(merges_clips, cx);
             mv.focus_view(window, cx);
         });
         self.active_page = ActivePage::Merge;

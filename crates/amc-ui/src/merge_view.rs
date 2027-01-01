@@ -225,6 +225,9 @@ pub struct MergeView {
     group_lock_probe: Option<GroupLockProbe>,
     /// Last probe result, refreshed on render. Timeline edits and Save are blocked while true.
     group_locked: bool,
+    /// False while editing a group whose clips are each saved as their own file: readouts
+    /// describe the selected clip, markers can't be added and the merge export panel hides.
+    merges_clips: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -344,6 +347,7 @@ impl MergeView {
             conformance_dialog_ref_idx: 0,
             group_lock_probe: None,
             group_locked: false,
+            merges_clips: true,
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -463,6 +467,7 @@ impl MergeView {
         self.editing_group_id = None;
         self.group_lock_probe = None;
         self.group_locked = false;
+        self.merges_clips = true;
         self.history.clear();
         self.markers.clear();
         self.range_in = None;
@@ -746,6 +751,13 @@ impl MergeView {
         self.notice = Some(format!(
             "\"{group_name}\" is encoding. Save to Group is available when it finishes."
         ));
+        cx.notify();
+    }
+
+    /// Switches between a merged sequence (default) and a group whose clips are each saved
+    /// as their own file (Swift `StitchingEditorView.mergesClips`).
+    pub fn set_merges_clips(&mut self, merges: bool, cx: &mut Context<Self>) {
+        self.merges_clips = merges;
         cx.notify();
     }
 
@@ -1422,7 +1434,8 @@ impl MergeView {
         if self.reject_locked_edit(cx) {
             return;
         }
-        if self.clips.is_empty() {
+        // Only merged files carry markers (Swift ignores M when each clip is its own file).
+        if self.clips.is_empty() || !self.merges_clips {
             return;
         }
         let frame_tol = (0.5 / self.sequence_fps().max(1.0)).max(0.015);
@@ -2167,6 +2180,28 @@ impl Render for MergeView {
                 Some(src_tc.to_string())
             }
         });
+        // Each clip saved as its own file: the readout is the clip under the playhead, its
+        // output timecode (a clip starts at its trimmed in-point's timecode) and its length.
+        let per_clip_readout = (!self.merges_clips)
+            .then_some(active_loc.as_ref())
+            .flatten()
+            .and_then(|loc| {
+                let clip = self.clips.get(loc.clip_index)?;
+                let fps = clip.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(seq_fps);
+                let local = (self.playhead - loc.clip_offset).max(0.0);
+                let length = self
+                    .timecode_mode
+                    .format_position(clip.effective_duration(), fps);
+                Some(match clip.start_timecode.as_deref().and_then(|tc| {
+                    amc_core::offset_timecode_by_seconds(tc, loc.source_time, fps)
+                }) {
+                    Some(tc) => format!("Output TC {tc} / {length}"),
+                    None => format!(
+                        "Relative TC {} / {length}",
+                        self.timecode_mode.format_position(local, fps)
+                    ),
+                })
+            });
         let bounds_cell = self.timeline_bounds.clone();
         let bounds_for_click = self.timeline_bounds.clone();
         let timeline_min_width = (760.0 * self.timeline_zoom).max(760.0);
@@ -2209,7 +2244,7 @@ impl Render for MergeView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Timeline & Merge Editor"),
                                     )
-                                    .when(clip_count >= 2, |el| {
+                                    .when(clip_count >= 2 && self.merges_clips, |el| {
                                         let (bg, fg, label) = match &compat {
                                             MergeCompatibility::Compatible => (
                                                 rgba(0x16a34a33),
@@ -2247,11 +2282,17 @@ impl Render for MergeView {
                                 div()
                                     .text_xs()
                                     .text_color(theme_muted)
-                                    .child(format!(
-                                        "{clip_count} clip(s)  ·  Timeline: {}  ·  Export: {}",
-                                        format_duration(StitchingTimeline::total_duration(&self.clips)),
-                                        format_duration(total_dur)
-                                    )),
+                                    .child(if self.merges_clips {
+                                        format!(
+                                            "{clip_count} clip(s)  ·  Timeline: {}  ·  Export: {}",
+                                            format_duration(StitchingTimeline::total_duration(&self.clips)),
+                                            format_duration(total_dur)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{clip_count} clip(s)  ·  Each clip is saved as its own file; the timeline edits each clip's trim."
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -2349,7 +2390,7 @@ impl Render for MergeView {
             .when_some(
                 match (&compat, self.mode) {
                     (MergeCompatibility::Incompatible { reasons }, MergeMode::StreamCopy)
-                        if clip_count >= 2 =>
+                        if clip_count >= 2 && self.merges_clips =>
                     {
                         Some(reasons.join(" · "))
                     }
@@ -2590,14 +2631,18 @@ impl Render for MergeView {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x93c5fd))
-                                                .tooltip(design::tooltip(
-                                                    "Click or press T to cycle Timecode / Elapsed / Frames",
-                                                ))
+                                                .tooltip(design::tooltip(if self.merges_clips {
+                                                    "Click or press T to cycle Timecode / Elapsed / Frames"
+                                                } else {
+                                                    "Each clip is saved as its own file. The time is the selected clip’s output timecode, and the value after / is that clip’s length."
+                                                }))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.timecode_mode = this.timecode_mode.next();
                                                     cx.notify();
                                                 }))
-                                                .child(if let Some(ref otc) = output_start_tc {
+                                                .child(if let Some(readout) = per_clip_readout.clone() {
+                                                    readout
+                                                } else if let Some(ref otc) = output_start_tc {
                                                     format!(
                                                         "{formatted_playhead} / {formatted_total}  ·  Out TC {otc}"
                                                     )
@@ -2853,19 +2898,22 @@ impl Render for MergeView {
                                                         })),
                                                 )
                                             })
-                                            .child(
-                                                Button::new("tl-marker")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .disabled(self.clips.is_empty())
-                                                    .label("⚑ Marker (M)")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.add_or_edit_marker_at_playhead(
-                                                            Some(window),
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
+                                            .when(self.merges_clips, |el| {
+                                                el.child(
+                                                    Button::new("tl-marker")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(self.clips.is_empty())
+                                                        .label("⚑ Marker (M)")
+                                                        .tooltip("Add a marker at the playhead (M). Click a timeline marker to edit its note.")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.add_or_edit_marker_at_playhead(
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            })
                                             .child(
                                                 Button::new("tl-undo")
                                                     .ghost()
@@ -2921,7 +2969,7 @@ impl Render for MergeView {
                                                                 this.snap_playhead_to_keyframe(cx);
                                                             })),
                                                     )
-                                                    .when(self.export_stitch_markers, |el| {
+                                                    .when(self.export_stitch_markers && self.merges_clips, |el| {
                                                         el.child(
                                                             div()
                                                                 .px_1p5()
@@ -3835,8 +3883,8 @@ impl Render for MergeView {
                                     }),
                             ),
                     )
-                    // ── MERGE / EXPORT SETTINGS PANEL ─────────────────────────
-                    .child(
+                    // ── MERGE / EXPORT SETTINGS PANEL (merges only; hidden when each clip is its own file)
+                    .when(self.merges_clips, |el| el.child(
                         div()
                             .w_full()
                             .p_4()
@@ -4186,7 +4234,7 @@ impl Render for MergeView {
                                         ),
                                 )
                             }),
-                    )
+                    ))
                     // ── CLIP ORDER LIST ───────────────────────────────────────
                     .child(
                         div()
