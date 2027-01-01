@@ -367,6 +367,11 @@ impl ConverterAppView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                let cleanup_error = report.errors.first().map(|first| {
+                    format!("Cleanup finished with {} error(s): {first}", report.errors.len())
+                });
+                view.settings_view
+                    .update(cx, |sv, cx| sv.finish_output_cleanup(cleanup_error, cx));
                 if !report.errors.is_empty() {
                     view.status_notice = Some(format!(
                         "Output cleanup finished with {} error(s): {}",

@@ -9,8 +9,6 @@ impl SettingsView {
         let auto = self.settings.watch_folder_auto_convert;
         let sub = self.settings.watch_folder_include_subfolders;
         let ret_days = self.settings.watch_folder_ledger_retention_days;
-        let cleanup_on = self.settings.output_cleanup_enabled;
-        let cleanup_days = self.settings.output_cleanup_days;
         let folder_str = self
             .settings
             .watch_folder_path
@@ -414,102 +412,11 @@ impl SettingsView {
             cx,
         );
 
-        let cleanup_card = self.section_box(
-            "Output Folder Cleanup",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child({
-                            let b = Button::new("sw-clean-en").xsmall().label(if cleanup_on {
-                                "Auto-Clean Old Outputs: On"
-                            } else {
-                                "Auto-Clean Old Outputs: Off"
-                            });
-                            let b = if cleanup_on { b.primary() } else { b.outline() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.output_cleanup_enabled =
-                                    !this.settings.output_cleanup_enabled;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child(
-                            Button::new("sw-clean-now")
-                                .outline()
-                                .xsmall()
-                                .label(if self.confirm_cleanup_outputs {
-                                    "Click Again to Delete Old Outputs"
-                                } else {
-                                    "Clean Old Outputs Now"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.confirm_cleanup_outputs {
-                                        this.confirm_cleanup_outputs = true;
-                                        cx.notify();
-                                        return;
-                                    }
-                                    this.confirm_cleanup_outputs = false;
-                                    cx.emit(SettingsEvent::CleanupOutputs);
-                                    cx.notify();
-                                })),
-                        )
-                        .when(self.confirm_cleanup_outputs, |el| {
-                            el.child(
-                                Button::new("sw-clean-cancel")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_cleanup_outputs = false;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
-                .child(self.pill_row(
-                    "Remove Outputs Older Than",
-                    [7u32, 14, 30, 90]
-                        .into_iter()
-                        .map(|days| {
-                            let b = Button::new(SharedString::from(format!("sw-cdays-{days}")))
-                                .xsmall()
-                                .label(format!("{days} days"));
-                            let b = if cleanup_days == days {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.output_cleanup_days = days;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("Queued inputs and outputs are strictly protected and never removed during cleanup."),
-                )
-                .into_any_element(),
-            cx,
-        );
-
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(watch_card)
-            .child(cleanup_card)
             .into_any_element()
     }
 

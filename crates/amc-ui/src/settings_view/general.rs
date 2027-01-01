@@ -76,6 +76,14 @@ impl SettingsView {
         let use_sub = dest.use_subfolder;
         let sub_mode = dest.subfolder_mode;
         let overwrite = self.settings.overwrite_existing;
+        let cleanup_on = self.settings.output_cleanup_enabled;
+        let cleanup_days = self.settings.output_cleanup_days;
+        // Swift offers 1/3/7/14/31 days; keep an older stored value (e.g. 30 or 90) selectable.
+        let mut cleanup_day_options = vec![1u32, 3, 7, 14, 31];
+        if !cleanup_day_options.contains(&cleanup_days) {
+            cleanup_day_options.push(cleanup_days);
+            cleanup_day_options.sort_unstable();
+        }
         let output_location_card = self.section_box(
             "Output Location",
             div()
@@ -237,6 +245,108 @@ impl SettingsView {
                                 }),
                         ),
                 )
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-auto-clean",
+                    "Automatically delete old encodes",
+                    Some(
+                        "Only completed files created by this app are moved to Trash; older, unmarked files and anything in the queue are kept. Cleanup only applies to the default output folder.",
+                    ),
+                    cleanup_on,
+                    Box::new(|this, cx| {
+                        this.settings.output_cleanup_enabled = !this.settings.output_cleanup_enabled;
+                        this.commit(cx);
+                        if this.settings.output_cleanup_enabled {
+                            this.request_output_cleanup(cx);
+                        }
+                    }),
+                    cx,
+                ))
+                .when(cleanup_on, |el| {
+                    el.child(self.pill_row(
+                        "Delete files older than:",
+                        cleanup_day_options
+                            .into_iter()
+                            .map(|days| {
+                                let b = Button::new(SharedString::from(format!("s-cdays-{days}")))
+                                    .xsmall()
+                                    .label(if days == 1 {
+                                        "1 day".to_string()
+                                    } else {
+                                        format!("{days} days")
+                                    });
+                                let b = if cleanup_days == days { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.output_cleanup_days = days;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ))
+                    .when_some(self.output_cleanup_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(div().text_xs().text_color(rgb(0xf87171)).child(err))
+                                .child(
+                                    Button::new("s-clean-retry")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Retry Cleanup")
+                                        .disabled(self.output_cleanup_running)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_output_cleanup(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("s-clean-now")
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(self.output_cleanup_running)
+                                    .label(if self.output_cleanup_running {
+                                        "Cleaning Up…"
+                                    } else if self.confirm_cleanup_outputs {
+                                        "Click Again to Delete Old Outputs"
+                                    } else {
+                                        "Clean Old Outputs Now"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.confirm_cleanup_outputs {
+                                            this.confirm_cleanup_outputs = true;
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.confirm_cleanup_outputs = false;
+                                        this.request_output_cleanup(cx);
+                                    })),
+                            )
+                            .when(self.confirm_cleanup_outputs, |el| {
+                                el.child(
+                                    Button::new("s-clean-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_cleanup_outputs = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                })
                 .into_any_element(),
             cx,
         );
