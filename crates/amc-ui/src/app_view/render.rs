@@ -629,6 +629,11 @@ impl Render for ConverterAppView {
 
         let multi_select_active = self.selected_item_ids.len() >= 2;
         let eff_proc = self.settings.effective_filename_processing();
+        let date_tag_shortcut = self
+            .settings
+            .shortcuts
+            .binding_for(ShortcutCommand::ToggleDateTag)
+            .display_label();
         let cards: Vec<AnyElement> = if on_queue_page {
             self.items
                 .iter()
@@ -1064,6 +1069,7 @@ impl Render for ConverterAppView {
                     self.settings.overwrite_existing,
                     self.settings.compact_queue_view,
                     self.settings.show_date_tag_button,
+                    &date_tag_shortcut,
                     self.settings.show_comment_field,
                     (merge_clips_state.is_available() && is_merge_eligible(item))
                         .then_some(merge_clips_active),
