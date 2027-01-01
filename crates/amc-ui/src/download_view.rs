@@ -430,6 +430,27 @@ impl DownloadView {
         Ok(())
     }
 
+    /// Announces persisted scheduled downloads again so they return to the queue as rows
+    /// after a relaunch (Swift `restoreScheduledDownloads`).
+    pub fn restore_scheduled_placeholders(&mut self, cx: &mut Context<Self>) {
+        for item in &self.scheduled.items {
+            cx.emit(DownloadEvent::Scheduled {
+                job_id: item.id,
+                url: item.url.clone(),
+                title: item.url.clone(),
+                scheduled_at_utc: item.scheduled_at_utc,
+                thumbnail_url: None,
+                requested_section: item.options.section.clone(),
+                audio_only: matches!(
+                    item.quality,
+                    YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+                ),
+                auto_encode: item.options.auto_encode,
+                auto_upload: item.options.auto_upload,
+            });
+        }
+    }
+
     pub fn recent_history_entries(&self) -> &[amc_core::DownloadHistoryEntry] {
         &self.history.entries
     }

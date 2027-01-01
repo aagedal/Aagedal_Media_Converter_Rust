@@ -14,6 +14,9 @@ impl ConverterAppView {
         self.url_overlay.auto_upload = self.settings.ytdlp_auto_upload;
         self.url_overlay.pasted_from_clipboard = false;
         self.url_overlay.schedule_delay_secs = None;
+        self.url_overlay
+            .schedule_time
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         self.url_overlay.inspect = None;
         self.url_overlay.inspecting = false;
         self.url_overlay.thumbnail = None;
@@ -189,7 +192,16 @@ impl ConverterAppView {
         let auto_enqueue = true;
         let auto_encode = self.url_overlay.auto_encode;
         let auto_upload = self.url_overlay.auto_upload;
-        let sched_delay = self.url_overlay.schedule_delay_secs;
+        // A typed HH:MM start wins over the relative presets (Swift schedules at a date).
+        let sched_delay = match self.url_overlay_scheduled_start(cx) {
+            Ok(Some((delay, _))) => Some(delay),
+            Ok(None) => self.url_overlay.schedule_delay_secs,
+            Err(err) => {
+                self.url_overlay.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
         let hint_title = self
             .url_overlay.inspect
             .as_ref()
@@ -287,6 +299,20 @@ impl ConverterAppView {
             .collect();
         let active_dl = self.download_view.read(cx).active_count();
         let has_tool = self.binaries.yt_dlp.is_some() || self.binaries.yt_dlp_rs.is_some();
+        let typed_start = self.url_overlay_scheduled_start(cx);
+        let has_typed_start = matches!(typed_start, Ok(Some(_)));
+        let typed_start_label = match typed_start {
+            Ok(Some((_, start))) => Some(format!(
+                "Starts {}",
+                amc_core::format_wall_clock_with_day(
+                    start,
+                    now_utc_secs(),
+                    crate::capture_view::local_utc_offset_secs(),
+                )
+            )),
+            Ok(None) => None,
+            Err(_) => Some("Use HH:MM".to_string()),
+        };
 
         div()
             .id("url-input-overlay-backdrop")
@@ -953,19 +979,35 @@ impl ConverterAppView {
                                         ]
                                         .into_iter()
                                         .map(|(delay, lbl)| {
-                                            let active = self.url_overlay.schedule_delay_secs == delay;
+                                            let active = !has_typed_start
+                                                && self.url_overlay.schedule_delay_secs == delay;
                                             let b = Button::new(SharedString::from(format!(
                                                 "url-ov-sched-{lbl}"
                                             )))
                                             .xsmall()
                                             .label(lbl);
                                             let b = if active { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                            b.on_click(cx.listener(move |this, _, window, cx| {
                                                 this.url_overlay.schedule_delay_secs = delay;
+                                                this.url_overlay.schedule_time.update(cx, |inp, cx| {
+                                                    inp.set_value(String::new(), window, cx)
+                                                });
                                                 cx.notify();
                                             }))
                                         }),
-                                    ),
+                                    )
+                                    // Or an absolute start time (Swift schedule date picker).
+                                    .child(div().text_xs().text_color(muted).child("at"))
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .child(Input::new(&self.url_overlay.schedule_time).xsmall()),
+                                    )
+                                    .when_some(typed_start_label.clone(), |el, label| {
+                                        el.child(
+                                            div().text_xs().text_color(rgb(0x93c5fd)).child(label),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1001,7 +1043,9 @@ impl ConverterAppView {
                                             .primary()
                                             .small()
                                             .disabled(!has_tool)
-                                            .label(if self.url_overlay.schedule_delay_secs.is_some() {
+                                            .label(if self.url_overlay.schedule_delay_secs.is_some()
+                                                || has_typed_start
+                                            {
                                                 "Schedule"
                                             } else {
                                                 "Download"
@@ -1183,6 +1227,23 @@ impl ConverterAppView {
                             ),
                     ),
             )
+    }
+
+    /// Delay and absolute start for the overlay's typed "HH:MM" start (the next time that
+    /// clock time comes round), `Ok(None)` when the field is empty.
+    fn url_overlay_scheduled_start(&self, cx: &App) -> Result<Option<(u64, u64)>, String> {
+        let raw = self.url_overlay.schedule_time.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let now = now_utc_secs();
+        amc_core::parse_wall_clock_hhmm_to_delay_secs(
+            &raw,
+            now,
+            crate::capture_view::local_utc_offset_secs(),
+        )
+        .map(|delay| Some((delay, now + delay)))
+        .ok_or_else(|| "Enter the start as a 24-hour time, like 14:30.".to_string())
     }
 
     /// Stop / retry / redownload / auto-encode actions from a downloading queue row

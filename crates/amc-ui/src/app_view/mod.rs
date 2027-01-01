@@ -300,6 +300,8 @@ pub(super) struct UrlOverlayState {
     pub(super) input: Entity<InputState>,
     pub(super) clip_start: Entity<InputState>,
     pub(super) clip_end: Entity<InputState>,
+    /// Wall-clock "HH:MM" start for a scheduled download (Swift schedule date picker).
+    pub(super) schedule_time: Entity<InputState>,
 }
 
 /// Grouped selection and inline-edit state for the Audio & Subtitle Routing sheets.

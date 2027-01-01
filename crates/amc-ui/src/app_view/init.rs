@@ -211,6 +211,8 @@ impl ConverterAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Start (e.g. 1:30)"));
         let url_overlay_clip_end =
             cx.new(|cx| InputState::new(window, cx).placeholder("End (e.g. 4:10)"));
+        let url_overlay_schedule_time =
+            cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
         let pkg_title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Title shown on server / player"));
         let pkg_annotation_input =
@@ -254,6 +256,22 @@ impl ConverterAppView {
                     cx.notify();
                 }
             });
+        let url_schedule_time_sub = cx.subscribe_in(
+            &url_overlay_schedule_time,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    // A typed start time replaces the relative presets.
+                    if !state.read(cx).value().trim().is_empty() {
+                        this.url_overlay.schedule_delay_secs = None;
+                    }
+                    this.url_overlay.error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.submit_url_overlay(window, cx),
+                _ => {}
+            },
+        );
         let meta_search_sub =
             cx.subscribe_in(&metadata_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1138,6 +1156,11 @@ impl ConverterAppView {
                     auto_encode,
                     auto_upload,
                 } => {
+                    if this.items.iter().any(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        return;
+                    }
                     let dl_state = QueueDownloadState {
                         job_id: *job_id,
                         url: url.clone(),
@@ -1874,6 +1897,7 @@ impl ConverterAppView {
                 input: url_overlay_input,
                 clip_start: url_overlay_clip_start,
                 clip_end: url_overlay_clip_end,
+                schedule_time: url_overlay_schedule_time,
             },
             dcp_draft_kind: init_dcp_kind,
             imf_draft_kind: init_imf_kind,
@@ -1973,10 +1997,15 @@ impl ConverterAppView {
                 url_overlay_sub,
                 url_clip_start_sub,
                 url_clip_end_sub,
+                url_schedule_time_sub,
             ],
         };
 
         view.start_watch_folder_loop(cx);
+        // Scheduled downloads return to the queue after a relaunch (Swift
+        // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
+        view.download_view
+            .update(cx, |dv, cx| dv.restore_scheduled_placeholders(cx));
         if view.settings.output_cleanup_enabled {
             view.run_output_folder_cleanup(cx);
         }
