@@ -4,12 +4,13 @@ use crate::macos_metal::{LayerPlacement, MacMetalVideoHost};
 use crate::mpv_preview::{
     PendingScrubState, TimecodeDisplayMode, TimelineDragMode, alpha_checkerboard_image,
     mpv_bgra_frame_to_render_image, png_bytes_to_render_image, render_audio_meter,
+    trim_drag_update,
 };
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, CropRect, KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB,
     MarkerExportFormat, MediaAdjustments, MergeTransition, PlaybackLoudnessSnapshot,
     PlayerTimecodeDisplayMode, QueueItemId, ScreenshotSettings, ShortcutCommand, ShortcutMap,
-    ShortcutScope, TimelineMarker, TrimPlan, export_timeline_markers, format_duration,
+    ShortcutScope, TimelineMarker, TrimEditor, TrimPlan, export_timeline_markers, format_duration,
     format_timecode, parse_timecode_jump,
 };
 use amc_media::{
@@ -76,6 +77,8 @@ pub struct FullscreenPlayerView {
     screenshot_settings: ScreenshotSettings,
     title: String,
     source_fps: f64,
+    /// Video frame rate for the trim grid; `None` for audio-only or unknown-rate media.
+    trim_fps: Option<f64>,
     source_dimensions: Option<(u32, u32)>,
     crop: Option<CropRect>,
     adjustments: Option<MediaAdjustments>,
@@ -153,7 +156,8 @@ impl FullscreenPlayerView {
             .and_then(|n| n.to_str())
             .unwrap_or("Player")
             .to_string();
-        let source_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(25.0);
+        let trim_fps = fps.filter(|f| f.is_finite() && *f > 0.0);
+        let source_fps = trim_fps.unwrap_or(25.0);
 
         #[cfg(target_os = "macos")]
         let (metal_host, player_res) = {
@@ -226,6 +230,7 @@ impl FullscreenPlayerView {
             screenshot_settings: ScreenshotSettings::default(),
             title,
             source_fps,
+            trim_fps,
             source_dimensions: None,
             crop: None,
             adjustments: None,
@@ -950,66 +955,21 @@ impl FullscreenPlayerView {
             pending.dragging = true;
         }
         let target = rel_frac.clamp(0.0, 1.0) * dur;
-        match self.timeline_drag {
-            TimelineDragMode::None => {}
-            TimelineDragMode::Scrub => {
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
-            TimelineDragMode::TrimIn => {
-                let eff_out = self.trim.end.unwrap_or(dur);
-                let new_in = target.clamp(0.0, (eff_out - 0.1).max(0.0));
-                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.last_drag_target = Some(new_in);
-                self.queue_seek(new_in, false, cx);
-            }
-            TimelineDragMode::TrimOut => {
-                let eff_in = self.trim.start.unwrap_or(0.0);
-                let new_out = target.clamp((eff_in + 0.1).min(dur), dur);
-                self.trim.end = if new_out >= dur - 0.02 {
-                    None
-                } else {
-                    Some(new_out)
-                };
-                self.last_drag_target = Some(new_out);
-                self.queue_seek(new_out, false, cx);
-            }
-            TimelineDragMode::PaintRange { anchor_secs } => {
-                let (lo, hi) = if target >= anchor_secs {
-                    (anchor_secs, target.max((anchor_secs + 0.1).min(dur)))
-                } else {
-                    (target.min((anchor_secs - 0.1).max(0.0)), anchor_secs)
-                };
-                self.trim.start = if lo <= 0.02 { None } else { Some(lo) };
-                self.trim.end = if hi >= dur - 0.02 { None } else { Some(hi) };
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
-            TimelineDragMode::SlideWindow {
-                anchor_secs,
-                orig_start,
-                orig_end,
-            } => {
-                let min_span = 0.1_f64.min(dur);
-                let span = (orig_end - orig_start).clamp(min_span, dur);
-                let new_start = (orig_start + (target - anchor_secs)).clamp(0.0, (dur - span).max(0.0));
-                let new_end = (new_start + span).min(dur);
-                self.trim.start = if new_start <= 0.02 { None } else { Some(new_start) };
-                self.trim.end = if new_end >= dur - 0.02 { None } else { Some(new_end) };
-                self.last_drag_target = Some(new_start);
-                self.queue_seek(new_start, false, cx);
-            }
-            TimelineDragMode::SymmetricTrim { center_secs } => {
-                let max_half = center_secs.min(dur - center_secs).max(0.05);
-                let half = (target - center_secs).abs().clamp(0.05, max_half);
-                let new_in = (center_secs - half).clamp(0.0, dur);
-                let new_out = (center_secs + half).clamp((new_in + 0.1).min(dur), dur);
-                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.trim.end = if new_out >= dur - 0.02 { None } else { Some(new_out) };
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
+        if let Some((trim, seek)) =
+            trim_drag_update(self.timeline_drag, target, &self.trim, &self.trim_editor())
+        {
+            self.trim = trim;
+            self.last_drag_target = Some(seek);
+            self.queue_seek(seek, false, cx);
+        } else if self.timeline_drag == TimelineDragMode::Scrub {
+            self.last_drag_target = Some(target);
+            self.queue_seek(target, false, cx);
         }
+    }
+
+    /// Frame-grid trim rules for the current item (a 0.01 s grid for audio-only media).
+    fn trim_editor(&self) -> TrimEditor {
+        TrimEditor::with_frame_rate(self.state.duration.max(0.0), self.trim_fps)
     }
 
     fn finish_timeline_drag(&mut self, cx: &mut Context<Self>) {
@@ -1043,30 +1003,15 @@ impl FullscreenPlayerView {
     }
 
     fn set_trim_in(&mut self, cx: &mut Context<Self>) {
-        let pos = self.state.position.max(0.0);
-        let mut next = self.trim.clone();
-        next.start = if pos <= 0.02 { None } else { Some(pos) };
-        if let (Some(s), Some(e)) = (next.start, next.end)
-            && e <= s + 0.05
-        {
-            next.end = None;
-        }
-        self.apply_trim(next, cx);
+        let editor = self.trim_editor();
+        let (start, end) = editor.setting_in(editor.snap(self.state.position), self.trim.end);
+        self.apply_trim(TrimPlan { start, end }, cx);
     }
 
     fn set_trim_out(&mut self, cx: &mut Context<Self>) {
-        let pos = self.state.position.max(0.0);
-        if pos <= 0.05 {
-            return;
-        }
-        let mut next = self.trim.clone();
-        next.end = Some(pos);
-        if let (Some(s), Some(e)) = (next.start, next.end)
-            && s >= e - 0.05
-        {
-            next.start = None;
-        }
-        self.apply_trim(next, cx);
+        let editor = self.trim_editor();
+        let (start, end) = editor.setting_out(editor.snap(self.state.position), self.trim.start);
+        self.apply_trim(TrimPlan { start, end }, cx);
     }
 
     fn clear_trim(&mut self, cx: &mut Context<Self>) {
@@ -1147,6 +1092,7 @@ impl FullscreenPlayerView {
         start_secs: Option<f64>,
     ) -> Self {
         self.source_fps = fps.clamp(1.0, 240.0);
+        self.trim_fps = Some(self.source_fps);
         self.path = mf_url.clone();
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
@@ -1449,10 +1395,8 @@ impl FullscreenPlayerView {
             .and_then(|n| n.to_str())
             .unwrap_or("Player")
             .to_string();
-        self.source_fps = entry
-            .fps
-            .filter(|f| f.is_finite() && *f > 0.0)
-            .unwrap_or(25.0);
+        self.trim_fps = entry.fps.filter(|f| f.is_finite() && *f > 0.0);
+        self.source_fps = self.trim_fps.unwrap_or(25.0);
         self.source_dimensions = entry.source_dimensions;
         self.source_timecode = entry.source_timecode;
         self.crop = entry.crop;
@@ -2503,7 +2447,7 @@ impl Render for FullscreenPlayerView {
                                         {
                                             this.precision_scrub_anchor = None;
                                             this.timeline_drag = TimelineDragMode::PaintRange {
-                                                anchor_secs: anchor,
+                                                anchor_secs: this.trim_editor().snap(anchor),
                                             };
                                             this.update_timeline_drag(frac, cx);
                                         } else if dur > 0.0
@@ -2669,14 +2613,15 @@ impl Render for FullscreenPlayerView {
                                                 this.focus_handle.focus(window, cx);
                                                 cx.stop_propagation();
                                                 if ev.modifiers.alt {
-                                                    let cur_in = this.trim.start.unwrap_or(0.0);
-                                                    let cur_out = this
-                                                        .trim
-                                                        .end
-                                                        .unwrap_or(this.state.duration.max(0.1));
+                                                    let dur = this.state.duration.max(0.0);
                                                     this.timeline_drag =
                                                         TimelineDragMode::SymmetricTrim {
-                                                            center_secs: (cur_in + cur_out) * 0.5,
+                                                            orig_start: this
+                                                                .trim
+                                                                .start
+                                                                .unwrap_or(0.0),
+                                                            orig_end: this.trim.end.unwrap_or(dur),
+                                                            from_start: true,
                                                         };
                                                 } else {
                                                     this.timeline_drag = TimelineDragMode::TrimIn;
@@ -2717,14 +2662,15 @@ impl Render for FullscreenPlayerView {
                                                 this.focus_handle.focus(window, cx);
                                                 cx.stop_propagation();
                                                 if ev.modifiers.alt {
-                                                    let cur_in = this.trim.start.unwrap_or(0.0);
-                                                    let cur_out = this
-                                                        .trim
-                                                        .end
-                                                        .unwrap_or(this.state.duration.max(0.1));
+                                                    let dur = this.state.duration.max(0.0);
                                                     this.timeline_drag =
                                                         TimelineDragMode::SymmetricTrim {
-                                                            center_secs: (cur_in + cur_out) * 0.5,
+                                                            orig_start: this
+                                                                .trim
+                                                                .start
+                                                                .unwrap_or(0.0),
+                                                            orig_end: this.trim.end.unwrap_or(dur),
+                                                            from_start: false,
                                                         };
                                                 } else {
                                                     this.timeline_drag = TimelineDragMode::TrimOut;

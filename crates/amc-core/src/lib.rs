@@ -37,6 +37,7 @@ pub mod subtitle_ocr;
 pub mod subtitle_routing;
 pub mod subtitles;
 pub mod transcription;
+pub mod trim_editor;
 pub mod upload;
 pub mod waveform_render;
 pub mod ytdlp_router;
@@ -254,6 +255,7 @@ pub use subtitle_ocr::{
     SubtitleOcrParseError, cleanup_ocr_text, is_non_text_tesseract_model, parse_pgs_sup,
     parse_vobsub_idx_sub, tesseract_language_display_name,
 };
+pub use trim_editor::TrimEditor;
 pub use waveform_render::{
     BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState,
     render_simulated_waveform_preview_rgba, render_waveform_frame,

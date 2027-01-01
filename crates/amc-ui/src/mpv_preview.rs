@@ -7,7 +7,7 @@ use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
     KeyframeIndex, MAX_METER_CHANNELS, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot,
     QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan,
-    CropEditor, CropHandle, crop_output_size,
+    CropEditor, CropHandle, TrimEditor, crop_output_size,
     db_to_meter_fraction, format_duration, format_timecode, meter_channel_labels,
     offset_timecode_by_seconds, parse_timecode_jump,
 };
@@ -83,8 +83,67 @@ pub(crate) enum TimelineDragMode {
         orig_start: f64,
         orig_end: f64,
     },
-    /// Alt/Option+drag on either trim handle symmetrically scales In & Out around `center_secs`.
-    SymmetricTrim { center_secs: f64 },
+    /// Alt/Option+drag on either trim handle grows or shrinks In and Out evenly around the
+    /// range's center, starting from `orig_start..orig_end`.
+    SymmetricTrim {
+        orig_start: f64,
+        orig_end: f64,
+        from_start: bool,
+    },
+}
+
+/// Trim and seek position for a timeline drag at `target` seconds, through the shared frame-grid
+/// rules (Swift `TrimTimelineView` gestures with `TrimEditor`). `None` for drags that only scrub.
+pub(crate) fn trim_drag_update(
+    mode: TimelineDragMode,
+    target: f64,
+    trim: &TrimPlan,
+    editor: &TrimEditor,
+) -> Option<(TrimPlan, f64)> {
+    let current = (trim.start, trim.end);
+    let (range, seek) = match mode {
+        TimelineDragMode::None | TimelineDragMode::Scrub => return None,
+        TimelineDragMode::TrimIn => {
+            let start = editor.start(target, trim.end.unwrap_or(editor.duration()));
+            (editor.setting_in(start, trim.end), start)
+        }
+        TimelineDragMode::TrimOut => {
+            let end = editor.end(target, trim.start.unwrap_or(0.0));
+            (editor.setting_out(end, trim.start), end)
+        }
+        TimelineDragMode::PaintRange { anchor_secs } => {
+            let (start, end) = editor.select_range(anchor_secs, target);
+            (editor.setting_range(start, end, current), editor.snap(target))
+        }
+        TimelineDragMode::SlideWindow {
+            anchor_secs,
+            orig_start,
+            orig_end,
+        } => {
+            let (start, end) = editor.slid(orig_start, orig_end, target - anchor_secs);
+            (editor.setting_range(start, end, current), target)
+        }
+        TimelineDragMode::SymmetricTrim {
+            orig_start,
+            orig_end,
+            from_start,
+        } => {
+            let growth = if from_start {
+                orig_start - target
+            } else {
+                target - orig_end
+            };
+            let (start, end) = editor.symmetric(orig_start, orig_end, growth);
+            // Show the frame under the dragged handle.
+            let seek = if from_start { start } else { end };
+            (editor.setting_range(start, end, current), seek)
+        }
+    };
+    let next = TrimPlan {
+        start: range.0,
+        end: range.1,
+    };
+    Some((next, editor.clamped_time(seek)))
 }
 
 /// Generates a cached subtle studio checkerboard `RenderImage` for alpha-channel video backdrops.
@@ -615,6 +674,8 @@ pub struct MpvPreviewView {
     active_item_id: Option<QueueItemId>,
     loaded_file: Option<PathBuf>,
     source_fps: f64,
+    /// Video frame rate for the trim grid; `None` for audio-only or unknown-rate media.
+    trim_fps: Option<f64>,
     source_dimensions: Option<(u32, u32)>,
     trim: TrimPlan,
     crop: Option<CropRect>,
@@ -758,6 +819,7 @@ impl MpvPreviewView {
             active_item_id: None,
             loaded_file: None,
             source_fps: 25.0,
+            trim_fps: None,
             source_dimensions: None,
             trim: TrimPlan::default(),
             crop: None,
@@ -1282,7 +1344,8 @@ impl MpvPreviewView {
         self.active_item_id = Some(item_id);
         self.loaded_file = Some(path.to_path_buf());
         self.capturing_screenshot = false;
-        self.source_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(25.0);
+        self.trim_fps = fps.filter(|f| f.is_finite() && *f > 0.0);
+        self.source_fps = self.trim_fps.unwrap_or(25.0);
         self.source_dimensions = dimensions;
         self.trim = trim.clone();
         self.crop_aspect = crop_aspect_lock(crop.as_ref());
@@ -1628,79 +1691,21 @@ impl MpvPreviewView {
             return;
         }
         let target = (rel_frac.clamp(0.0, 1.0)) * dur;
-        match self.timeline_drag {
-            TimelineDragMode::None => {}
-            TimelineDragMode::Scrub => {
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
-            TimelineDragMode::TrimIn => {
-                let eff_out = self.trim.end.unwrap_or(dur);
-                let new_in = target.clamp(0.0, (eff_out - 0.1).max(0.0));
-                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.last_drag_target = Some(new_in);
-                self.queue_seek(new_in, false, cx);
-            }
-            TimelineDragMode::TrimOut => {
-                let eff_in = self.trim.start.unwrap_or(0.0);
-                let new_out = target.clamp((eff_in + 0.1).min(dur), dur);
-                self.trim.end = if new_out >= dur - 0.02 {
-                    None
-                } else {
-                    Some(new_out)
-                };
-                self.last_drag_target = Some(new_out);
-                self.queue_seek(new_out, false, cx);
-            }
-            TimelineDragMode::PaintRange { anchor_secs } => {
-                let (lo, hi) = if target >= anchor_secs {
-                    (anchor_secs, target.max((anchor_secs + 0.1).min(dur)))
-                } else {
-                    (target.min((anchor_secs - 0.1).max(0.0)), anchor_secs)
-                };
-                self.trim.start = if lo <= 0.02 { None } else { Some(lo) };
-                self.trim.end = if hi >= dur - 0.02 { None } else { Some(hi) };
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
-            TimelineDragMode::SlideWindow {
-                anchor_secs,
-                orig_start,
-                orig_end,
-            } => {
-                let min_span = 0.1_f64.min(dur);
-                let span = (orig_end - orig_start).clamp(min_span, dur);
-                let delta = target - anchor_secs;
-                let new_start = (orig_start + delta).clamp(0.0, (dur - span).max(0.0));
-                let new_end = (new_start + span).min(dur);
-                self.trim.start = if new_start <= 0.02 {
-                    None
-                } else {
-                    Some(new_start)
-                };
-                self.trim.end = if new_end >= dur - 0.02 {
-                    None
-                } else {
-                    Some(new_end)
-                };
-                self.last_drag_target = Some(new_start);
-                self.queue_seek(new_start, false, cx);
-            }
-            TimelineDragMode::SymmetricTrim { center_secs } => {
-                let max_half = center_secs.min(dur - center_secs).max(0.05);
-                let half = (target - center_secs).abs().clamp(0.05, max_half);
-                let new_in = (center_secs - half).clamp(0.0, dur);
-                let new_out = (center_secs + half).clamp((new_in + 0.1).min(dur), dur);
-                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.trim.end = if new_out >= dur - 0.02 {
-                    None
-                } else {
-                    Some(new_out)
-                };
-                self.last_drag_target = Some(target);
-                self.queue_seek(target, false, cx);
-            }
+        if let Some((trim, seek)) =
+            trim_drag_update(self.timeline_drag, target, &self.trim, &self.trim_editor())
+        {
+            self.trim = trim;
+            self.last_drag_target = Some(seek);
+            self.queue_seek(seek, false, cx);
+        } else if self.timeline_drag == TimelineDragMode::Scrub {
+            self.last_drag_target = Some(target);
+            self.queue_seek(target, false, cx);
         }
+    }
+
+    /// Frame-grid trim rules for the loaded clip (a 0.01 s grid for audio-only media).
+    fn trim_editor(&self) -> TrimEditor {
+        TrimEditor::with_frame_rate(self.state.duration.max(0.0), self.trim_fps)
     }
 
     /// Crop geometry in display units for the loaded clip (DAR-aware, rotation included).
@@ -2006,33 +2011,18 @@ impl MpvPreviewView {
         let Some(item_id) = self.active_item_id else {
             return;
         };
-        let pos = self.state.position.max(0.0);
-        let mut next = self.trim.clone();
-        next.start = if pos <= 0.02 { None } else { Some(pos) };
-        if let (Some(s), Some(e)) = (next.start, next.end)
-            && e <= s + 0.05
-        {
-            next.end = None;
-        }
-        self.apply_trim(item_id, next, cx);
+        let editor = self.trim_editor();
+        let (start, end) = editor.setting_in(editor.snap(self.state.position), self.trim.end);
+        self.apply_trim(item_id, TrimPlan { start, end }, cx);
     }
 
     fn set_trim_out(&mut self, cx: &mut Context<Self>) {
         let Some(item_id) = self.active_item_id else {
             return;
         };
-        let pos = self.state.position.max(0.0);
-        if pos <= 0.05 {
-            return;
-        }
-        let mut next = self.trim.clone();
-        next.end = Some(pos);
-        if let (Some(s), Some(e)) = (next.start, next.end)
-            && s >= e - 0.05
-        {
-            next.start = None;
-        }
-        self.apply_trim(item_id, next, cx);
+        let editor = self.trim_editor();
+        let (start, end) = editor.setting_out(editor.snap(self.state.position), self.trim.start);
+        self.apply_trim(item_id, TrimPlan { start, end }, cx);
     }
 
     fn clear_trim(&mut self, cx: &mut Context<Self>) {
@@ -3981,7 +3971,7 @@ impl Render for MpvPreviewView {
                                 let anchor = frac * dur;
                                 if dur > 0.0 && (ev.modifiers.control || ev.modifiers.platform) {
                                     this.begin_timeline_drag(TimelineDragMode::PaintRange {
-                                        anchor_secs: anchor,
+                                        anchor_secs: this.trim_editor().snap(anchor),
                                     });
                                 } else if dur > 0.0
                                     && ev.modifiers.shift
@@ -4263,11 +4253,11 @@ impl Render for MpvPreviewView {
                                         cx.stop_propagation();
                                         let dur = this.state.duration.max(0.0);
                                         if ev.modifiers.alt && dur > 0.0 {
-                                            let s = this.trim.start.unwrap_or(0.0);
-                                            let e = this.trim.end.unwrap_or(dur);
                                             this.begin_timeline_drag(
                                                 TimelineDragMode::SymmetricTrim {
-                                                    center_secs: (s + e) * 0.5,
+                                                    orig_start: this.trim.start.unwrap_or(0.0),
+                                                    orig_end: this.trim.end.unwrap_or(dur),
+                                                    from_start: true,
                                                 },
                                             );
                                         } else {
@@ -4316,11 +4306,11 @@ impl Render for MpvPreviewView {
                                         cx.stop_propagation();
                                         let dur = this.state.duration.max(0.0);
                                         if ev.modifiers.alt && dur > 0.0 {
-                                            let s = this.trim.start.unwrap_or(0.0);
-                                            let e = this.trim.end.unwrap_or(dur);
                                             this.begin_timeline_drag(
                                                 TimelineDragMode::SymmetricTrim {
-                                                    center_secs: (s + e) * 0.5,
+                                                    orig_start: this.trim.start.unwrap_or(0.0),
+                                                    orig_end: this.trim.end.unwrap_or(dur),
+                                                    from_start: false,
                                                 },
                                             );
                                         } else {
@@ -5557,5 +5547,69 @@ mod tests {
             "SRC 01:00:10:00"
         );
         assert_eq!(TimecodeDisplayMode::Frames.format_position(2.0, 25.0), "F 50");
+    }
+
+    #[::core::prelude::v1::test]
+    fn trim_drags_snap_to_frames_through_the_trim_editor() {
+        let editor = TrimEditor::with_frame_rate(10.0, Some(25.0));
+        let close = |got: Option<f64>, want: f64| {
+            let got = got.expect("expected a stored point");
+            assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
+        };
+        let untrimmed = TrimPlan::default();
+
+        // Handles snap to the grid and stop one frame from the other point.
+        let (trim, seek) =
+            trim_drag_update(TimelineDragMode::TrimIn, 2.013, &untrimmed, &editor).unwrap();
+        close(trim.start, 2.0);
+        assert_eq!(trim.end, None);
+        assert!((seek - 2.0).abs() < 1e-9);
+        let bounded = TrimPlan {
+            start: Some(2.0),
+            end: Some(5.0),
+        };
+        let (trim, _) =
+            trim_drag_update(TimelineDragMode::TrimOut, 1.0, &bounded, &editor).unwrap();
+        close(trim.start, 2.0);
+        close(trim.end, 2.04);
+        // Within half a frame of either end counts as untrimmed.
+        let (trim, _) =
+            trim_drag_update(TimelineDragMode::TrimIn, 0.015, &bounded, &editor).unwrap();
+        assert_eq!(trim.start, None);
+        let (trim, _) =
+            trim_drag_update(TimelineDragMode::TrimOut, 9.99, &bounded, &editor).unwrap();
+        assert_eq!(trim.end, None);
+
+        // Painting a range works right to left and keeps at least one frame.
+        let paint = TimelineDragMode::PaintRange { anchor_secs: 6.0 };
+        let (trim, _) = trim_drag_update(paint, 3.987, &bounded, &editor).unwrap();
+        close(trim.start, 4.0);
+        close(trim.end, 6.0);
+        let (trim, _) = trim_drag_update(paint, 6.001, &bounded, &editor).unwrap();
+        close(trim.start, 6.0);
+        close(trim.end, 6.04);
+
+        // Alt-dragging the out handle grows both ends evenly, stopping at the media start.
+        let symmetric = TimelineDragMode::SymmetricTrim {
+            orig_start: 2.0,
+            orig_end: 5.0,
+            from_start: false,
+        };
+        let (trim, seek) = trim_drag_update(symmetric, 8.0, &bounded, &editor).unwrap();
+        assert_eq!(trim.start, None);
+        close(trim.end, 7.0);
+        assert!((seek - 7.0).abs() < 1e-9);
+
+        // Sliding keeps the length.
+        let slide = TimelineDragMode::SlideWindow {
+            anchor_secs: 3.0,
+            orig_start: 2.0,
+            orig_end: 5.0,
+        };
+        let (trim, _) = trim_drag_update(slide, 9.0, &bounded, &editor).unwrap();
+        close(trim.start, 7.0);
+        assert_eq!(trim.end, None);
+
+        assert!(trim_drag_update(TimelineDragMode::Scrub, 1.0, &bounded, &editor).is_none());
     }
 }
