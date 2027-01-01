@@ -263,6 +263,35 @@ impl ConverterAppView {
     }
 
     pub(super) fn open_watch_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        self.pick_watch_folder(false, cx);
+    }
+
+    /// Swift Watch Mode toggle (toolbar eye, ⌥W): turns watch mode on or off in one step.
+    /// With no usable watch folder it asks for one first, then starts watching.
+    pub(super) fn toggle_watch_mode_or_pick_folder(&mut self, cx: &mut Context<Self>) {
+        let has_folder = self
+            .settings
+            .watch_folder_path
+            .as_ref()
+            .is_some_and(|dir| dir.is_dir());
+        if self.settings.watch_folder_enabled || has_folder {
+            let was_enabled = self.settings.watch_folder_enabled;
+            self.toggle_watch_folder(cx);
+            if self.settings.watch_folder_enabled != was_enabled {
+                self.status_notice = Some(match &self.settings.watch_folder_path {
+                    Some(dir) if self.settings.watch_folder_enabled => {
+                        format!("Watching {}", dir.display())
+                    }
+                    _ => "Watch Mode off".to_string(),
+                });
+                cx.notify();
+            }
+        } else {
+            self.pick_watch_folder(true, cx);
+        }
+    }
+
+    fn pick_watch_folder(&mut self, enable_after: bool, cx: &mut Context<Self>) {
         let current = self.settings.watch_folder_path.clone();
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -280,6 +309,13 @@ impl ConverterAppView {
 
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
+                    if enable_after {
+                        // `toggle_watch_folder` seeds the scanner, saves and starts watching.
+                        view.settings.watch_folder_path = Some(dir);
+                        view.settings.watch_folder_enabled = false;
+                        view.toggle_watch_folder(cx);
+                        return;
+                    }
                     if let Ok(mut guard) = view.watch_scanner.lock() {
                         let opts = WatchPollOptions {
                             include_subfolders: view.settings.watch_folder_include_subfolders,
@@ -398,6 +434,20 @@ impl ConverterAppView {
         .detach();
     }
 
+    /// Per-row "Cancel analytics" (Swift `cancelAnalyticsButton`): stops the running
+    /// post-conversion analytics for `item_id`.
+    pub(super) fn cancel_item_analytics(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        if let Some(flag) = self.item_analytics_cancel_flags.remove(&item_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(item) = self.find_item_mut(item_id)
+            && matches!(item.analytics_status, FollowUpStatus::Running(_))
+        {
+            item.analytics_status = FollowUpStatus::Running("Cancelling...".into());
+            cx.notify();
+        }
+    }
+
     /// Runs configured post-conversion quality analytics (`PSNR`/`XPSNR`/`SSIM`/`VMAF`/`SSIMULACRA2`)
     /// comparing `source_path` against `output_path` and optionally writes an HTML sidecar report.
     pub(super) fn spawn_post_conversion_analytics(
@@ -431,6 +481,7 @@ impl ConverterAppView {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_followups += 1;
         self.followup_cancel_flags.push(cancel.clone());
+        self.item_analytics_cancel_flags.insert(item_id, cancel.clone());
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1058,8 +1109,61 @@ impl ConverterAppView {
         self.start_conversion_for(ConversionTarget::SingleItem(item_id), cx);
     }
 
+    /// Group encode button / context menu (user-initiated, so output folders are checked).
     pub(super) fn start_single_group_conversion(&mut self, group_id: EncodingGroupId, cx: &mut Context<Self>) {
-        self.start_conversion_for(ConversionTarget::SingleGroup(group_id), cx);
+        self.start_conversion_interactive(ConversionTarget::SingleGroup(group_id), cx);
+    }
+
+    fn target_has_waiting_work(&self, target: ConversionTarget) -> bool {
+        match target {
+            ConversionTarget::All => {
+                QueueState::has_waiting(&self.items)
+                    || self.groups.iter().any(|g| g.has_waiting_work())
+            }
+            ConversionTarget::SingleItem(id) => self
+                .find_item(id)
+                .is_some_and(|i| i.status == ConversionStatus::Waiting),
+            ConversionTarget::SingleGroup(gid) => self
+                .groups
+                .iter()
+                .find(|g| g.id == gid)
+                .is_some_and(|g| g.has_waiting_work()),
+        }
+    }
+
+    /// User-initiated start (toolbar, Ctrl/Cmd+Enter, row and group encode buttons), like
+    /// Swift `startConversionWithValidation`: checks that every output folder can be written
+    /// first, and asks for another folder when the global output folder can't be. Automatic
+    /// starts (watch folder, downloads) call `start_conversion_for` directly, as in Swift.
+    pub(super) fn start_conversion_interactive(
+        &mut self,
+        target: ConversionTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_converting || !self.target_has_waiting_work(target) {
+            return;
+        }
+        if let Some(bad_dir) = self
+            .output_dirs_for_target(target)
+            .into_iter()
+            .find(|dir| !output_dir_is_writable(dir))
+        {
+            if !self.settings.output_destination.save_next_to_original
+                && bad_dir == self.settings.output_dir
+            {
+                self.status_notice = Some(format!(
+                    "Can't write to the output folder {}. Choose another folder.",
+                    bad_dir.display()
+                ));
+                self.pick_output_folder_and_start_target(target, cx);
+            } else {
+                self.status_notice =
+                    Some(format!("Can't write to the output folder {}.", bad_dir.display()));
+            }
+            cx.notify();
+            return;
+        }
+        self.start_conversion_for(target, cx);
     }
 
     pub(super) fn start_conversion_for(&mut self, target: ConversionTarget, cx: &mut Context<Self>) {
@@ -1074,23 +1178,19 @@ impl ConverterAppView {
         };
         let bmxtranswrap_path = self.binaries.bmxtranswrap.clone();
         let avmenc_path = self.binaries.avmenc.clone();
-        let has_waiting_work = match target {
-            ConversionTarget::All => {
-                QueueState::has_waiting(&self.items)
-                    || self.groups.iter().any(|g| g.has_waiting_work())
-            }
-            ConversionTarget::SingleItem(id) => self
-                .find_item(id)
-                .is_some_and(|i| i.status == ConversionStatus::Waiting),
-            ConversionTarget::SingleGroup(gid) => self
-                .groups
-                .iter()
-                .find(|g| g.id == gid)
-                .is_some_and(|g| g.has_waiting_work()),
-        };
-        if !has_waiting_work {
+        if !self.target_has_waiting_work(target) {
             return;
         }
+        // Merge Clips toggle: Swift merges the ungrouped waiting clips on a
+        // whole-queue start only; single-item encodes never merge.
+        let merge_clip_ids = if target == ConversionTarget::All {
+            match self.prepare_merge_clips_for_start(cx) {
+                Ok(ids) => ids,
+                Err(()) => return,
+            }
+        } else {
+            None
+        };
 
         // Preflight dependency & adjustment compatibility check for targeted waiting items & groups
         for item in self.items.iter().filter(|i| {
@@ -1166,6 +1266,21 @@ impl ConverterAppView {
                 }
             }
         }
+        if let Some(ids) = merge_clip_ids {
+            // Merged clips use the queue preset, whatever their own override.
+            if let Err(reason) = check_conversion_preflight(
+                self.selected_preset,
+                &self.settings.preset_options,
+                &self.binaries,
+            ) {
+                self.status_notice = Some(format!("Preflight check failed: {reason}"));
+                cx.notify();
+                return;
+            }
+            self.bundle_merge_clips(&ids, cx);
+        }
+        // Swift turns the toggle off whenever a conversion runs.
+        self.merge_clips_enabled = false;
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel_flag.clone());
@@ -1173,6 +1288,9 @@ impl ConverterAppView {
         self.pending_auto_clear_done = false;
         self.pending_quit_after_followups = false;
         self.is_converting = true;
+        // The preset is locked while encoding (Swift `.disabled(isConverting)`).
+        self.show_preset_drawer = false;
+        self.show_preset_quick_select = false;
         self.batch_started_at = Some(std::time::Instant::now());
         self.batch_start_progress =
             QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0;
@@ -2369,6 +2487,27 @@ impl ConverterAppView {
         }
     }
 
+    /// Encodes running right now (Swift `EncodeHistoryStore.runningItemCount`): converting
+    /// clips, converting merged groups and an active Scene Optimizer job. At least 1 while busy.
+    pub(super) fn running_encode_count(&self, cx: &App) -> usize {
+        let converting = |i: &QueueItem| i.status == ConversionStatus::Converting;
+        let clips = self.items.iter().filter(|i| converting(i)).count();
+        let groups: usize = self
+            .groups
+            .iter()
+            .map(|g| {
+                if g.concat_enabled {
+                    usize::from(g.status == ConversionStatus::Converting)
+                } else {
+                    g.items.iter().filter(|i| converting(i)).count()
+                }
+            })
+            .sum();
+        let scene = usize::from(self.scene_encode_view.read(cx).is_running());
+        let total = clips + groups + scene;
+        if total == 0 && self.is_converting { 1 } else { total }
+    }
+
     pub(super) fn reset_all_items_with_policy(&mut self, clear_edits: bool, cx: &mut Context<Self>) {
         for item in &mut self.items {
             if item.status.is_terminal() {
@@ -2399,6 +2538,54 @@ impl ConverterAppView {
     }
 
     pub(super) fn pick_output_folder_and_start_conversion(&mut self, cx: &mut Context<Self>) {
+        self.pick_output_folder_and_start_target(ConversionTarget::All, cx);
+    }
+
+    /// Output folders the waiting clips of `target` will be written to: the global output
+    /// folder, or each clip's own folder with "Save Next to Original".
+    fn output_dirs_for_target(&self, target: ConversionTarget) -> Vec<PathBuf> {
+        if !self.settings.output_destination.save_next_to_original {
+            return vec![self.settings.output_dir.clone()];
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut push = |dir: PathBuf| {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        };
+        for item in self.items.iter().filter(|i| {
+            i.status == ConversionStatus::Waiting
+                && match target {
+                    ConversionTarget::All => true,
+                    ConversionTarget::SingleItem(id) => i.id == id,
+                    ConversionTarget::SingleGroup(_) => false,
+                }
+        }) {
+            let preset = item.effective_preset(self.selected_preset);
+            push(self.settings.resolved_output_dir_for(&item.source_path, preset));
+        }
+        for grp in self.groups.iter().filter(|g| {
+            g.has_waiting_work()
+                && match target {
+                    ConversionTarget::All => true,
+                    ConversionTarget::SingleGroup(gid) => g.id == gid,
+                    ConversionTarget::SingleItem(id) => g.items.iter().any(|i| i.id == id),
+                }
+        }) {
+            let grp_preset = grp.effective_preset(self.selected_preset);
+            for item in &grp.items {
+                let preset = item.effective_preset(grp_preset);
+                push(self.settings.resolved_output_dir_for(&item.source_path, preset));
+            }
+        }
+        dirs
+    }
+
+    fn pick_output_folder_and_start_target(
+        &mut self,
+        target: ConversionTarget,
+        cx: &mut Context<Self>,
+    ) {
         let current = self.settings.output_dir.clone();
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -2412,11 +2599,18 @@ impl ConverterAppView {
                 .await;
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
+                    if !output_dir_is_writable(&dir) {
+                        // Swift gives up quietly if the new folder isn't writable either.
+                        view.status_notice =
+                            Some(format!("Can't write to the output folder {}.", dir.display()));
+                        cx.notify();
+                        return;
+                    }
                     view.settings.output_dir = dir;
                     view.persisted_output_dir_before_cli = None;
                     view.save_settings_safely();
                     view.sync_all_child_views(cx);
-                    view.start_conversion(cx);
+                    view.start_conversion_for(target, cx);
                     cx.notify();
                 });
             }
@@ -2424,4 +2618,24 @@ impl ConverterAppView {
         .detach();
     }
 
+}
+
+/// Swift `isOutputFolderWritable`: creates `dir` if it's missing, then checks that a file
+/// can be created in it (a probe file is more reliable than permission bits on Linux).
+pub(super) fn output_dir_is_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() || !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".amc-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(err) => err.kind() == std::io::ErrorKind::AlreadyExists,
+    }
 }

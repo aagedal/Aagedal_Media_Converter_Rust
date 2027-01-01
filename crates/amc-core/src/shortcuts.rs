@@ -55,6 +55,17 @@ pub enum ShortcutCommand {
     OpenCropMode,
     SelectOutputFolder,
     ToggleMerge,
+    ResetSelected,
+    ResetAll,
+    DeselectAll,
+    RemoveSelected,
+    ToggleUpload,
+    ToggleSourceUpload,
+    ToggleTranscription,
+    ToggleAutoEncode,
+    OpenCapture,
+    ShowShortcuts,
+    ToggleWatchFolder,
     // Preview & Trim commands
     PreviewPlayPause,
     PreviewStepBack,
@@ -138,6 +149,17 @@ impl ShortcutCommand {
         Self::OpenCropMode,
         Self::SelectOutputFolder,
         Self::ToggleMerge,
+        Self::ResetSelected,
+        Self::ResetAll,
+        Self::DeselectAll,
+        Self::RemoveSelected,
+        Self::ToggleUpload,
+        Self::ToggleSourceUpload,
+        Self::ToggleTranscription,
+        Self::ToggleAutoEncode,
+        Self::OpenCapture,
+        Self::ShowShortcuts,
+        Self::ToggleWatchFolder,
         // Preview & Trim
         Self::PreviewPlayPause,
         Self::PreviewStepBack,
@@ -219,7 +241,18 @@ impl ShortcutCommand {
             | Self::OpenMetadata
             | Self::OpenCropMode
             | Self::SelectOutputFolder
-            | Self::ToggleMerge => ShortcutScope::Global,
+            | Self::ToggleMerge
+            | Self::ResetSelected
+            | Self::ResetAll
+            | Self::DeselectAll
+            | Self::RemoveSelected
+            | Self::ToggleUpload
+            | Self::ToggleSourceUpload
+            | Self::ToggleTranscription
+            | Self::ToggleAutoEncode
+            | Self::OpenCapture
+            | Self::ShowShortcuts
+            | Self::ToggleWatchFolder => ShortcutScope::Global,
             Self::PreviewPlayPause
             | Self::PreviewStepBack
             | Self::PreviewStepForward
@@ -300,7 +333,18 @@ impl ShortcutCommand {
             Self::OpenMetadata => "Open Metadata Viewer",
             Self::OpenCropMode => "Open Crop Tool",
             Self::SelectOutputFolder => "Select Output Folder",
-            Self::ToggleMerge => "Open Merge / Stitching Timeline",
+            Self::ToggleMerge => "Toggle Merging of Clips",
+            Self::ResetSelected => "Reset Conversion Status of Selected Items",
+            Self::ResetAll => "Reset Conversion Status of All Items",
+            Self::DeselectAll => "Deselect All Items",
+            Self::RemoveSelected => "Remove Selected Items from Queue",
+            Self::ToggleUpload => "Toggle Upload on Selected Items",
+            Self::ToggleSourceUpload => "Toggle Source File Upload on Selected Items",
+            Self::ToggleTranscription => "Toggle Transcription on Selected Items",
+            Self::ToggleAutoEncode => "Toggle Auto-Encode on Selected Downloads",
+            Self::OpenCapture => "Open Capture Mode",
+            Self::ShowShortcuts => "Open Shortcuts Settings",
+            Self::ToggleWatchFolder => "Toggle Watch Folder Mode",
             Self::PreviewPlayPause => "Play / Pause",
             Self::PreviewStepBack => "Step Frame Back",
             Self::PreviewStepForward => "Step Frame Forward",
@@ -370,7 +414,9 @@ impl ShortcutCommand {
             Self::CycleQueueSort => KeyBinding::alt("s"),
             Self::ToggleDateTag => KeyBinding::alt("d"),
             Self::OpenQuickUrlOverlay => KeyBinding::primary("d"),
-            Self::NextTip => KeyBinding::primary("r"),
+            // Swift: ⌃R (⌘R resets the selection). Ctrl is the only primary modifier on Linux,
+            // so the tip moves to Alt+R, like ⌃S/⌃D → Alt+S/Alt+D, and Ctrl+R resets.
+            Self::NextTip => KeyBinding::alt("r"),
             Self::NewEncodingGroup => KeyBinding::primary("n"),
             Self::GroupSelected => KeyBinding::primary("g"),
             Self::ToggleMuteSelected => KeyBinding::primary("m"),
@@ -382,6 +428,17 @@ impl ShortcutCommand {
             Self::OpenCropMode => KeyBinding::alt("c"),
             Self::SelectOutputFolder => KeyBinding::alt("f"),
             Self::ToggleMerge => KeyBinding::alt("m"),
+            Self::ResetSelected => KeyBinding::primary("r"),
+            Self::ResetAll => KeyBinding::new("r", true, false, true),
+            Self::DeselectAll => KeyBinding::new("a", true, false, true),
+            Self::RemoveSelected => KeyBinding::plain("backspace"),
+            Self::ToggleUpload => KeyBinding::primary("u"),
+            Self::ToggleSourceUpload => KeyBinding::new("u", true, true, false),
+            Self::ToggleTranscription => KeyBinding::new("t", true, true, false),
+            Self::ToggleAutoEncode => KeyBinding::primary("e"),
+            Self::OpenCapture => KeyBinding::new("c", true, false, true),
+            Self::ShowShortcuts => KeyBinding::primary("k"),
+            Self::ToggleWatchFolder => KeyBinding::alt("w"),
             Self::PreviewPlayPause => KeyBinding::plain("space"),
             Self::PreviewStepBack => KeyBinding::plain("left"),
             Self::PreviewStepForward => KeyBinding::plain("right"),
@@ -445,6 +502,8 @@ impl ShortcutCommand {
             Self::PreviewClearTrim | Self::FullscreenClearTrim => Some(KeyBinding::shift("x")),
             Self::PreviewSlowReverse | Self::FullscreenSlowReverse => Some(KeyBinding::shift("j")),
             Self::FullscreenExit => Some(KeyBinding::plain("f")),
+            // Swift `removeSelected`: ⌫ and ⌘⌫.
+            Self::RemoveSelected => Some(KeyBinding::primary("backspace")),
             _ => None,
         }
     }
@@ -692,6 +751,33 @@ fn pretty_key_name(key: &str) -> String {
     }
 }
 
+/// Replaces `{CommandName}` placeholders (e.g. `{OpenFiles}`) with the current binding's
+/// display label, so help text follows the user's shortcut settings. Unknown placeholders
+/// are left untouched.
+pub fn expand_shortcut_placeholders(text: &str, map: &ShortcutMap) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        match ShortcutCommand::ALL
+            .iter()
+            .find(|cmd| format!("{cmd:?}") == name)
+        {
+            Some(&cmd) => out.push_str(&map.binding_for(cmd).display_label()),
+            None => out.push_str(&rest[open..open + close + 2]),
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Persisted custom shortcut overrides; supports up to 2 bindings (Primary + Secondary) per command.
 /// Any omitted command falls back to its built-in defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -865,6 +951,8 @@ impl ShortcutMap {
     }
 
     /// Resolves which command in `scope` matches a keystroke event (checking both Primary and Secondary slots).
+    /// Saved custom bindings win over built-in defaults, so a default that a later version adds
+    /// or changes never shadows a key the user assigned themselves.
     pub fn resolve(
         &self,
         scope: ShortcutScope,
@@ -873,6 +961,20 @@ impl ShortcutMap {
         alt: bool,
         shift: bool,
     ) -> Option<ShortcutCommand> {
+        let custom = ShortcutCommand::ALL.iter().copied().find(|&cmd| {
+            cmd.scope() == scope
+                && (self
+                    .overrides
+                    .get(&cmd)
+                    .is_some_and(|b| b.matches(key, primary, alt, shift))
+                    || self
+                        .secondary_overrides
+                        .get(&cmd)
+                        .is_some_and(|b| b.matches(key, primary, alt, shift)))
+        });
+        if custom.is_some() {
+            return custom;
+        }
         ShortcutCommand::ALL.iter().copied().find(|&cmd| {
             cmd.scope() == scope
                 && (self.binding_for(cmd).matches(key, primary, alt, shift)
@@ -1023,13 +1125,24 @@ impl ShortcutCommand {
             | Self::OpenQuickUrlOverlay
             | Self::NextTip
             | Self::NewEncodingGroup
+            | Self::OpenCapture
+            | Self::ShowShortcuts
             | Self::PreviewScreenshot
             | Self::FullscreenScreenshot => C::General,
             Self::StartOrCancelConversion
             | Self::TogglePresetQuickSelect
             | Self::ToggleWatchDrawer
             | Self::SelectOutputFolder
-            | Self::ToggleMerge => C::Encoding,
+            | Self::ToggleMerge
+            | Self::ResetAll
+            | Self::ToggleWatchFolder => C::Encoding,
+            Self::ResetSelected
+            | Self::RemoveSelected
+            | Self::ToggleUpload
+            | Self::ToggleSourceUpload
+            | Self::ToggleTranscription
+            | Self::ToggleAutoEncode => C::Items,
+            Self::DeselectAll => C::Navigation,
             Self::ToggleInspector
             | Self::OpenTrimPreview
             | Self::OpenFullscreen
@@ -1304,13 +1417,13 @@ mod tests {
             Some(ShortcutCommand::PreviewClearTrim)
         );
 
-        // Rebind OpenFiles to Ctrl+Shift+A and verify conflict detection
-        let custom = KeyBinding::new("a", true, false, true);
+        // Rebind OpenFiles to Ctrl+Shift+Y and verify conflict detection
+        let custom = KeyBinding::new("y", true, false, true);
         assert_eq!(map.find_conflict(ShortcutCommand::OpenFiles, &custom), None);
         map.set_binding(ShortcutCommand::OpenFiles, custom.clone());
         assert!(map.is_customized(ShortcutCommand::OpenFiles));
         assert_eq!(
-            map.resolve(ShortcutScope::Global, "a", true, false, true),
+            map.resolve(ShortcutScope::Global, "y", true, false, true),
             Some(ShortcutCommand::OpenFiles)
         );
         assert_eq!(
@@ -1523,5 +1636,83 @@ mod tests {
         // A stale active name falls back to the built-in preset.
         *lib.active = Some("Gone".into());
         assert!(lib.is_built_in_active());
+    }
+
+    #[test]
+    fn swiftui_main_window_commands_have_parity_defaults() {
+        let map = ShortcutMap::default();
+        let global = |key: &str, primary: bool, alt: bool, shift: bool| {
+            map.resolve(ShortcutScope::Global, key, primary, alt, shift)
+        };
+        // Swift ⌘R / ⌘⇧R reset the selection / the whole queue.
+        assert_eq!(global("r", true, false, false), Some(ShortcutCommand::ResetSelected));
+        assert_eq!(global("r", true, false, true), Some(ShortcutCommand::ResetAll));
+        // Swift ⌃R (random tip) collapses onto Ctrl+R on Linux, so it moves to Alt+R.
+        assert_eq!(global("r", false, true, false), Some(ShortcutCommand::NextTip));
+        assert_eq!(global("a", true, false, true), Some(ShortcutCommand::DeselectAll));
+        assert_eq!(global("backspace", false, false, false), Some(ShortcutCommand::RemoveSelected));
+        assert_eq!(global("backspace", true, false, false), Some(ShortcutCommand::RemoveSelected));
+        assert_eq!(global("u", true, false, false), Some(ShortcutCommand::ToggleUpload));
+        assert_eq!(global("u", true, true, false), Some(ShortcutCommand::ToggleSourceUpload));
+        assert_eq!(global("t", true, true, false), Some(ShortcutCommand::ToggleTranscription));
+        assert_eq!(global("e", true, false, false), Some(ShortcutCommand::ToggleAutoEncode));
+        assert_eq!(global("c", true, false, true), Some(ShortcutCommand::OpenCapture));
+        assert_eq!(global("k", true, false, false), Some(ShortcutCommand::ShowShortcuts));
+        assert_eq!(global("w", false, true, false), Some(ShortcutCommand::ToggleWatchFolder));
+        // Existing defaults stay where they were.
+        assert_eq!(global("m", true, false, false), Some(ShortcutCommand::ToggleMuteSelected));
+        assert_eq!(global("w", true, false, false), Some(ShortcutCommand::ToggleWatchDrawer));
+        assert_eq!(global("i", true, false, false), Some(ShortcutCommand::ToggleInspector));
+        assert_eq!(global("d", false, true, false), Some(ShortcutCommand::ToggleDateTag));
+    }
+
+    #[test]
+    fn saved_custom_bindings_win_over_new_or_changed_defaults() {
+        // A user who bound a command to a key that later became another command's default
+        // (here Alt+R, the new Next Tip default, and Ctrl+E, the new Auto-Encode default)
+        // keeps their own binding.
+        let mut map = ShortcutMap::default();
+        map.set_binding(ShortcutCommand::ToggleMerge, KeyBinding::alt("r"));
+        map.set_secondary_binding(ShortcutCommand::OpenFiles, Some(KeyBinding::primary("e")));
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "r", false, true, false),
+            Some(ShortcutCommand::ToggleMerge)
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "e", true, false, false),
+            Some(ShortcutCommand::OpenFiles)
+        );
+        // The settings list still reports the overlap so the user can resolve it.
+        assert_eq!(
+            map.find_conflict(ShortcutCommand::NextTip, &KeyBinding::alt("r")),
+            Some(ShortcutCommand::ToggleMerge)
+        );
+        // A saved Next Tip override survives the default change.
+        let mut map = ShortcutMap::default();
+        map.set_binding(ShortcutCommand::NextTip, KeyBinding::primary("r"));
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "r", true, false, false),
+            Some(ShortcutCommand::NextTip)
+        );
+    }
+
+    #[test]
+    fn expands_shortcut_placeholders_from_current_bindings() {
+        let mut map = ShortcutMap::default();
+        let primary = KeyBinding::primary("o").display_label();
+        assert_eq!(
+            expand_shortcut_placeholders("Press {OpenFiles} to add files.", &map),
+            format!("Press {primary} to add files.")
+        );
+        map.set_binding(ShortcutCommand::NextTip, KeyBinding::plain("f9"));
+        assert_eq!(
+            expand_shortcut_placeholders("{NextTip} for another tip", &map),
+            "F9 for another tip"
+        );
+        // Unknown names and stray braces pass through unchanged.
+        assert_eq!(
+            expand_shortcut_placeholders("{Nope} and { open", &map),
+            "{Nope} and { open"
+        );
     }
 }

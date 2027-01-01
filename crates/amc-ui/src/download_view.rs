@@ -690,6 +690,32 @@ impl DownloadView {
         cx.notify();
     }
 
+    /// Flips "auto-encode after download" on a running, scheduled or queued playlist job
+    /// (Swift ⌘E on a pending download row). Returns the new value, or `None` when no
+    /// pending job matches.
+    pub fn toggle_job_auto_encode(&mut self, id: Uuid, cx: &mut Context<Self>) -> Option<bool> {
+        let current = self
+            .scheduled
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.options.auto_encode)
+            .or_else(|| {
+                self.jobs
+                    .iter()
+                    .find(|j| j.id == id && j.status == DownloadStatus::Running)
+                    .map(|j| j.options.auto_encode)
+            })
+            .or_else(|| {
+                self.pending_playlist_queue
+                    .iter()
+                    .find(|e| e.placeholder_id == id)
+                    .map(|e| e.options.auto_encode)
+            })?;
+        self.set_auto_encode_for(id, !current, cx);
+        Some(!current)
+    }
+
     fn emit_settings(&self, cx: &mut Context<Self>) {
         cx.emit(DownloadEvent::SettingsChanged {
             quality: self.quality,

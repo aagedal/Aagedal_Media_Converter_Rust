@@ -100,3 +100,84 @@ fn reorders_single_and_multi_selected_queue_items_safely() {
     ));
     assert_eq!(block, vec!["a", "b", "c", "d"]);
 }
+
+#[::core::prelude::v1::test]
+fn random_tip_index_never_repeats_the_current_tip() {
+    for current in 0..5 {
+        for seed in 0..50u64 {
+            let next = queue::random_tip_index(current, 5, seed);
+            assert!(next < 5);
+            assert_ne!(next, current);
+        }
+    }
+    assert_eq!(queue::random_tip_index(0, 1, 7), 0);
+}
+
+#[::core::prelude::v1::test]
+fn output_dir_writability_check_creates_missing_folders() {
+    let root = std::env::temp_dir().join(format!("amc-outdir-test-{}", std::process::id()));
+    let nested = root.join("a").join("b");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(conversion::output_dir_is_writable(&nested));
+    assert!(nested.is_dir());
+    // The probe file is cleaned up again.
+    assert_eq!(std::fs::read_dir(&nested).unwrap().count(), 0);
+    // A path below a regular file can never be created.
+    let file = root.join("file.txt");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(!conversion::output_dir_is_writable(&file.join("sub")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[::core::prelude::v1::test]
+fn recursive_generations_prompt_accepts_two_to_one_hundred() {
+    use super::sheets::parse_recursive_generations;
+    assert_eq!(parse_recursive_generations("10"), Some(10));
+    assert_eq!(parse_recursive_generations(" 2 "), Some(2));
+    assert_eq!(parse_recursive_generations("100"), Some(100));
+    assert_eq!(parse_recursive_generations("1"), None);
+    assert_eq!(parse_recursive_generations("101"), None);
+    assert_eq!(parse_recursive_generations("5.5"), None);
+    assert_eq!(parse_recursive_generations(""), None);
+}
+
+#[::core::prelude::v1::test]
+fn dragging_clips_out_of_groups_and_into_other_groups() {
+    use super::queue::take_dragged_queue_items;
+    let clip = |name: &str| QueueItem::new(PathBuf::from(format!("/clips/{name}")));
+    let a = clip("a.mov");
+    let b = clip("b.mov");
+    let mut busy = clip("busy.mov");
+    busy.status = ConversionStatus::Converting;
+    let mut grouped = clip("g.mov");
+    grouped.custom_output_stem = Some("Show_001".into());
+    grouped.output_name_index = Some(2);
+    let mut group = EncodingGroup::new("Show", vec![grouped.clone(), clip("h.mov")]);
+    group.concat_enabled = false;
+    group.sequential_naming_enabled = true;
+    let gid = group.id;
+    let mut items = vec![a.clone(), b.clone(), busy.clone()];
+    let mut groups = vec![group];
+
+    // Into a group: encoding clips stay; clips of the target group stay.
+    let moved = take_dragged_queue_items(
+        &mut items,
+        &mut groups,
+        &[a.id, busy.id, grouped.id],
+        Some(gid),
+    );
+    assert_eq!(moved.iter().map(|i| i.id).collect::<Vec<_>>(), vec![a.id]);
+    assert_eq!(items.len(), 2);
+    assert_eq!(groups[0].items.len(), 2);
+
+    // Out of a group: the clip leaves with its group naming cleared.
+    let moved = take_dragged_queue_items(&mut items, &mut groups, &[grouped.id, busy.id], None);
+    assert_eq!(
+        moved.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![grouped.id, busy.id],
+        "reordering within the queue may move an encoding clip"
+    );
+    assert_eq!(moved[0].custom_output_stem, None);
+    assert_eq!(moved[0].output_name_index, None);
+    assert_eq!(groups[0].items.len(), 1);
+}

@@ -30,6 +30,8 @@ impl ConverterAppView {
             } else if self.confirm_action.is_some() {
                 self.confirm_action = None;
                 cx.notify();
+            } else if self.recursive_prompt.is_some() {
+                self.close_recursive_encoding_prompt(window, cx);
             } else if self.inline_rename_item_id.is_some() || self.inline_rename_group_id.is_some() {
                 self.inline_rename_item_id = None;
                 self.inline_rename_group_id = None;
@@ -133,6 +135,7 @@ impl ConverterAppView {
         if self.show_about_modal
             || self.preset_override_target.is_some()
             || self.confirm_action.is_some()
+            || self.recursive_prompt.is_some()
         {
             cx.stop_propagation();
             return;
@@ -410,15 +413,18 @@ impl ConverterAppView {
             }
         }
 
+        // SwiftUI parity on macOS: Control+R shows a new random tip while Command+R resets
+        // the selection (both are the same Ctrl key on Linux, where the tip is Alt+R).
+        #[cfg(target_os = "macos")]
         if self.active_page == ActivePage::Queue
             && self.active_sheet.is_none()
             && event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
             && !event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.shift
-            && event.keystroke.key.eq_ignore_ascii_case("m")
-            && let Some(sel_id) = self.selected_item_id
+            && event.keystroke.key.eq_ignore_ascii_case("r")
         {
-            self.toggle_mute_for_item(sel_id, cx);
+            self.show_random_tip(cx);
             cx.stop_propagation();
             return;
         }
@@ -495,10 +501,17 @@ impl ConverterAppView {
                     if self.is_converting {
                         self.cancel_conversion(cx);
                     } else {
-                        self.start_conversion(cx);
+                        self.start_conversion_interactive(ConversionTarget::All, cx);
                     }
                 }
                 ShortcutCommand::TogglePresetQuickSelect => {
+                    if self.is_converting && !self.show_preset_quick_select {
+                        self.status_notice =
+                            Some("The preset can't be changed while encoding.".to_string());
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     self.show_preset_quick_select = !self.show_preset_quick_select;
                     if self.show_preset_quick_select {
                         let visible = self.settings.visible_presets();
@@ -605,13 +618,10 @@ impl ConverterAppView {
                     }
                 }
                 ShortcutCommand::NextTip => {
-                    self.tip_index = (self.tip_index + 1) % WORKFLOW_TIPS.len();
-                    cx.notify();
+                    self.show_random_tip(cx);
                 }
                 ShortcutCommand::NewEncodingGroup => {
-                    if !self.is_converting {
-                        self.create_group_from_queue_or_picker(window, cx);
-                    }
+                    self.create_empty_group(window, cx);
                 }
                 ShortcutCommand::GroupSelected => {
                     if self.active_page == ActivePage::Queue && !self.is_converting {
@@ -623,10 +633,8 @@ impl ConverterAppView {
                     }
                 }
                 ShortcutCommand::ToggleMuteSelected => {
-                    if self.active_page == ActivePage::Queue
-                        && let Some(sel_id) = self.selected_item_id
-                    {
-                        self.toggle_mute_for_item(sel_id, cx);
+                    if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {
+                        self.batch_toggle_mute_selected(cx);
                     }
                 }
                 ShortcutCommand::OpenTrimPreview => {
@@ -658,18 +666,7 @@ impl ConverterAppView {
                     }
                 }
                 ShortcutCommand::OpenMetadata => {
-                    if let Some(sel_id) = self.selected_item_id {
-                        self.close_active_sheet_if_open(cx);
-                        let all_meta_items: Vec<QueueItem> = self
-                            .items
-                            .iter()
-                            .chain(self.groups.iter().flat_map(|g| g.items.iter()))
-                            .cloned()
-                            .collect();
-                        self.metadata_view.open_for_item(sel_id, &all_meta_items);
-                        self.active_page = ActivePage::Metadata;
-                        cx.notify();
-                    }
+                    self.open_metadata_for_selection(cx);
                 }
                 ShortcutCommand::OpenCropMode => {
                     if self.active_page == ActivePage::Queue
@@ -685,24 +682,73 @@ impl ConverterAppView {
                     self.open_output_folder_dialog(cx);
                 }
                 ShortcutCommand::ToggleMerge => {
-                    if self.active_page == ActivePage::Merge {
-                        self.active_page = ActivePage::Queue;
-                    } else {
-                        self.close_active_sheet_if_open(cx);
-                        let bins = self.binaries.clone();
-                        let out_dir = self.settings.output_dir.clone();
-                        let opts = self.settings.preset_options.clone();
-                        let has_clips = self.merge_view.read(cx).has_clips();
-                        self.merge_view.update(cx, |mv, cx| {
-                            mv.sync_config(bins, out_dir, opts, cx);
-                            mv.focus_view(window, cx);
-                        });
-                        if !has_clips && !self.items.is_empty() {
-                            self.sync_merge_clips_from_queue(cx);
-                        }
-                        self.active_page = ActivePage::Merge;
+                    // Swift ⌥M toggles the toolbar "Merge Clips" flag. The Merge /
+                    // Stitching timeline stays in the Tools menu and View menu.
+                    self.toggle_merge_clips(cx);
+                }
+                ShortcutCommand::ResetSelected => {
+                    if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {
+                        self.batch_reset_selected(cx);
                     }
-                    cx.notify();
+                }
+                ShortcutCommand::ResetAll => {
+                    if self.active_page == ActivePage::Queue && !self.is_converting {
+                        self.reset_all_items_with_policy(self.settings.reset_clears_edits, cx);
+                        self.persist_last_session();
+                    }
+                }
+                ShortcutCommand::DeselectAll => {
+                    // Text inputs keep the key (deselecting would clear the field being edited).
+                    if self.active_page != ActivePage::Queue
+                        || self.active_sheet.is_some()
+                        || self.any_inspector_input_focused(window, cx)
+                    {
+                        return;
+                    }
+                    self.deselect_all_queue_items(window, cx);
+                }
+                ShortcutCommand::RemoveSelected => {
+                    if self.active_page != ActivePage::Queue
+                        || self.active_sheet.is_some()
+                        || self.any_inspector_input_focused(window, cx)
+                        || !self.remove_selected_from_queue(window, cx)
+                    {
+                        return;
+                    }
+                }
+                ShortcutCommand::ToggleUpload => {
+                    if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {
+                        self.toggle_upload_selected(cx);
+                    }
+                }
+                ShortcutCommand::ToggleSourceUpload => {
+                    if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {
+                        self.toggle_source_upload_selected(cx);
+                    }
+                }
+                ShortcutCommand::ToggleTranscription => {
+                    if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {
+                        self.toggle_transcription_selected(cx);
+                    }
+                }
+                ShortcutCommand::ToggleAutoEncode => {
+                    if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {
+                        self.toggle_auto_encode_selected(cx);
+                    }
+                }
+                ShortcutCommand::OpenCapture => {
+                    self.open_capture_page(cx);
+                }
+                ShortcutCommand::ShowShortcuts => {
+                    self.close_active_sheet_if_open(cx);
+                    self.open_settings_tab(
+                        crate::settings_view::SettingsTab::Shortcuts,
+                        window,
+                        cx,
+                    );
+                }
+                ShortcutCommand::ToggleWatchFolder => {
+                    self.toggle_watch_mode_or_pick_folder(cx);
                 }
                 _ => return,
             }
@@ -853,70 +899,10 @@ impl ConverterAppView {
                         cx.stop_propagation();
                     }
                 }
-                "delete" | "backspace" if !shift_mod => {
-                    if self.selected_item_ids.len() > 1 {
-                        self.batch_remove_selected(window, cx);
-                        cx.stop_propagation();
-                    } else if let Some(gid) = self.selected_group_id {
-                        self.confirm_action = Some(ConfirmAction::DeleteGroup(gid));
-                        cx.notify();
-                        cx.stop_propagation();
-                    } else if let Some(sel_id) = self.selected_item_id {
-                        if let Some(pos) = self.items.iter().position(|i| i.id == sel_id)
-                            && self.items[pos].status != ConversionStatus::Converting
-                        {
-                            self.push_queue_undo_snapshot();
-                            let removed = self.items.remove(pos);
-                            if let Some(dl) = removed.download {
-                                self.download_view
-                                    .update(cx, |dv, cx| dv.cancel_job_or_scheduled(dl.job_id, cx));
-                            }
-                            self.thumbnails.remove(&sel_id);
-                            self.selected_item_ids.remove(&sel_id);
-                            if self.inline_comment_item_id == Some(sel_id) {
-                                self.inline_comment_item_id = None;
-                                self.inline_rename_item_id = None;
-                                self.inline_rename_group_id = None;
-                                self.context_menu = None;
-                                self.confirm_action = None;
-                                self.tc_sheet_error = None;
-                            }
-                            self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
-                            let next_id = self
-                                .items
-                                .get(pos)
-                                .or_else(|| self.items.last())
-                                .map(|i| i.id);
-                            if let Some(nid) = next_id {
-                                self.selected_item_ids.insert(nid);
-                                self.select_item(nid, window, cx);
-                            } else {
-                                self.selected_item_id = None;
-                                self.clear_inspector_inputs(window, cx);
-                            }
-                            self.persist_last_session();
-                            cx.notify();
-                            cx.stop_propagation();
-                        } else if let Some(g_idx) = self
-                            .groups
-                            .iter()
-                            .position(|g| g.items.iter().any(|c| c.id == sel_id))
-                            && self.groups[g_idx].effective_status() != ConversionStatus::Converting
-                        {
-                            self.push_queue_undo_snapshot();
-                            self.groups[g_idx].items.retain(|c| c.id != sel_id);
-                            self.thumbnails.remove(&sel_id);
-                            self.selected_item_ids.remove(&sel_id);
-                            self.selected_item_id = None;
-                            if self.mpv_preview.read(cx).active_item_id() == Some(sel_id) {
-                                self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
-                            }
-                            self.clear_inspector_inputs(window, cx);
-                            self.persist_last_session();
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }
+                // Forward Delete always removes; Backspace / Ctrl+Backspace go through the
+                // rebindable Remove Selected command above.
+                "delete" if !shift_mod && self.remove_selected_from_queue(window, cx) => {
+                    cx.stop_propagation();
                 }
                 _ => {}
             }
