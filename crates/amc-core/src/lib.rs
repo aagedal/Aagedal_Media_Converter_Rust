@@ -102,7 +102,7 @@ pub use command::{
     resolve_output_path_with_comment, resolve_output_path_with_processing,
     resolve_output_path_with_template, sanitize_ffmpeg_channel_layout, shell_quote_arg,
 };
-pub use crop::{CropAspectPreset, CropRect};
+pub use crop::{CropAspectPreset, CropEditor, CropHandle, CropRect, crop_output_size};
 pub use dcp_color::{
     DCI_GAMMA, DCI_NORMALIZATION, DEFAULT_LUT_SIZE, REC709_TO_XYZ, SOURCE_GAMMA,
     dcp_lut_filter_chain, ensure_dcp_lut_file, escape_ffmpeg_filter_path, generate_dcp_cube_lut,
