@@ -405,11 +405,16 @@ impl ConverterAppView {
                 MpvPreviewEvent::LoopPlaybackChanged { item_id, loop_playback } => {
                     this.set_item_loop_playback(*item_id, *loop_playback, cx);
                 }
-                MpvPreviewEvent::ExportGainChanged { item_id, gain_db } => {
+                MpvPreviewEvent::ExportGainChanged {
+                    item_id,
+                    gain_db,
+                    enabled,
+                } => {
                     if let Some(item) = this.find_item_mut(*item_id) {
                         let adj = item.adjustments.get_or_insert_with(MediaAdjustments::default);
-                        adj.audio_gain_db = *gain_db;
-                        if !adj.is_active() {
+                        adj.audio_gain_db = if *enabled { *gain_db } else { 0.0 };
+                        adj.export_volume_enabled = *enabled;
+                        if !adj.should_keep() {
                             item.adjustments = None;
                         }
                         this.persist_last_session();

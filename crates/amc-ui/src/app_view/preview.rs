@@ -83,6 +83,9 @@ impl ConverterAppView {
             let ffmpeg = self.binaries.ffmpeg.clone();
             let ffprobe = self.binaries.ffprobe.clone();
             let gain_db = adjustments.as_ref().map(|a| a.audio_gain_db).unwrap_or(0.0);
+            let export_volume_on = adjustments
+                .as_ref()
+                .is_some_and(MediaAdjustments::export_volume_on);
             let loudness_on = item
                 .effective_loudness(&self.settings.preset_options.loudness)
                 .is_enabled();
@@ -175,7 +178,7 @@ impl ConverterAppView {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
                 preview.set_waveform_display_gain(wave_display_gain_db);
                 // Before loading, so the first waveform is drawn at the export or display scale.
-                preview.set_export_gain_state(gain_db, loudness_on, cx);
+                preview.set_export_gain_state(gain_db, export_volume_on, loudness_on, cx);
                 preview.set_sequence_media(seq_mf_url, is_img_seq.then_some(seq_fps), seq_audio);
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
                 preview.set_audio_track_channels(audio_track_channels, cx);

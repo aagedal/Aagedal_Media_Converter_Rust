@@ -316,6 +316,7 @@ pub(crate) fn parse_media_adjustments(args: &Value) -> Result<Option<MediaAdjust
             .get("audio_gain_db")
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
+        export_volume_enabled: false,
         audio_offset_ms: args
             .get("audio_offset_ms")
             .and_then(Value::as_i64)

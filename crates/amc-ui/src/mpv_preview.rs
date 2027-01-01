@@ -478,6 +478,8 @@ pub enum MpvPreviewEvent {
     ExportGainChanged {
         item_id: QueueItemId,
         gain_db: f64,
+        /// "Apply volume to export" is on (it can be on at 0 dB).
+        enabled: bool,
     },
     /// The display-only waveform enlargement changed (saved as a setting).
     WaveformDisplayGainChanged(f64),
@@ -1176,13 +1178,14 @@ impl MpvPreviewView {
     pub fn set_export_gain_state(
         &mut self,
         gain_db: f64,
+        enabled: bool,
         loudness_active: bool,
         cx: &mut Context<Self>,
     ) {
         self.export_gain_db = gain_db.clamp(EXPORT_GAIN_MIN_DB, EXPORT_GAIN_MAX_DB);
         // Export volume stays on while loudness normalization applies; the line is then dimmed
-        // and playback ignores it (Swift `loudnessOverridesVolume`).
-        self.apply_gain_to_export = self.export_gain_db.abs() > 0.05;
+        // and playback ignores it (Swift `loudnessOverridesVolume`). It can be on at 0 dB.
+        self.apply_gain_to_export = enabled || self.export_gain_db.abs() > 0.05;
         self.loudness_active = loudness_active;
         self.sync_mpv_export_gain();
         cx.notify();
@@ -1255,6 +1258,7 @@ impl MpvPreviewView {
                 cx.emit(MpvPreviewEvent::ExportGainChanged {
                     item_id,
                     gain_db: self.export_gain_db,
+                    enabled: true,
                 });
             }
         } else {
@@ -1282,7 +1286,11 @@ impl MpvPreviewView {
         self.sync_mpv_export_gain();
         self.reextract_waveform(cx);
         if let Some(item_id) = self.active_item_id {
-            cx.emit(MpvPreviewEvent::ExportGainChanged { item_id, gain_db: 0.0 });
+            cx.emit(MpvPreviewEvent::ExportGainChanged {
+                item_id,
+                gain_db: 0.0,
+                enabled: on,
+            });
         }
         cx.notify();
     }
@@ -5679,6 +5687,7 @@ impl Render for MpvPreviewView {
                                             cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                 item_id: id,
                                                 gain_db: this.export_gain_db,
+                                                enabled: true,
                                             });
                                         }
                                         cx.notify();
@@ -5697,6 +5706,7 @@ impl Render for MpvPreviewView {
                                             cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                 item_id: id,
                                                 gain_db: 0.0,
+                                                enabled: true,
                                             });
                                         }
                                         cx.notify();
@@ -5716,6 +5726,7 @@ impl Render for MpvPreviewView {
                                             cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                 item_id: id,
                                                 gain_db: this.export_gain_db,
+                                                enabled: true,
                                             });
                                         }
                                         cx.notify();
