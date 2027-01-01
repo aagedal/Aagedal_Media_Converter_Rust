@@ -710,11 +710,44 @@ pub fn check_p2_rewrap_space(
     }
 }
 
+/// Cache keys of the P2 shots being prepared, with how many preparations use each. The cache
+/// prune leaves them alone (Swift keeps `P2ClipRewrapper`'s in-flight keys).
+static P2_REWRAPS_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn p2_rewraps_in_flight() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, usize>> {
+    P2_REWRAPS_IN_FLIGHT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Marks a shot as being prepared until dropped.
+struct InFlightP2Rewrap(String);
+
+impl InFlightP2Rewrap {
+    fn register(cache_key: &str) -> Self {
+        *p2_rewraps_in_flight().entry(cache_key.to_string()).or_default() += 1;
+        Self(cache_key.to_string())
+    }
+}
+
+impl Drop for InFlightP2Rewrap {
+    fn drop(&mut self) {
+        let mut in_flight = p2_rewraps_in_flight();
+        if let Some(count) = in_flight.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// Removes P2 rewraps not imported for `retention` (Swift `P2ClipRewrapper.removeStale`,
 /// run at launch): every file of a shot whose newest file is that old, abandoned partial
 /// rewraps and segment folders, and Matroska rewraps an MXF rewrap has superseded.
 /// Shots with a file in `in_use` (the queue, its groups or the saved session) are kept
-/// whole, since the card they came from may be gone. Returns how many entries were removed.
+/// whole, since the card they came from may be gone, and so are shots being prepared, which
+/// may be reusing an old rewrap. Returns how many entries were removed.
 pub fn prune_p2_rewrap_cache(
     cache_dir: &Path,
     now: std::time::SystemTime,
@@ -768,6 +801,20 @@ pub fn prune_p2_rewrap_cache(
         shots.entry(key).or_default().push((path, modified));
     }
     for (key, files) in shots {
+        // Held while this shot's files are checked and removed, so an import can't start
+        // reusing them in between.
+        let in_flight = p2_rewraps_in_flight();
+        if in_flight.contains_key(&key) {
+            continue;
+        }
+        // An import may have reused (touched) the shot since the folder was read.
+        let files: Vec<(PathBuf, Option<std::time::SystemTime>)> = files
+            .into_iter()
+            .map(|(path, _)| {
+                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                (path, modified)
+            })
+            .collect();
         let newest = files.iter().filter_map(|(_, m)| *m).max();
         if is_stale(newest) {
             for (path, _) in &files {
@@ -793,6 +840,7 @@ pub fn prune_p2_rewrap_cache(
                 removed += 1;
             }
         }
+        drop(in_flight);
     }
     removed
 }
@@ -843,6 +891,8 @@ pub fn prepare_p2_shot(
     std::fs::create_dir_all(cache_dir)?;
 
     let cache_key = shot.cache_key();
+    // Keeps the launch cache prune from removing a rewrap this reuses or writes.
+    let _in_flight = InFlightP2Rewrap::register(&cache_key);
     if let Some(cached) = cached_p2_rewrap(shot, cache_dir, binaries) {
         touch_p2_rewrap(cache_dir, &cache_key);
         return Ok(cached);
@@ -1527,6 +1577,29 @@ mod tests {
         );
         let missing = dir.path().join("missing");
         assert_eq!(prune_p2_rewrap_cache(&missing, now, P2_REWRAP_RETENTION, &Default::default()), 0);
+    }
+
+    #[test]
+    fn prune_keeps_p2_rewraps_an_import_is_preparing() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let path = dir.path().join("P2-INFLIGHT-1.mxf");
+        std::fs::write(&path, b"x").expect("write");
+        std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(now - Duration::from_secs(20 * 86_400)))
+            .expect("set mtime");
+        let none = Default::default();
+        let first = InFlightP2Rewrap::register("P2-INFLIGHT-1");
+        let second = InFlightP2Rewrap::register("P2-INFLIGHT-1");
+        assert_eq!(prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION, &none), 0);
+        drop(first);
+        assert_eq!(prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION, &none), 0);
+        assert!(path.exists(), "kept while any import still prepares it");
+        drop(second);
+        assert_eq!(prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION, &none), 1);
     }
 
     #[test]
