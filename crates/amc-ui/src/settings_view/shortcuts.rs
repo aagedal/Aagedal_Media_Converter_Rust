@@ -21,6 +21,11 @@ impl SettingsView {
     ) {
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if self.recording_command.is_none() {
+            if self.filezilla_review_sites.is_some() && event.keystroke.key == "escape" {
+                self.cancel_filezilla_import(cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.show_builtin_shortcuts && event.keystroke.key == "escape" {
                 self.show_builtin_shortcuts = false;
                 cx.stop_propagation();

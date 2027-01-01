@@ -972,27 +972,15 @@ impl SettingsView {
                                         .await;
                                     let _ = this.update(cx, |view, cx| match parsed {
                                         Ok(sites) => {
-                                            let mut imported = 0usize;
-                                            let mut last_id = None;
-                                            for site in sites.iter().filter(|s| s.status.can_import()) {
-                                                let prof = UploadProfile::from_filezilla_site(site);
-                                                last_id = Some(prof.id);
-                                                view.settings.rclone.profiles.push(prof);
-                                                imported += 1;
-                                            }
-                                            if let Some(pid) = last_id {
-                                                view.settings.rclone.active_profile_id = Some(pid);
-                                                view.pending_sync_inputs = true;
-                                            }
-                                            view.rclone_test_status = Some(if imported > 0 {
-                                                Ok(format!(
-                                                    "Imported {imported} FileZilla profile(s)."
-                                                ))
-                                            } else {
-                                                Err("No importable FTP/SFTP sites found in XML."
-                                                    .into())
-                                            });
-                                            view.commit(cx);
+                                            // Let the user pick sites first (Swift FileZillaImportSheet).
+                                            view.filezilla_selected_ids = sites
+                                                .iter()
+                                                .filter(|s| s.status.can_import())
+                                                .map(|s| s.id)
+                                                .collect();
+                                            view.filezilla_review_sites = Some(sites);
+                                            view.rclone_test_status = None;
+                                            cx.notify();
                                         }
                                         Err(err) => {
                                             view.rclone_test_status = Some(Err(err));
@@ -1423,4 +1411,289 @@ impl SettingsView {
         div().flex().flex_col().gap_3().child(rclone_card).into_any_element()
     }
 
+    pub(super) fn cancel_filezilla_import(&mut self, cx: &mut Context<Self>) {
+        self.filezilla_review_sites = None;
+        self.filezilla_selected_ids.clear();
+        cx.notify();
+    }
+
+    /// Adds the selected, importable FileZilla sites as upload profiles.
+    fn commit_filezilla_import(&mut self, cx: &mut Context<Self>) {
+        let Some(sites) = self.filezilla_review_sites.take() else {
+            return;
+        };
+        let mut imported = 0usize;
+        let mut needs_password = 0usize;
+        let mut first_id = None;
+        for site in sites
+            .iter()
+            .filter(|s| s.status.can_import() && self.filezilla_selected_ids.contains(&s.id))
+        {
+            if matches!(
+                site.status,
+                FileZillaImportStatus::PasswordEncrypted | FileZillaImportStatus::PasswordRequired
+            ) {
+                needs_password += 1;
+            }
+            let prof = UploadProfile::from_filezilla_site(site);
+            first_id.get_or_insert(prof.id);
+            self.settings.rclone.profiles.push(prof);
+            imported += 1;
+        }
+        self.filezilla_selected_ids.clear();
+        if let Some(pid) = first_id {
+            self.settings.rclone.active_profile_id = Some(pid);
+            self.pending_sync_inputs = true;
+        }
+        self.rclone_test_status = Some(Ok(if needs_password > 0 {
+            format!(
+                "Imported {imported} FileZilla profile(s); {needs_password} need their password entered again."
+            )
+        } else {
+            format!("Imported {imported} FileZilla profile(s).")
+        }));
+        self.commit(cx);
+    }
+
+    /// Per-site selection sheet for a parsed FileZilla `sitemanager.xml`
+    /// (Swift `FileZillaImportSheet`).
+    pub(super) fn render_filezilla_import_sheet(
+        &self,
+        sites: &[FileZillaSite],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let any_importable = sites.iter().any(|s| s.status.can_import());
+        let selected_count = sites
+            .iter()
+            .filter(|s| s.status.can_import() && self.filezilla_selected_ids.contains(&s.id))
+            .count();
+
+        let list = if sites.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .text_xs()
+                .text_color(muted)
+                .child("No sites found in this file.")
+                .into_any_element()
+        } else {
+            div()
+                .id("s-fz-review-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(sites.iter().map(|site| {
+                    let sid = site.id;
+                    let can = site.status.can_import();
+                    let checked = can && self.filezilla_selected_ids.contains(&sid);
+                    let backend = if site.use_ftps {
+                        "FTPS"
+                    } else {
+                        site.suggested_backend.short_label()
+                    };
+                    let host = if site.host.is_empty() {
+                        "(no host)"
+                    } else {
+                        site.host.as_str()
+                    };
+                    let port = site.port.map(|p| format!(":{p}")).unwrap_or_default();
+                    let user = if site.username.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  •  {}", site.username)
+                    };
+                    let note = match &site.status {
+                        FileZillaImportStatus::Importable => None,
+                        FileZillaImportStatus::PasswordEncrypted => Some((
+                            "Password encrypted — re-enter after import".to_string(),
+                            design::banner::WARNING.fg,
+                        )),
+                        FileZillaImportStatus::PasswordRequired => Some((
+                            "Password not stored — re-enter after import".to_string(),
+                            design::banner::WARNING.fg,
+                        )),
+                        FileZillaImportStatus::UnsupportedProtocol(name) => Some((
+                            format!("Unsupported protocol: {name}"),
+                            design::banner::DANGER.fg,
+                        )),
+                        FileZillaImportStatus::Invalid(reason) => Some((
+                            format!("Skipped — {reason}"),
+                            design::banner::DANGER.fg,
+                        )),
+                    };
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(design::radius::MD)
+                        .bg(if checked {
+                            design::surface::CARD_SELECTED
+                        } else {
+                            design::surface::SUBSURFACE
+                        })
+                        .border(design::HAIRLINE)
+                        .border_color(if checked {
+                            design::ring::SELECTED
+                        } else {
+                            design::ring::SUBTLE
+                        })
+                        .opacity(if can { 1.0 } else { 0.6 })
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            Button::new(SharedString::from(format!("s-fz-chk-{sid}")))
+                                .xsmall()
+                                .disabled(!can)
+                                .label(if checked { "✓" } else { "○" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.filezilla_selected_ids.remove(&sid) {
+                                        this.filezilla_selected_ids.insert(sid);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(site.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(format!("{backend}  •  {host}{port}{user}")),
+                                )
+                                .when_some(note, |el, (text, color)| {
+                                    el.child(div().text_xs().text_color(color).child(text))
+                                }),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .id("s-fz-import-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .w(px(560.0))
+                    .h(px(480.0))
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_b(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Import FileZilla Sites"),
+                            )
+                            .child(div().text_xs().text_color(muted).child(
+                                "Select the sites to import as upload profiles. Encrypted passwords are not imported — you'll need to enter them again after import.",
+                            )),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_t(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("s-fz-sel-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Select Importable")
+                                    .disabled(!any_importable)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(sites) = &this.filezilla_review_sites {
+                                            this.filezilla_selected_ids = sites
+                                                .iter()
+                                                .filter(|s| s.status.can_import())
+                                                .map(|s| s.id)
+                                                .collect();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("s-fz-sel-none")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Deselect All")
+                                    .disabled(selected_count == 0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filezilla_selected_ids.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("s-fz-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_filezilla_import(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("s-fz-import")
+                                    .primary()
+                                    .small()
+                                    .disabled(selected_count == 0)
+                                    .label(format!("Import {selected_count}"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_filezilla_import(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }

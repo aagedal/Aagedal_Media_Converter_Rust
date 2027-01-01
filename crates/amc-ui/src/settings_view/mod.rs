@@ -27,7 +27,8 @@ use amc_core::{
     Vp9BitDepth, Vp9Container, Vp9Speed, WHISPER_LANGUAGES, WavBitDepth, WaveformAnimationState,
     WaveformColor, WaveformResolution, WaveformStyle, WhisperModel, XdcamAudioChannels,
     XdcamFormat, YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, format_bytes,
-    format_utc_timestamp, is_non_text_tesseract_model, parse_filezilla_sites,
+    FileZillaImportStatus, FileZillaSite, format_utc_timestamp, is_non_text_tesseract_model,
+    parse_filezilla_sites,
     render_filename_stem_full, render_simulated_waveform_preview_rgba, step_timecode,
     tesseract_language_display_name, tr,
 };
@@ -653,6 +654,9 @@ pub struct SettingsView {
     _output_cleanup_task: Option<Task<()>>,
     /// Sidebar shows icons only (Swift's "Hide Sidebar" button).
     sidebar_collapsed: bool,
+    /// Parsed FileZilla sites awaiting per-site selection (Settings › Upload import sheet).
+    filezilla_review_sites: Option<Vec<FileZillaSite>>,
+    filezilla_selected_ids: std::collections::HashSet<uuid::Uuid>,
     active_slot: usize,
     syncing_inputs: bool,
     watch_warning: Option<String>,
@@ -1425,6 +1429,8 @@ impl SettingsView {
             output_cleanup_error: None,
             _output_cleanup_task: None,
             sidebar_collapsed: false,
+            filezilla_review_sites: None,
+            filezilla_selected_ids: Default::default(),
             active_slot: 0,
             syncing_inputs: false,
             watch_warning: None,
@@ -2449,6 +2455,9 @@ impl Render for SettingsView {
                             .into_any_element()
                     }),
             )
+            .when_some(self.filezilla_review_sites.clone(), |el, sites| {
+                el.child(self.render_filezilla_import_sheet(&sites, cx))
+            })
             .when(self.show_builtin_shortcuts, |el| {
                 let muted = cx.theme().muted_foreground;
                 let mono = cx.theme().mono_font_family.clone();
