@@ -249,6 +249,7 @@ pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutPreset, ShortcutScope,
     ShortcutSlot, map_non_latin_key_to_us, normalize_key,
 };
+pub use shortcuts::{BUILT_IN_SHORTCUT_PRESET_NAME, ShortcutCategory, ShortcutPresetLibrary};
 pub use spectrum::{
     AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,
 };

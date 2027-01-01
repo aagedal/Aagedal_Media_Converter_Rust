@@ -125,7 +125,7 @@ impl SettingsView {
         let json = match self
             .settings
             .shortcuts
-            .export_amckeys_json("Aagedal Media Converter Shortcuts")
+            .export_amckeys_json(self.shortcut_preset_status().0)
         {
             Ok(j) => j,
             Err(e) => {
@@ -183,9 +183,10 @@ impl SettingsView {
             if let Some(res) = picked {
                 let _ = this.update(cx, |view, cx| match res {
                     Ok((name, map)) => {
-                        view.settings.shortcuts = map;
-                        view.shortcut_notice = Some(format!("Imported shortcut preset '{name}'."));
-                        view.commit(cx);
+                        view.request_shortcut_preset_action(
+                            ShortcutPresetAction::Import(name, map),
+                            cx,
+                        );
                     }
                     Err(e) => {
                         view.shortcut_notice = Some(format!("Import failed: {e}"));
@@ -195,6 +196,442 @@ impl SettingsView {
             }
         })
         .detach();
+    }
+
+    fn shortcut_library(&mut self) -> ShortcutPresetLibrary<'_> {
+        ShortcutPresetLibrary {
+            current: &mut self.settings.shortcuts,
+            presets: &mut self.settings.shortcut_presets,
+            active: &mut self.settings.active_shortcut_preset,
+        }
+    }
+
+    /// Active preset display name, whether it is the built-in preset, and whether the
+    /// current shortcuts differ from it.
+    fn shortcut_preset_status(&self) -> (String, bool, bool) {
+        let mut current = self.settings.shortcuts.clone();
+        let mut presets = self.settings.shortcut_presets.clone();
+        let mut active = self.settings.active_shortcut_preset.clone();
+        let lib = ShortcutPresetLibrary {
+            current: &mut current,
+            presets: &mut presets,
+            active: &mut active,
+        };
+        (lib.active_display_name(), lib.is_built_in_active(), lib.is_modified())
+    }
+
+    fn close_shortcut_preset_prompts(&mut self) {
+        self.recording_command = None;
+        self.shortcut_conflict = None;
+        self.shortcut_name_prompt = None;
+        self.pending_shortcut_discard = None;
+        self.confirm_delete_shortcut_preset = false;
+    }
+
+    /// Runs a preset change, first asking to discard unsaved shortcut changes (Swift parity).
+    fn request_shortcut_preset_action(&mut self, action: ShortcutPresetAction, cx: &mut Context<Self>) {
+        self.close_shortcut_preset_prompts();
+        if self.shortcut_preset_status().2 {
+            self.pending_shortcut_discard = Some(action);
+            cx.notify();
+        } else {
+            self.perform_shortcut_preset_action(action, cx);
+        }
+    }
+
+    fn perform_shortcut_preset_action(&mut self, action: ShortcutPresetAction, cx: &mut Context<Self>) {
+        self.pending_shortcut_discard = None;
+        let notice = match action {
+            ShortcutPresetAction::SwitchTo(name) => {
+                let mut lib = self.shortcut_library();
+                if lib.apply(name.as_deref()) {
+                    format!("Switched to “{}”.", lib.active_display_name())
+                } else {
+                    "That preset no longer exists.".to_string()
+                }
+            }
+            ShortcutPresetAction::Import(name, map) => {
+                let imported = self.shortcut_library().import(&name, map);
+                format!("Imported “{imported}”.")
+            }
+        };
+        self.shortcut_notice = Some(notice);
+        self.commit(cx);
+    }
+
+    fn open_shortcut_name_prompt(
+        &mut self,
+        prompt: ShortcutNamePrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_shortcut_preset_prompts();
+        let name = self
+            .shortcut_library()
+            .suggested_name(prompt == ShortcutNamePrompt::SaveAs);
+        self.shortcut_preset_name_input.update(cx, |inp, cx| {
+            inp.set_value(name, window, cx);
+            inp.focus(window, cx);
+        });
+        self.shortcut_name_prompt = Some(prompt);
+        cx.notify();
+    }
+
+    pub(super) fn submit_shortcut_name_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.shortcut_name_prompt else {
+            return;
+        };
+        let name = self
+            .shortcut_preset_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let mut lib = self.shortcut_library();
+        let result = match prompt {
+            ShortcutNamePrompt::SaveAs => {
+                if lib.active_name() != Some(name.as_str())
+                    && lib.presets.iter().any(|p| p.name == name)
+                {
+                    Err(format!(
+                        "A preset named “{name}” already exists. Choose it and use Save, or pick another name."
+                    ))
+                } else {
+                    lib.save(&name).map(|saved| format!("Saved “{saved}”."))
+                }
+            }
+            ShortcutNamePrompt::Rename => lib
+                .rename_active(&name)
+                .map(|old| format!("Renamed “{old}” to “{name}”.")),
+        };
+        match result {
+            Ok(msg) => {
+                self.shortcut_name_prompt = None;
+                self.shortcut_notice = Some(msg);
+                self.commit(cx);
+            }
+            Err(err) => {
+                self.shortcut_notice = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Preset picker with the Modified badge and Save / Save As / Rename / Delete / Revert /
+    /// Restore Defaults (Swift `ShortcutsSettingsView.presetBar`).
+    fn render_shortcut_preset_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let (active_title, built_in_active, modified) = self.shortcut_preset_status();
+        let active_name = (!built_in_active).then(|| active_title.clone());
+        let choices: Vec<(Option<String>, String)> = std::iter::once((
+            None,
+            amc_core::BUILT_IN_SHORTCUT_PRESET_NAME.to_string(),
+        ))
+        .chain(
+            self.settings
+                .shortcut_presets
+                .iter()
+                .map(|p| (Some(p.name.clone()), p.name.clone())),
+        )
+        .collect();
+
+        let banner = |tint: design::TintStyle| {
+            div()
+                .px_3()
+                .py_2()
+                .rounded(design::radius::SM)
+                .bg(tint.bg)
+                .border(design::HAIRLINE)
+                .border_color(tint.border)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+        };
+
+        div()
+            .p_2()
+            .rounded(design::radius::SM)
+            .bg(design::surface::SUBSURFACE)
+            .border(design::HAIRLINE)
+            .border_color(design::ring::SUBTLE)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .child("Preset:"),
+                    )
+                    .children(choices.into_iter().enumerate().map(|(idx, (name, label))| {
+                        let is_active = name == active_name;
+                        let b = Button::new(SharedString::from(format!("sc-preset-pick-{idx}")))
+                            .xsmall()
+                            .label(label);
+                        let b = if is_active { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            if !is_active {
+                                this.request_shortcut_preset_action(
+                                    ShortcutPresetAction::SwitchTo(name.clone()),
+                                    cx,
+                                );
+                            }
+                        }))
+                    }))
+                    .when(modified, |el| {
+                        el.child(
+                            div()
+                                .id("sc-preset-modified")
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded(design::radius::PILL)
+                                .bg(design::banner::WARNING.bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(design::banner::WARNING.fg)
+                                .tooltip(design::tooltip("The shortcuts differ from the saved preset."))
+                                .child("Modified"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("sc-preset-save")
+                            .outline()
+                            .xsmall()
+                            .label("Save")
+                            .disabled(built_in_active || !modified)
+                            .tooltip(if built_in_active {
+                                "The built-in preset cannot be changed. Use Save As."
+                            } else {
+                                "Save the changes to this preset."
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_shortcut_preset_prompts();
+                                let mut lib = this.shortcut_library();
+                                let Some(name) = lib.active_name().map(str::to_string) else {
+                                    return;
+                                };
+                                this.shortcut_notice = Some(match lib.save(&name) {
+                                    Ok(saved) => format!("Saved “{saved}”."),
+                                    Err(err) => err,
+                                });
+                                this.commit(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-preset-save-as")
+                            .outline()
+                            .xsmall()
+                            .label("Save As…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_shortcut_name_prompt(ShortcutNamePrompt::SaveAs, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-preset-rename")
+                            .ghost()
+                            .xsmall()
+                            .label("Rename…")
+                            .disabled(built_in_active)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_shortcut_name_prompt(ShortcutNamePrompt::Rename, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-preset-delete")
+                            .ghost()
+                            .xsmall()
+                            .label("Delete…")
+                            .disabled(built_in_active)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_shortcut_preset_prompts();
+                                this.confirm_delete_shortcut_preset = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-preset-revert")
+                            .ghost()
+                            .xsmall()
+                            .label("Revert to Saved Preset")
+                            .disabled(!modified)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let name = this.shortcut_library().active_name().map(str::to_string);
+                                this.request_shortcut_preset_action(
+                                    ShortcutPresetAction::SwitchTo(name),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-preset-defaults")
+                            .ghost()
+                            .xsmall()
+                            .label("Restore Defaults")
+                            .disabled(built_in_active && !modified)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_shortcut_preset_action(
+                                    ShortcutPresetAction::SwitchTo(None),
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .when_some(self.shortcut_name_prompt, |el, prompt| {
+                let (title, confirm) = match prompt {
+                    ShortcutNamePrompt::SaveAs => ("Save the current shortcuts as a new preset:", "Save"),
+                    ShortcutNamePrompt::Rename => ("Enter a new name for this preset:", "Rename"),
+                };
+                el.child(
+                    banner(design::banner::INFO)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_xs().text_color(design::banner::INFO.fg).child(title))
+                                .child(
+                                    div()
+                                        .w(px(220.0))
+                                        .child(Input::new(&self.shortcut_preset_name_input).xsmall()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("sc-preset-name-ok")
+                                        .primary()
+                                        .xsmall()
+                                        .label(confirm)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_shortcut_name_prompt(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("sc-preset-name-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shortcut_name_prompt = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(self.pending_shortcut_discard.is_some(), |el| {
+                el.child(
+                    banner(design::banner::WARNING)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .text_xs()
+                                .text_color(design::banner::WARNING.fg)
+                                .child(format!("Discard the changes to “{active_title}”?"))
+                                .child(
+                                    "Your current shortcuts have not been saved to a preset. Use Save As to keep them.",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("sc-preset-discard")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Discard Changes")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(action) = this.pending_shortcut_discard.take() {
+                                                this.perform_shortcut_preset_action(action, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("sc-preset-discard-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_shortcut_discard = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(self.confirm_delete_shortcut_preset, |el| {
+                el.child(
+                    banner(design::banner::DANGER)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .text_xs()
+                                .text_color(design::banner::DANGER.fg)
+                                .child(format!("Delete the preset “{active_title}”?"))
+                                .child(
+                                    "The current shortcuts stay as they are. Exported copies of the preset are not affected.",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("sc-preset-delete-ok")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Delete Preset")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete_shortcut_preset = false;
+                                            if let Some(name) = this.shortcut_library().delete_active() {
+                                                this.shortcut_notice = Some(format!(
+                                                    "Deleted “{name}”. Your current shortcuts are unchanged."
+                                                ));
+                                            }
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("sc-preset-delete-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete_shortcut_preset = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     pub(super) fn render_shortcuts_tab(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -209,10 +646,14 @@ impl SettingsView {
             .filter(|cmd| {
                 self.shortcut_scope_filter
                     .is_none_or(|scope| cmd.scope() == scope)
+                    && self
+                        .shortcut_category_filter
+                        .is_none_or(|category| cmd.category() == category)
                     && (!self.shortcut_customized_only || self.settings.shortcuts.is_customized(*cmd))
                     && (sc_query.is_empty()
                         || cmd.label().to_ascii_lowercase().contains(&sc_query)
                         || cmd.scope().label().to_ascii_lowercase().contains(&sc_query)
+                        || cmd.category().label().to_ascii_lowercase().contains(&sc_query)
                         || self
                             .settings
                             .shortcuts
@@ -223,11 +664,16 @@ impl SettingsView {
             })
             .collect();
 
-        let customized_count = ShortcutCommand::ALL
+        let scope_categories: Vec<amc_core::ShortcutCategory> = amc_core::ShortcutCategory::ALL
             .iter()
-            .filter(|cmd| self.settings.shortcuts.is_customized(**cmd))
-            .count();
-        let saved_presets = self.settings.shortcut_presets.clone();
+            .copied()
+            .filter(|category| {
+                ShortcutCommand::ALL.iter().any(|cmd| {
+                    cmd.category() == *category
+                        && self.shortcut_scope_filter.is_none_or(|scope| cmd.scope() == scope)
+                })
+            })
+            .collect();
 
         self.section_box(
             "Keyboard Shortcuts",
@@ -235,140 +681,7 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap_3()
-                // Named Shortcut Layout Presets bar
-                .child(
-                    div()
-                        .p_2()
-                        .rounded(design::radius::SM)
-                        .bg(design::surface::SUBSURFACE)
-                        .border(design::HAIRLINE)
-                        .border_color(design::ring::SUBTLE)
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(muted)
-                                        .child("Saved Presets:"),
-                                )
-                                .when(saved_presets.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("None yet — save your custom layout"),
-                                    )
-                                })
-                                .children(saved_presets.into_iter().enumerate().map(|(idx, preset)| {
-                                    let is_active = preset.map == self.settings.shortcuts;
-                                    let name_for_load = preset.name.clone();
-                                    let map_for_load = preset.map.clone();
-                                    let name_for_del = preset.name.clone();
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(2.0))
-                                        .child({
-                                            let b = Button::new(SharedString::from(format!(
-                                                "sc-preset-load-{idx}"
-                                            )))
-                                            .xsmall()
-                                            .label(preset.name);
-                                            let b = if is_active { b.primary() } else { b.outline() };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.shortcuts = map_for_load.clone();
-                                                this.recording_command = None;
-                                                this.shortcut_conflict = None;
-                                                this.shortcut_notice = Some(format!(
-                                                    "Applied shortcut preset '{name_for_load}'."
-                                                ));
-                                                this.commit(cx);
-                                            }))
-                                        })
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "sc-preset-del-{idx}"
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("×")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if idx < this.settings.shortcut_presets.len() {
-                                                    this.settings.shortcut_presets.remove(idx);
-                                                    this.shortcut_notice = Some(format!(
-                                                        "Deleted shortcut preset '{name_for_del}'."
-                                                    ));
-                                                    this.commit(cx);
-                                                }
-                                            })),
-                                        )
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w(px(195.0))
-                                        .child(Input::new(&self.shortcut_preset_name_input).xsmall()),
-                                )
-                                .child(
-                                    Button::new("sc-preset-save")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Save Preset")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let raw_name = this
-                                                .shortcut_preset_name_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
-                                            let name = if raw_name.is_empty() {
-                                                format!(
-                                                    "Layout {}",
-                                                    this.settings.shortcut_presets.len() + 1
-                                                )
-                                            } else {
-                                                raw_name
-                                            };
-                                            let entry = ShortcutPreset {
-                                                name: name.clone(),
-                                                map: this.settings.shortcuts.clone(),
-                                            };
-                                            if let Some(existing) = this
-                                                .settings
-                                                .shortcut_presets
-                                                .iter_mut()
-                                                .find(|p| p.name.eq_ignore_ascii_case(&name))
-                                            {
-                                                existing.map = entry.map;
-                                            } else {
-                                                this.settings.shortcut_presets.push(entry);
-                                            }
-                                            this.shortcut_preset_name_input.update(cx, |inp, cx| {
-                                                inp.set_value(String::new(), window, cx);
-                                            });
-                                            this.shortcut_notice = Some(format!(
-                                                "Saved shortcut layout preset '{name}'."
-                                            ));
-                                            this.commit(cx);
-                                        })),
-                                ),
-                        ),
-                )
+                .child(self.render_shortcut_preset_bar(cx))
                 .child(
                     div()
                         .flex()
@@ -390,6 +703,7 @@ impl SettingsView {
                                     };
                                     b.on_click(cx.listener(|this, _, _, cx| {
                                         this.shortcut_scope_filter = None;
+                                        this.shortcut_category_filter = None;
                                         cx.notify();
                                     }))
                                 })
@@ -406,6 +720,7 @@ impl SettingsView {
                                     };
                                     b.on_click(cx.listener(move |this, _, _, cx| {
                                         this.shortcut_scope_filter = Some(scope);
+                                        this.shortcut_category_filter = None;
                                         cx.notify();
                                     }))
                                 }))
@@ -460,23 +775,42 @@ impl SettingsView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_amckeys_dialog(cx);
                                         })),
-                                )
-                                .when(customized_count > 0, |el| {
-                                    el.child(
-                                        Button::new("sc-reset-all")
-                                            .ghost()
-                                            .xsmall()
-                                            .label(format!("Reset All ({customized_count})"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings.shortcuts.reset_all();
-                                                this.recording_command = None;
-                                                this.shortcut_notice =
-                                                    Some("Restored all default shortcuts.".into());
-                                                this.commit(cx);
-                                            })),
-                                    )
-                                }),
+                                ),
                         ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).mr_1().child("Category:"))
+                        .child({
+                            let b = Button::new("sc-cat-all").xsmall().label("All Categories");
+                            let b = if self.shortcut_category_filter.is_none() {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.shortcut_category_filter = None;
+                                cx.notify();
+                            }))
+                        })
+                        .children(scope_categories.into_iter().map(|category| {
+                            let b = Button::new(SharedString::from(format!("sc-cat-{category:?}")))
+                                .xsmall()
+                                .label(category.label());
+                            let b = if self.shortcut_category_filter == Some(category) {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.shortcut_category_filter = Some(category);
+                                cx.notify();
+                            }))
+                        })),
                 )
                 .when_some(self.recording_command, |el, cmd| {
                     let slot_label = match self.recording_slot {

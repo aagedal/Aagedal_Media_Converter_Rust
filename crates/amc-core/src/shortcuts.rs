@@ -972,6 +972,305 @@ impl ShortcutMap {
     }
 }
 
+/// Command grouping for the Shortcuts settings filter (Swift `ShortcutCategory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ShortcutCategory {
+    Playback,
+    Navigation,
+    Trimming,
+    Items,
+    Views,
+    Crop,
+    Encoding,
+    General,
+}
+
+impl ShortcutCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::Playback,
+        Self::Navigation,
+        Self::Trimming,
+        Self::Items,
+        Self::Views,
+        Self::Crop,
+        Self::Encoding,
+        Self::General,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Playback => "Playback",
+            Self::Navigation => "Navigation",
+            Self::Trimming => "Trimming",
+            Self::Items => "Items",
+            Self::Views => "Views",
+            Self::Crop => "Crop",
+            Self::Encoding => "Encoding",
+            Self::General => "General",
+        }
+    }
+}
+
+impl ShortcutCommand {
+    /// Category used by the Shortcuts settings filter, following Swift's assignments.
+    pub fn category(self) -> ShortcutCategory {
+        use ShortcutCategory as C;
+        match self {
+            Self::OpenFiles
+            | Self::ImportCameraCard
+            | Self::ToggleSettings
+            | Self::FocusSearch
+            | Self::OpenQuickUrlOverlay
+            | Self::NextTip
+            | Self::NewEncodingGroup
+            | Self::PreviewScreenshot
+            | Self::FullscreenScreenshot => C::General,
+            Self::StartOrCancelConversion
+            | Self::TogglePresetQuickSelect
+            | Self::ToggleWatchDrawer
+            | Self::SelectOutputFolder
+            | Self::ToggleMerge => C::Encoding,
+            Self::ToggleInspector
+            | Self::OpenTrimPreview
+            | Self::OpenFullscreen
+            | Self::OpenTimecode
+            | Self::OpenAudioRouting
+            | Self::OpenMetadata
+            | Self::OpenCropMode
+            | Self::PreviewCycleTimecode
+            | Self::PreviewToggleFullscreen
+            | Self::PreviewToggleMute
+            | Self::FullscreenCycleTimecode
+            | Self::FullscreenToggleHud
+            | Self::FullscreenToggleMute
+            | Self::FullscreenVolumeUp
+            | Self::FullscreenVolumeDown
+            | Self::FullscreenExit => C::Views,
+            Self::ToggleDateTag | Self::GroupSelected | Self::ToggleMuteSelected => C::Items,
+            Self::CycleQueueSort
+            | Self::PreviewStepBack
+            | Self::PreviewStepForward
+            | Self::PreviewStepBack10
+            | Self::PreviewStepForward10
+            | Self::PreviewJumpTimecode
+            | Self::PreviewPrevKeyframe
+            | Self::PreviewNextKeyframe
+            | Self::FullscreenStepBack
+            | Self::FullscreenStepForward
+            | Self::FullscreenJumpTimecode => C::Navigation,
+            Self::PreviewPlayPause
+            | Self::PreviewShuttleReverse
+            | Self::PreviewShuttlePause
+            | Self::PreviewShuttleForward
+            | Self::PreviewSlowReverse
+            | Self::PreviewSlowForward
+            | Self::PreviewToggleLoop
+            | Self::FullscreenPlayPause
+            | Self::FullscreenShuttleReverse
+            | Self::FullscreenShuttlePause
+            | Self::FullscreenShuttleForward
+            | Self::FullscreenSlowReverse
+            | Self::FullscreenSlowForward
+            | Self::FullscreenToggleLoop => C::Playback,
+            Self::PreviewSetIn
+            | Self::PreviewSetOut
+            | Self::PreviewClearIn
+            | Self::PreviewClearOut
+            | Self::PreviewClearTrim
+            | Self::PreviewJumpToIn
+            | Self::PreviewJumpToOut
+            | Self::PreviewSnapTrimKeyframes
+            | Self::FullscreenSetIn
+            | Self::FullscreenSetOut
+            | Self::FullscreenClearIn
+            | Self::FullscreenClearOut
+            | Self::FullscreenClearTrim
+            | Self::FullscreenJumpToIn
+            | Self::FullscreenJumpToOut
+            | Self::FullscreenAddMarker => C::Trimming,
+            Self::PreviewToggleCropMode | Self::PreviewResetCrop => C::Crop,
+        }
+    }
+}
+
+impl ShortcutMap {
+    /// True when both maps give every command the same shortcuts, however they are stored.
+    pub fn same_bindings_as(&self, other: &Self) -> bool {
+        ShortcutCommand::ALL
+            .iter()
+            .all(|&cmd| self.bindings_for(cmd) == other.bindings_for(cmd))
+    }
+}
+
+/// Display name of the built-in shortcut preset (Swift `ShortcutRegistry.displayName`).
+pub const BUILT_IN_SHORTCUT_PRESET_NAME: &str = "Media Converter Default";
+
+/// The current shortcuts, the saved presets and which preset is active (`None` = the
+/// built-in defaults), with Swift `ShortcutRegistry`'s save/rename/delete/import rules.
+pub struct ShortcutPresetLibrary<'a> {
+    pub current: &'a mut ShortcutMap,
+    pub presets: &'a mut Vec<ShortcutPreset>,
+    pub active: &'a mut Option<String>,
+}
+
+impl ShortcutPresetLibrary<'_> {
+    /// Name of the active saved preset; `None` for the built-in preset or a preset that no
+    /// longer exists.
+    pub fn active_name(&self) -> Option<&str> {
+        self.active
+            .as_deref()
+            .filter(|name| self.presets.iter().any(|p| p.name == *name))
+    }
+
+    pub fn is_built_in_active(&self) -> bool {
+        self.active_name().is_none()
+    }
+
+    pub fn active_display_name(&self) -> String {
+        self.active_name()
+            .unwrap_or(BUILT_IN_SHORTCUT_PRESET_NAME)
+            .to_string()
+    }
+
+    fn saved_map(&self, name: Option<&str>) -> Option<ShortcutMap> {
+        match name {
+            None => Some(ShortcutMap::default()),
+            Some(name) => self
+                .presets
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.map.clone()),
+        }
+    }
+
+    /// Whether the current shortcuts differ from the active preset as last saved or applied.
+    pub fn is_modified(&self) -> bool {
+        self.saved_map(self.active_name())
+            .is_none_or(|saved| !saved.same_bindings_as(self.current))
+    }
+
+    /// Switches to a saved preset (`None` = built-in defaults). Returns false if it doesn't exist.
+    pub fn apply(&mut self, name: Option<&str>) -> bool {
+        let Some(map) = self.saved_map(name) else {
+            return false;
+        };
+        *self.current = map;
+        *self.active = name.map(str::to_string);
+        true
+    }
+
+    /// Saves the current shortcuts under `name`, replacing a preset of that name, and makes it active.
+    pub fn save(&mut self, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Enter a name for the preset.".into());
+        }
+        if name == BUILT_IN_SHORTCUT_PRESET_NAME {
+            return Err("The built-in preset cannot be replaced. Choose another name.".into());
+        }
+        let preset = ShortcutPreset {
+            name: name.to_string(),
+            map: self.current.clone(),
+        };
+        match self.presets.iter_mut().find(|p| p.name == name) {
+            Some(existing) => *existing = preset,
+            None => self.presets.push(preset),
+        }
+        *self.active = Some(name.to_string());
+        self.sort();
+        Ok(name.to_string())
+    }
+
+    /// Renames the active saved preset. Returns the old name.
+    pub fn rename_active(&mut self, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        let Some(old) = self.active_name().map(str::to_string) else {
+            return Err("Only saved presets can be renamed.".into());
+        };
+        if name.is_empty() {
+            return Err("Enter a name for the preset.".into());
+        }
+        if name != old
+            && (name == BUILT_IN_SHORTCUT_PRESET_NAME || self.presets.iter().any(|p| p.name == name))
+        {
+            return Err(format!("A preset named “{name}” already exists."));
+        }
+        if let Some(preset) = self.presets.iter_mut().find(|p| p.name == old) {
+            preset.name = name.to_string();
+        }
+        *self.active = Some(name.to_string());
+        self.sort();
+        Ok(old)
+    }
+
+    /// Deletes the active saved preset; the current shortcuts stay as they are and the
+    /// built-in preset becomes active. Returns the deleted name.
+    pub fn delete_active(&mut self) -> Option<String> {
+        let name = self.active_name()?.to_string();
+        self.presets.retain(|p| p.name != name);
+        *self.active = None;
+        Some(name)
+    }
+
+    /// Adds a shared preset, renamed with a number if its name is taken, and switches to it.
+    pub fn import(&mut self, name: &str, map: ShortcutMap) -> String {
+        let base = match name.trim() {
+            "" => "Imported Shortcuts",
+            trimmed => trimmed,
+        };
+        let taken = |candidate: &str, presets: &[ShortcutPreset]| {
+            candidate == BUILT_IN_SHORTCUT_PRESET_NAME || presets.iter().any(|p| p.name == candidate)
+        };
+        let mut unique = base.to_string();
+        let mut suffix = 2;
+        while taken(&unique, self.presets) {
+            unique = format!("{base} {suffix}");
+            suffix += 1;
+        }
+        self.presets.push(ShortcutPreset {
+            name: unique.clone(),
+            map,
+        });
+        self.sort();
+        self.apply(Some(&unique));
+        unique
+    }
+
+    /// Name to pre-fill in the Save As or Rename prompt.
+    pub fn suggested_name(&self, save_as: bool) -> String {
+        let mut name = match self.active_name() {
+            Some(active) => active.to_string(),
+            None if save_as => "My Shortcuts".to_string(),
+            None => String::new(),
+        };
+        if save_as && self.presets.iter().any(|p| p.name == name) {
+            name.push_str(" Copy");
+        }
+        name
+    }
+
+    /// Adopts a saved preset whose shortcuts match the current ones when no preset is
+    /// recorded as active (settings from before active-preset tracking).
+    pub fn adopt_matching_preset(&mut self) {
+        if self.active.is_some() || ShortcutMap::default().same_bindings_as(self.current) {
+            return;
+        }
+        if let Some(name) = self
+            .presets
+            .iter()
+            .find(|p| p.map.same_bindings_as(self.current))
+            .map(|p| p.name.clone())
+        {
+            *self.active = Some(name);
+        }
+    }
+
+    fn sort(&mut self) {
+        self.presets
+            .sort_by_key(|p| p.name.to_lowercase());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,5 +1422,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_shortcut_category_is_used() {
+        for category in ShortcutCategory::ALL {
+            assert!(
+                ShortcutCommand::ALL.iter().any(|c| c.category() == *category),
+                "{category:?} has no commands"
+            );
+        }
+        assert_eq!(ShortcutCommand::PreviewSetIn.category(), ShortcutCategory::Trimming);
+        assert_eq!(ShortcutCommand::PreviewToggleCropMode.category(), ShortcutCategory::Crop);
+        assert_eq!(ShortcutCommand::StartOrCancelConversion.category(), ShortcutCategory::Encoding);
+    }
+
+    #[test]
+    fn preset_library_tracks_the_active_preset_and_modifications() {
+        let mut current = ShortcutMap::default();
+        let mut presets = Vec::new();
+        let mut active = None;
+        let mut lib = ShortcutPresetLibrary {
+            current: &mut current,
+            presets: &mut presets,
+            active: &mut active,
+        };
+        assert!(lib.is_built_in_active());
+        assert!(!lib.is_modified());
+        assert_eq!(lib.active_display_name(), BUILT_IN_SHORTCUT_PRESET_NAME);
+
+        lib.current
+            .set_binding(ShortcutCommand::OpenFiles, KeyBinding::primary("k"));
+        assert!(lib.is_modified());
+        assert_eq!(lib.suggested_name(true), "My Shortcuts");
+        assert!(lib.save(BUILT_IN_SHORTCUT_PRESET_NAME).is_err());
+        assert!(lib.save("  ").is_err());
+        assert_eq!(lib.save(" Editing ").unwrap(), "Editing");
+        assert_eq!(lib.active_name(), Some("Editing"));
+        assert!(!lib.is_modified());
+        assert_eq!(lib.suggested_name(true), "Editing Copy");
+
+        // Storing an override equal to the default doesn't count as a change.
+        lib.current
+            .overrides
+            .insert(ShortcutCommand::NextTip, ShortcutCommand::NextTip.default_binding());
+        assert!(!lib.is_modified());
+
+        lib.current
+            .set_binding(ShortcutCommand::OpenFiles, KeyBinding::primary("j"));
+        assert!(lib.is_modified());
+        // Revert to saved.
+        assert!(lib.apply(Some("Editing")));
+        assert_eq!(
+            lib.current.binding_for(ShortcutCommand::OpenFiles),
+            KeyBinding::primary("k")
+        );
+
+        lib.save("Alpha").unwrap();
+        assert!(lib.rename_active("Editing").is_err());
+        assert_eq!(lib.rename_active("Beta").unwrap(), "Alpha");
+        assert_eq!(
+            lib.presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Beta", "Editing"]
+        );
+
+        assert_eq!(lib.import("Editing", ShortcutMap::default()), "Editing 2");
+        assert_eq!(lib.active_name(), Some("Editing 2"));
+        assert!(lib.current.same_bindings_as(&ShortcutMap::default()));
+
+        assert_eq!(lib.delete_active().as_deref(), Some("Editing 2"));
+        assert!(lib.is_built_in_active());
+        assert!(lib.delete_active().is_none());
+        assert!(lib.rename_active("X").is_err());
+
+        // Restore Defaults.
+        lib.apply(Some("Beta"));
+        lib.apply(None);
+        assert!(lib.is_built_in_active());
+        assert!(!lib.is_modified());
+    }
+
+    #[test]
+    fn preset_library_adopts_a_matching_legacy_preset() {
+        let mut custom = ShortcutMap::default();
+        custom.set_binding(ShortcutCommand::OpenFiles, KeyBinding::primary("k"));
+        let mut current = custom.clone();
+        let mut presets = vec![ShortcutPreset {
+            name: "Mine".into(),
+            map: custom,
+        }];
+        let mut active = None;
+        let mut lib = ShortcutPresetLibrary {
+            current: &mut current,
+            presets: &mut presets,
+            active: &mut active,
+        };
+        lib.adopt_matching_preset();
+        assert_eq!(lib.active_name(), Some("Mine"));
+
+        // A stale active name falls back to the built-in preset.
+        *lib.active = Some("Gone".into());
+        assert!(lib.is_built_in_active());
     }
 }

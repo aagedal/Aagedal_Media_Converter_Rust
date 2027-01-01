@@ -20,7 +20,7 @@ use amc_core::{
     MxfWrapperMode, NativeWaveformRenderConfig, OutputSubfolderMode, PackageMetadataSettings,
     PlayerTimecodeDisplayMode, PostConversionSettings, ProResProfile, ProxyCodec,
     ProxyResolutionLimit, Rgb, ScreenshotAlphaHandling, ScreenshotFormat, SettingsSyncOutcome,
-    ShortcutCommand, ShortcutMap, ShortcutPreset, ShortcutScope, ShortcutSlot,
+    ShortcutCommand, ShortcutMap, ShortcutPresetLibrary, ShortcutScope, ShortcutSlot,
     SpecialCharRemovalMode, StreamCopyContainer,
     SubtitleSpeakerStyle, TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit,
     UiKey, UiLanguage, UpdateCheckFrequency, UploadBackendType, UploadProfile, UploadSidecarKind,
@@ -657,6 +657,14 @@ pub struct SettingsView {
     /// Parsed FileZilla sites awaiting per-site selection (Settings › Upload import sheet).
     filezilla_review_sites: Option<Vec<FileZillaSite>>,
     filezilla_selected_ids: std::collections::HashSet<uuid::Uuid>,
+    /// Shortcuts tab: category filter (Swift's Category picker).
+    shortcut_category_filter: Option<amc_core::ShortcutCategory>,
+    /// Shortcuts tab: open Save As / Rename name prompt.
+    shortcut_name_prompt: Option<ShortcutNamePrompt>,
+    /// Shortcuts tab: preset switch waiting for "Discard Changes".
+    pending_shortcut_discard: Option<ShortcutPresetAction>,
+    /// Shortcuts tab: "Delete preset?" confirmation is showing.
+    confirm_delete_shortcut_preset: bool,
     active_slot: usize,
     syncing_inputs: bool,
     watch_warning: Option<String>,
@@ -932,6 +940,15 @@ impl SettingsView {
         let shortcut_preset_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Preset name (e.g. DaVinci, Premiere)…")
         });
+        let sub_shortcut_preset_name = cx.subscribe_in(
+            &shortcut_preset_name_input,
+            window,
+            |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_shortcut_name_prompt(cx);
+                }
+            },
+        );
         let sub_shortcut_search =
             cx.subscribe_in(&shortcut_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1431,6 +1448,10 @@ impl SettingsView {
             sidebar_collapsed: false,
             filezilla_review_sites: None,
             filezilla_selected_ids: Default::default(),
+            shortcut_category_filter: None,
+            shortcut_name_prompt: None,
+            pending_shortcut_discard: None,
+            confirm_delete_shortcut_preset: false,
             active_slot: 0,
             syncing_inputs: false,
             watch_warning: None,
@@ -1477,6 +1498,7 @@ impl SettingsView {
             _subscriptions: vec![
                 sub_search,
                 sub_shortcut_search,
+                sub_shortcut_preset_name,
                 sub_tpl,
                 sub_fn_date_pattern,
                 sub_fn_counter,
@@ -2121,6 +2143,20 @@ impl SettingsView {
             .into_any_element()
     }
 
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShortcutNamePrompt {
+    SaveAs,
+    Rename,
+}
+
+/// A preset change that replaces the current shortcuts (Swift `PresetAction`).
+#[derive(Clone)]
+enum ShortcutPresetAction {
+    /// Switch to a saved preset; `None` is the built-in defaults.
+    SwitchTo(Option<String>),
+    Import(String, ShortcutMap),
 }
 
 enum FolderTarget {
