@@ -2,7 +2,7 @@ use crate::design;
 use crate::icons::{AmcIcon, icon};
 use amc_core::{
     CameraCardKind, CardClipEntry, CardGroupingMode, ExportPreset, MergeClip, MergeCompatibility,
-    MergeMode, StreamCopyContainer, TrimPlan, format_duration, preview_card_output_names,
+    MergeMode, PresetOptions, StreamCopyContainer, TrimPlan, format_duration, preview_card_output_names,
     propose_card_groups, validate_card_name,
 };
 use amc_media::{
@@ -48,6 +48,8 @@ pub enum CameraCardEvent {
         auto_encode: bool,
     },
     Close,
+    /// The Stream Copy container picker changed; it is shared with the preset setting.
+    StreamCopyContainerChanged(StreamCopyContainer),
 }
 
 const CARD_PRESETS: &[ExportPreset] = &[
@@ -85,6 +87,8 @@ pub struct CameraCardImportView {
     master_name_input: Entity<InputState>,
     selected_preset: ExportPreset,
     stream_copy_container: StreamCopyContainer,
+    /// Preset settings, used for the output-name preview's extension.
+    preset_options: PresetOptions,
     grouping_mode: CardGroupingMode,
     concat_enabled: bool,
     upload_enabled: bool,
@@ -139,6 +143,7 @@ impl CameraCardImportView {
             master_name_input,
             selected_preset: ExportPreset::StreamCopy,
             stream_copy_container: StreamCopyContainer::KeepCurrent,
+            preset_options: PresetOptions::default(),
             grouping_mode: CardGroupingMode::SingleTimeline,
             concat_enabled: true,
             upload_enabled: false,
@@ -162,6 +167,14 @@ impl CameraCardImportView {
 
     pub fn sync_binaries(&mut self, binaries: MediaBinaries, cx: &mut Context<Self>) {
         self.binaries = binaries;
+        cx.notify();
+    }
+
+    /// Syncs preset settings. The Stream Copy container picker mirrors the preset setting
+    /// (Swift shares one `streamCopyContainer` value between both).
+    pub fn sync_preset_options(&mut self, options: PresetOptions, cx: &mut Context<Self>) {
+        self.stream_copy_container = options.stream_copy_container;
+        self.preset_options = options;
         cx.notify();
     }
 
@@ -1066,23 +1079,23 @@ impl Render for CameraCardImportView {
                             self.selected_preset,
                             ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
                         );
-                        let preview_ext = match self.selected_preset {
-                            ExportPreset::StreamCopy => self
-                                .stream_copy_container
-                                .extension()
-                                .unwrap_or("mp4"),
-                            ExportPreset::ProRes | ExportPreset::DnxHr | ExportPreset::CineForm => "mov",
-                            ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422 => "mxf",
-                            ExportPreset::Vp9 => "webm",
-                            ExportPreset::LosslessFfv1 => "mkv",
-                            ExportPreset::AudioOnly => "wav",
-                            _ => "mp4",
-                        };
+                        // The first clip decides the extension for Stream Copy's "Keep Current".
+                        let sample_clip = self
+                            .entries
+                            .iter()
+                            .find(|e| e.selected)
+                            .or_else(|| self.entries.first())
+                            .map(|e| e.source_path.clone());
+                        let mut preview_opts = self.preset_options.clone();
+                        preview_opts.stream_copy_container = self.stream_copy_container;
+                        let preview_ext = self
+                            .selected_preset
+                            .output_extension(&preview_opts, sample_clip.as_deref());
                         let output_preview = preview_card_output_names(
                             &raw_master,
                             selected_count,
                             self.concat_enabled,
-                            preview_ext,
+                            &preview_ext,
                         );
                         el.child(
                             // Import configuration panel
@@ -1202,6 +1215,8 @@ impl Render for CameraCardImportView {
                                                 let btn = if active { btn.primary() } else { btn.ghost() };
                                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                                     this.stream_copy_container = c;
+                                                    this.preset_options.stream_copy_container = c;
+                                                    cx.emit(CameraCardEvent::StreamCopyContainerChanged(c));
                                                     cx.notify();
                                                 }))
                                             })),

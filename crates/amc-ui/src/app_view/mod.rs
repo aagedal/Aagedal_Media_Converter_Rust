@@ -490,9 +490,11 @@ impl ConverterAppView {
             .map(|p| (p.id, p.name.clone()))
             .collect();
         let active_upload_profile_id = self.settings.rclone.active_profile_id;
+        let preset_options = self.settings.preset_options.clone();
         self.camera_card_view.update(cx, |cv, cx| {
             cv.sync_binaries(bins, cx);
             cv.sync_upload_profiles(card_upload_profiles, active_upload_profile_id, cx);
+            cv.sync_preset_options(preset_options, cx);
         });
     }
 

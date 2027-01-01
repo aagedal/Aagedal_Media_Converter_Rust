@@ -862,6 +862,12 @@ impl ConverterAppView {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
                 }
+                CameraCardEvent::StreamCopyContainerChanged(container) => {
+                    if this.settings.preset_options.stream_copy_container != *container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        this.save_settings_safely();
+                    }
+                }
             },
         );
 
