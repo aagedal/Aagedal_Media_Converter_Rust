@@ -1870,3 +1870,57 @@ fn audio_only_uses_its_own_bitrate_and_mp4_codec() {
     opts.audio_bitrate = crate::preset::AudioBitrate::K128;
     assert!(has(&build(&opts, "/tmp/out.mp4"), "-b:a", "128k"));
 }
+
+#[test]
+fn waveform_and_stream_copy_follow_h264_settings_not_vp9() {
+    use crate::preset::{AudioBitrate, EncodingSpeed};
+    let routing = AudioRoutingConfig {
+        channel_operation: Some(AudioChannelOperation::MergeToStereo(vec![0, 1])),
+        ..Default::default()
+    };
+    let build = |preset: ExportPreset, opts: &PresetOptions| {
+        // Stream Copy re-encodes audio to AAC when channels are merged.
+        let routing = (preset == ExportPreset::StreamCopy).then_some(&routing);
+        FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            preset,
+            opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: routing,
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap()
+        .args
+    };
+    let base = PresetOptions::default();
+    // VP9's settings pane edits the shared audio bitrate and quality.
+    let mut vp9_edited = base.clone();
+    vp9_edited.audio_bitrate = AudioBitrate::K320;
+    vp9_edited.quality = CodecQualityLevel::Compact;
+    let mut h264_edited = base.clone();
+    let h264 = h264_edited.web_codec_mut(ExportPreset::H264).unwrap();
+    h264.audio_bitrate = AudioBitrate::K128;
+    h264.speed = EncodingSpeed::Slow;
+
+    for preset in [ExportPreset::WaveformVideo, ExportPreset::StreamCopy] {
+        let before = build(preset, &base);
+        assert!(before.windows(2).any(|w| w == ["-b:a", "192k"]), "{preset:?}: {before:?}");
+        assert_eq!(before, build(preset, &vp9_edited), "{preset:?} must not follow VP9");
+        let after = build(preset, &h264_edited);
+        assert!(after.windows(2).any(|w| w == ["-b:a", "128k"]), "{preset:?}: {after:?}");
+    }
+    let waveform = build(ExportPreset::WaveformVideo, &h264_edited);
+    assert!(
+        waveform
+            .windows(2)
+            .any(|w| w == ["-preset", EncodingSpeed::Slow.x26x_preset()])
+    );
+    // VP9 itself still reads the shared fields.
+    let vp9 = build(ExportPreset::Vp9, &vp9_edited);
+    assert!(vp9.windows(2).any(|w| w == ["-b:a", "320k"]), "{vp9:?}");
+}

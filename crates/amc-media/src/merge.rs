@@ -1,8 +1,8 @@
 use crate::bmx::parse_bmx_progress_line;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
-    FfmpegProgress, MarkerExportFormat, MergeClip, MergeMode, MergePlan, MergePlanError,
-    PresetOptions, TimelineMarker, TrimPlan, analyze_conformance,
+    ExportPreset, FfmpegProgress, HardwareAccel, MarkerExportFormat, MergeClip, MergeMode,
+    MergePlan, MergePlanError, PresetOptions, TimelineMarker, TrimPlan, analyze_conformance,
     build_clip_conformance_command_with_hw,
     export_timeline_markers, offset_timecode_by_seconds,
 };
@@ -351,6 +351,17 @@ fn read_source_chapters(ffmpeg_path: &Path, clips: &[MergeClip]) -> Vec<Vec<amc_
         .collect()
 }
 
+/// Encoder used to conform clips to the reference `codec`: H.264 and HEVC use their own
+/// per-codec settings, anything else (ProRes on VideoToolbox) the shared field the ProRes
+/// and Proxy settings edit.
+fn conformance_hardware_accel(options: &PresetOptions, codec: &str) -> HardwareAccel {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" | "avc3" => options.web_codec(ExportPreset::H264).hardware_accel,
+        "hevc" | "h265" | "hvc1" | "hev1" => options.web_codec(ExportPreset::H265).hardware_accel,
+        _ => options.hardware_accel,
+    }
+}
+
 /// Executes a smart conformance merge: keeps clips already matching `reference_index`
 /// untouched (lossless), transcodes ONLY non-conforming (or trimmed) clips to match the reference
 /// specification, and then concatenates everything losslessly (using native BMX if MXF).
@@ -460,7 +471,7 @@ where
             clip,
             &target,
             &out_seg,
-            options.hardware_accel,
+            conformance_hardware_accel(options, &target.video_codec),
         );
         let base_frac = (step_idx as f64 / total_steps) * 0.85;
         let span = 0.85 / total_steps;
@@ -948,6 +959,63 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use uuid::Uuid;
+
+    #[test]
+    fn conformance_encoder_follows_the_reference_codec_settings() {
+        let mut opts = PresetOptions {
+            // The ProRes / Proxy settings edit the shared encoder.
+            hardware_accel: HardwareAccel::VideoToolbox,
+            ..Default::default()
+        };
+        opts.web_codec_mut(ExportPreset::H264).unwrap().hardware_accel = HardwareAccel::Nvenc;
+        opts.web_codec_mut(ExportPreset::H265).unwrap().hardware_accel = HardwareAccel::Qsv;
+        assert_eq!(conformance_hardware_accel(&opts, "avc1"), HardwareAccel::Nvenc);
+        assert_eq!(conformance_hardware_accel(&opts, "HEVC"), HardwareAccel::Qsv);
+        assert_eq!(conformance_hardware_accel(&opts, "prores"), HardwareAccel::VideoToolbox);
+    }
+
+    #[test]
+    fn tv_hevc_merge_encodes_with_h265_settings() {
+        let clip = |name: &str| MergeClip {
+            id: Uuid::new_v4(),
+            path: PathBuf::from(name),
+            trim: TrimPlan::default(),
+            source_duration: Some(4.0),
+            has_video: true,
+            has_audio: true,
+            dimensions: Some((1920, 1080)),
+            video_codec: Some("h264".into()),
+            pixel_format: Some("yuv420p".into()),
+            fps: Some(25.0),
+            audio_codec: Some("aac".into()),
+            audio_sample_rate: Some(48000),
+            audio_channels: Some(2),
+            start_timecode: None,
+            pixel_aspect_ratio: None,
+        };
+        let plan = MergePlan {
+            clips: vec![clip("a.mp4"), clip("b.mp4")],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: PathBuf::from("/tmp/merged.mov"),
+            preset: ExportPreset::TvHevc,
+        };
+        let crf_after = |opts: &PresetOptions| {
+            let args = plan.build_reencode_command(opts).unwrap().args;
+            let pos = args.iter().position(|a| a == "-crf").expect("libx265 CRF");
+            args[pos + 1].clone()
+        };
+        let mut opts = PresetOptions::default();
+        let before = crf_after(&opts);
+        // VP9's settings edit the shared quality; they must not reach TV HEVC.
+        opts.quality = amc_core::CodecQualityLevel::Compact;
+        assert_eq!(crf_after(&opts), before);
+        let h265 = opts.web_codec_mut(ExportPreset::H265).unwrap();
+        h265.quality = amc_core::CodecQualityLevel::High;
+        assert_eq!(crf_after(&opts), amc_core::CodecQualityLevel::High.h265_crf().to_string());
+    }
 
     fn generate_clip(ffmpeg: &Path, path: &Path, color_expr: &str, freq: u32, dur: u32) {
         let status = Command::new(ffmpeg)

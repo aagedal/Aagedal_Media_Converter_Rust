@@ -2444,11 +2444,26 @@ impl PresetOptions {
         }
     }
 
-    /// Returns options where the shared encoder fields hold `preset`'s own settings, so
-    /// command builders and their helpers read the right codec's values. Borrows `self`
-    /// unchanged for presets without their own settings.
+    /// Whose per-codec settings `preset` encodes with: its own for H.264, H.265 and AV1.
+    /// Waveform Video (libx264 + AAC) and Stream Copy (AAC when audio must be re-encoded)
+    /// use H.264's, and TV HEVC merges use H.265's, as they did while every codec shared
+    /// one set of fields. VP9, ProRes and Proxy keep reading the shared fields.
+    fn encoder_settings_preset(preset: ExportPreset) -> Option<ExportPreset> {
+        match preset {
+            ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 => Some(preset),
+            ExportPreset::WaveformVideo | ExportPreset::StreamCopy => Some(ExportPreset::H264),
+            ExportPreset::TvHevc => Some(ExportPreset::H265),
+            _ => None,
+        }
+    }
+
+    /// Returns options where the shared encoder fields hold the per-codec settings
+    /// `preset` encodes with (see [`Self::encoder_settings_preset`]), so command builders
+    /// and their helpers read the right codec's values. Borrows `self` unchanged for
+    /// presets that use the shared fields.
     pub fn resolved_for(&self, preset: ExportPreset) -> Cow<'_, PresetOptions> {
-        match self.web_codec_slot(preset) {
+        let slot = Self::encoder_settings_preset(preset).and_then(|p| self.web_codec_slot(p));
+        match slot {
             Some(Some(codec)) if *codec != self.shared_web_codec() => {
                 let mut resolved = self.clone();
                 resolved.set_shared_web_codec(*codec);
@@ -2767,6 +2782,31 @@ audio_bitrate = "K256"
         assert_eq!(resolved.audio_bitrate, AudioBitrate::K320);
         assert_eq!(resolved.av1, opts.av1);
         assert_eq!(opts.audio_bitrate, AudioBitrate::K192);
+    }
+
+    #[test]
+    fn presets_without_own_settings_borrow_h264_or_h265_not_vp9() {
+        // VP9's pane edits the shared fields.
+        let mut opts = PresetOptions {
+            audio_bitrate: AudioBitrate::K320,
+            quality: CodecQualityLevel::Compact,
+            ..Default::default()
+        };
+        let h264 = opts.web_codec_mut(ExportPreset::H264).unwrap();
+        h264.audio_bitrate = AudioBitrate::K128;
+        h264.speed = EncodingSpeed::Slow;
+        opts.web_codec_mut(ExportPreset::H265).unwrap().quality = CodecQualityLevel::High;
+
+        for preset in [ExportPreset::WaveformVideo, ExportPreset::StreamCopy] {
+            let resolved = opts.resolved_for(preset);
+            assert_eq!(resolved.audio_bitrate, AudioBitrate::K128, "{preset:?}");
+            assert_eq!(resolved.speed, EncodingSpeed::Slow, "{preset:?}");
+        }
+        assert_eq!(opts.resolved_for(ExportPreset::TvHevc).quality, CodecQualityLevel::High);
+        // VP9 and the editing presets keep the shared fields.
+        for preset in [ExportPreset::Vp9, ExportPreset::ProRes, ExportPreset::Proxy] {
+            assert!(matches!(opts.resolved_for(preset), Cow::Borrowed(_)), "{preset:?}");
+        }
     }
 
     #[test]
