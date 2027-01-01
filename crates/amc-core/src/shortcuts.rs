@@ -526,7 +526,15 @@ impl ShortcutCommand {
             Self::RemoveSelected => KeyBinding::plain("backspace"),
             Self::ToggleUpload => KeyBinding::primary("u"),
             Self::ToggleSourceUpload => KeyBinding::new("u", true, true, false),
-            Self::ToggleTranscription => KeyBinding::new("t", true, true, false),
+            // Swift ⌘⌥T. GNOME, KDE and Xfce open a terminal on Ctrl+Alt+T, so other
+            // platforms use Ctrl+Shift+T.
+            Self::ToggleTranscription => {
+                if cfg!(target_os = "macos") {
+                    KeyBinding::new("t", true, true, false)
+                } else {
+                    KeyBinding::new("t", true, false, true)
+                }
+            }
             Self::ToggleAutoEncode => KeyBinding::primary("e"),
             Self::OpenCapture => KeyBinding::new("c", true, false, true),
             Self::ShowShortcuts => KeyBinding::primary("k"),
@@ -1824,7 +1832,13 @@ mod tests {
         assert_eq!(global("backspace", true, false, false), Some(ShortcutCommand::RemoveSelected));
         assert_eq!(global("u", true, false, false), Some(ShortcutCommand::ToggleUpload));
         assert_eq!(global("u", true, true, false), Some(ShortcutCommand::ToggleSourceUpload));
-        assert_eq!(global("t", true, true, false), Some(ShortcutCommand::ToggleTranscription));
+        // Ctrl+Alt+T opens a terminal on Linux desktops, so only macOS keeps Swift's ⌘⌥T.
+        let macos = cfg!(target_os = "macos");
+        assert_eq!(
+            global("t", true, macos, !macos),
+            Some(ShortcutCommand::ToggleTranscription)
+        );
+        assert_eq!(global("t", true, !macos, macos), None);
         assert_eq!(global("e", true, false, false), Some(ShortcutCommand::ToggleAutoEncode));
         assert_eq!(global("c", true, false, true), Some(ShortcutCommand::OpenCapture));
         assert_eq!(global("k", true, false, false), Some(ShortcutCommand::ShowShortcuts));

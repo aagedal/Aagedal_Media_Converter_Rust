@@ -72,8 +72,6 @@ impl Render for ConverterAppView {
             window.set_window_title(&desired_title);
             self.last_window_title = desired_title;
         }
-        self.launcher_progress
-            .set(self.is_converting.then_some(f64::from(overall) / 100.0));
 
         let waiting_count = self
             .items
@@ -631,6 +629,11 @@ impl Render for ConverterAppView {
 
         let multi_select_active = self.selected_item_ids.len() >= 2;
         let eff_proc = self.settings.effective_filename_processing();
+        let date_tag_shortcut = self
+            .settings
+            .shortcuts
+            .binding_for(ShortcutCommand::ToggleDateTag)
+            .display_label();
         let cards: Vec<AnyElement> = if on_queue_page {
             self.items
                 .iter()
@@ -1066,6 +1069,7 @@ impl Render for ConverterAppView {
                     self.settings.overwrite_existing,
                     self.settings.compact_queue_view,
                     self.settings.show_date_tag_button,
+                    &date_tag_shortcut,
                     self.settings.show_comment_field,
                     (merge_clips_state.is_available() && is_merge_eligible(item))
                         .then_some(merge_clips_active),
@@ -1697,7 +1701,10 @@ impl Render for ConverterAppView {
                                     .child({
                                         let merge_sc = shortcut_label(ShortcutCommand::ToggleMerge);
                                         let merge_available = merge_clips_state.is_available();
-                                        let merge_on = merge_clips_active;
+                                        // While a clip's metadata loads, the toggle keeps its
+                                        // state and can still be turned off.
+                                        let merge_on = self.merge_clips_enabled;
+                                        let merge_clickable = merge_available || merge_on;
                                         let tip = format!(
                                             "Merge Clips ({merge_sc})\n{}\n{MERGE_CLIPS_HELP}",
                                             merge_clips_state.status_line(self.merge_clips_enabled)
@@ -1715,7 +1722,7 @@ impl Render for ConverterAppView {
                                                     .border(design::HAIRLINE)
                                                     .border_color(design::c_rgba(0x4ade8066))
                                             })
-                                            .when(merge_available, |el| {
+                                            .when(merge_clickable, |el| {
                                                 el.hover(|s| s.bg(design::surface::CAPSULE_HOVER))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {

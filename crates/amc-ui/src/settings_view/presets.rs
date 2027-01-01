@@ -3362,29 +3362,8 @@ impl SettingsView {
                                 .ghost()
                                 .xsmall()
                                 .label("Reset Defaults")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let d = amc_core::PresetOptions::default();
-                                    this.settings.preset_options.waveform_style = d.waveform_style;
-                                    this.settings.preset_options.waveform_color = d.waveform_color;
-                                    this.settings.preset_options.waveform_gradient_color =
-                                        d.waveform_gradient_color;
-                                    this.settings.preset_options.waveform_custom_fg_hex = None;
-                                    this.settings.preset_options.waveform_custom_fg_gradient_hex =
-                                        None;
-                                    this.settings.preset_options.waveform_custom_bg_hex = None;
-                                    this.settings.preset_options.waveform_custom_bg_gradient_hex =
-                                        None;
-                                    this.settings.preset_options.waveform_resolution =
-                                        d.waveform_resolution;
-                                    this.settings.preset_options.waveform_transparent =
-                                        d.waveform_transparent;
-                                    this.settings.preset_options.waveform_opacity =
-                                        d.waveform_opacity;
-                                    this.settings.preset_options.waveform_fps = d.waveform_fps;
-                                    this.settings.preset_options.waveform_bands = d.waveform_bands;
-                                    this.settings.preset_options.waveform_normalize =
-                                        d.waveform_normalize;
-                                    this.commit(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_waveform_defaults(window, cx);
                                 }))
                                 .into_any_element(),
                         ],

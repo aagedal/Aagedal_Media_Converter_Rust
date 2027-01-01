@@ -903,7 +903,6 @@ pub struct SettingsView {
     output_cleanup_running: bool,
     /// Error from the last old-encode cleanup run, shown under General › Output Location.
     output_cleanup_error: Option<String>,
-    _output_cleanup_task: Option<Task<()>>,
     /// Sidebar shows icons only (Swift's "Hide Sidebar" button).
     sidebar_collapsed: bool,
     /// Parsed FileZilla sites awaiting per-site selection (Settings › Upload import sheet).
@@ -1710,7 +1709,6 @@ impl SettingsView {
             confirm_cleanup_outputs: false,
             output_cleanup_running: false,
             output_cleanup_error: None,
-            _output_cleanup_task: None,
             sidebar_collapsed: false,
             filezilla_review_sites: None,
             filezilla_selected_ids: Default::default(),
@@ -1798,33 +1796,11 @@ impl SettingsView {
         view.refresh_versions(cx);
         view.refresh_synced_history_devices();
         view.start_waveform_preview_loop(cx);
-        view.start_output_cleanup_schedule(cx);
         view
     }
 
-    /// Automatic old-encode cleanup (Swift `OutputFolderCleanupService`): shortly after
-    /// launch and then hourly, while it is enabled.
-    fn start_output_cleanup_schedule(&mut self, cx: &mut Context<Self>) {
-        self._output_cleanup_task = Some(cx.spawn(async move |this, cx| {
-            let mut delay = Duration::from_secs(15);
-            loop {
-                cx.background_executor().timer(delay).await;
-                delay = Duration::from_secs(3600);
-                let alive = this
-                    .update(cx, |view, cx| {
-                        if view.settings.output_cleanup_enabled {
-                            view.request_output_cleanup(cx);
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        }));
-    }
-
-    /// Asks the app to run an old-encode cleanup, unless one is already running.
+    /// Asks the app to run an old-encode cleanup, unless one is already running. The app
+    /// schedules the automatic runs (at launch and hourly) itself.
     fn request_output_cleanup(&mut self, cx: &mut Context<Self>) {
         if self.output_cleanup_running {
             return;
@@ -1832,6 +1808,13 @@ impl SettingsView {
         self.output_cleanup_running = true;
         self.output_cleanup_error = None;
         cx.emit(SettingsEvent::CleanupOutputs);
+        cx.notify();
+    }
+
+    /// Records that a cleanup run started, whether from here or from the app's schedule.
+    pub fn begin_output_cleanup(&mut self, cx: &mut Context<Self>) {
+        self.output_cleanup_running = true;
+        self.output_cleanup_error = None;
         cx.notify();
     }
 
@@ -2913,6 +2896,24 @@ impl Render for SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn waveform_reset_clears_the_custom_size() {
+        let mut opts = amc_core::PresetOptions {
+            waveform_custom_size: true,
+            waveform_short_edge: 1234,
+            waveform_custom_fg_hex: Some("#ff0000".into()),
+            waveform_normalize: !amc_core::PresetOptions::default().waveform_normalize,
+            ..Default::default()
+        };
+        opts.waveform_aspect_ratio = amc_core::WaveformAspectRatio::ALL
+            .iter()
+            .copied()
+            .find(|r| *r != opts.waveform_aspect_ratio)
+            .unwrap();
+        waveform::reset_waveform_options(&mut opts);
+        assert_eq!(opts, amc_core::PresetOptions::default());
+    }
 
     #[::core::prelude::v1::test]
     fn quick_jump_keys_match_the_swift_settings_shortcuts() {

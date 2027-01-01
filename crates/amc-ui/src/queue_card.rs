@@ -278,6 +278,21 @@ fn render_merge_indicator(id: QueueItemId, enabled: bool, layout: &str) -> impl 
         ))
 }
 
+/// Date tag button tooltip with the current Toggle Date Tag binding. macOS also has
+/// Swift's fixed ⌃D.
+fn date_tag_tooltip(enabled: bool, shortcut: &str) -> String {
+    let keys = if cfg!(target_os = "macos") {
+        format!("⌃D / {shortcut}")
+    } else {
+        shortcut.to_string()
+    };
+    if enabled {
+        format!("Date tag enabled ({keys})")
+    } else {
+        format!("Include date tag in comment ({keys})")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_queue_card(
     item: &QueueItem,
@@ -295,6 +310,8 @@ pub fn render_queue_card(
     overwrite: bool,
     compact: bool,
     show_date_tag_button: bool,
+    // Current Toggle Date Tag binding, for the button's tooltip.
+    date_tag_shortcut: &str,
     show_comment_field: bool,
     // Swift `mergeIndicator`: `None` hides it, `Some(enabled)` shows it
     // green when Merge Clips is on, grey when merging is only available.
@@ -2695,25 +2712,10 @@ pub fn render_queue_card(
                                                 cx.stop_propagation();
                                                 on_toggle_date_tag(id, window, cx);
                                             })
-                                            .tooltip(design::tooltip(if item.include_date_tag {
-                                                #[cfg(target_os = "macos")]
-                                                {
-                                                    "Date tag enabled (⌃D / ⌥D)"
-                                                }
-                                                #[cfg(not(target_os = "macos"))]
-                                                {
-                                                    "Date tag enabled (Alt+D)"
-                                                }
-                                            } else {
-                                                #[cfg(target_os = "macos")]
-                                                {
-                                                    "Include date tag in comment (⌃D / ⌥D)"
-                                                }
-                                                #[cfg(not(target_os = "macos"))]
-                                                {
-                                                    "Include date tag in comment (Alt+D)"
-                                                }
-                                            }))
+                                            .tooltip(design::tooltip(date_tag_tooltip(
+                                                item.include_date_tag,
+                                                date_tag_shortcut,
+                                            )))
                                             .child(icon(
                                                 AmcIcon::CalendarTag,
                                                 15.0,
@@ -3215,4 +3217,19 @@ pub fn render_queue_card(
                     })
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn date_tag_tooltip_shows_the_current_binding() {
+        let label = amc_core::KeyBinding::new("y", true, false, true).display_label();
+        let off = date_tag_tooltip(false, &label);
+        assert!(off.starts_with("Include date tag in comment ("), "{off}");
+        assert!(off.ends_with(&format!("{label})")), "{off}");
+        assert!(!off.contains("Alt+D") && !off.contains("⌥D"), "{off}");
+        assert!(date_tag_tooltip(true, &label).starts_with("Date tag enabled ("));
+    }
 }

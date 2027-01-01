@@ -2200,8 +2200,13 @@ impl ConverterAppView {
             merge_clips_enabled: false,
             recursive_prompt: None,
             launcher_progress: crate::launcher_entry::LauncherProgress::new(),
+            output_cleanup_running: false,
         };
 
+        // Launcher (dock) progress follows every notify rather than `render`, which stops
+        // while the window is hidden or minimised on Wayland.
+        view._subscriptions
+            .push(cx.observe_self(|view, _| view.sync_launcher_progress()));
         view.start_watch_folder_loop(cx);
         // Scheduled downloads return to the queue after a relaunch (Swift
         // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
@@ -2211,6 +2216,7 @@ impl ConverterAppView {
             view.run_output_folder_cleanup(cx);
         }
         // Swift `OutputFolderCleanupService`: re-check expired outputs hourly while running.
+        // This is the only automatic schedule; `run_output_folder_cleanup` drops overlapping runs.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2284,7 +2290,7 @@ impl ConverterAppView {
         }
 
         if !launch_opts.initial_files.is_empty() {
-            view.enqueue_cli_files(launch_opts.initial_files, launch_opts.auto_start, cx);
+            view.enqueue_cli_files(launch_opts.initial_files, launch_opts.auto_start, None, cx);
         }
 
         view

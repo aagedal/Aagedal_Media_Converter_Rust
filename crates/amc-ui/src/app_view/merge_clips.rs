@@ -110,6 +110,20 @@ pub(super) fn evaluate_merge_clips(items: &[QueueItem], is_converting: bool) -> 
     }
 }
 
+/// The Merge Clips flag after a toggle from `enabled`, or why it can't turn on.
+/// Turning merging off always works, even while a clip's metadata is still loading.
+pub(super) fn toggled_merge_clips(enabled: bool, state: &MergeClipsState) -> Result<bool, String> {
+    if enabled {
+        return Ok(false);
+    }
+    match state {
+        MergeClipsState::Available { .. } => Ok(true),
+        MergeClipsState::Pending(reason) | MergeClipsState::Unavailable(reason) => {
+            Err(reason.clone())
+        }
+    }
+}
+
 /// Turns `check_stream_copy_compatibility` reasons into Swift's tooltip for the
 /// first failing check, in Swift's check order.
 fn incompatibility_tooltip(reasons: &[String], clips: &[MergeClip]) -> String {
@@ -214,13 +228,9 @@ impl ConverterAppView {
     /// Toolbar button and ⌥M (Swift `onToggleMerge`): toggles merging when the
     /// clips can be merged; otherwise explains why not.
     pub(super) fn toggle_merge_clips(&mut self, cx: &mut Context<Self>) {
-        match self.merge_clips_state() {
-            MergeClipsState::Available { .. } => {
-                self.merge_clips_enabled = !self.merge_clips_enabled;
-            }
-            MergeClipsState::Pending(reason) | MergeClipsState::Unavailable(reason) => {
-                self.status_notice = Some(reason);
-            }
+        match toggled_merge_clips(self.merge_clips_enabled, &self.merge_clips_state()) {
+            Ok(enabled) => self.merge_clips_enabled = enabled,
+            Err(reason) => self.status_notice = Some(reason),
         }
         cx.notify();
     }
@@ -471,6 +481,27 @@ mod tests {
         assert_eq!(
             evaluate_merge_clips(&items, false),
             MergeClipsState::Unavailable("Metadata is unavailable for b.mov.".into())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn merging_can_always_be_turned_off() {
+        let pending = MergeClipsState::Pending("Reading metadata for b.mov…".into());
+        let unavailable = MergeClipsState::Unavailable("Need at least two queued clips to merge.".into());
+        let available = MergeClipsState::Available { count: 2 };
+        // On → off works whatever the clips' state, including while a probe runs.
+        assert_eq!(toggled_merge_clips(true, &pending), Ok(false));
+        assert_eq!(toggled_merge_clips(true, &unavailable), Ok(false));
+        assert_eq!(toggled_merge_clips(true, &available), Ok(false));
+        // Off → on needs mergeable clips; otherwise it explains why.
+        assert_eq!(toggled_merge_clips(false, &available), Ok(true));
+        assert_eq!(
+            toggled_merge_clips(false, &pending),
+            Err("Reading metadata for b.mov…".to_string())
+        );
+        assert_eq!(
+            toggled_merge_clips(false, &unavailable),
+            Err("Need at least two queued clips to merge.".to_string())
         );
     }
 

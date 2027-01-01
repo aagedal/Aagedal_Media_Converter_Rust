@@ -375,7 +375,16 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    /// Moves expired app-created outputs to Trash. A request while a pass is already
+    /// running (timer, "Clean Old Outputs Now", Retry) is dropped, like Swift's
+    /// `performCleanupIfNeeded`; the running pass reports to Settings when it ends.
     pub(super) fn run_output_folder_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.output_cleanup_running {
+            return;
+        }
+        self.output_cleanup_running = true;
+        self.settings_view
+            .update(cx, |sv, cx| sv.begin_output_cleanup(cx));
         let output_dir = self.settings.output_dir.clone();
         let days = self.settings.output_cleanup_days;
         let mut protected = std::collections::HashSet::new();
@@ -402,6 +411,7 @@ impl ConverterAppView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                view.output_cleanup_running = false;
                 let cleanup_error = report.errors.first().map(|first| {
                     format!("Cleanup finished with {} error(s): {first}", report.errors.len())
                 });
@@ -2485,6 +2495,15 @@ impl ConverterAppView {
             });
         })
         .detach();
+    }
+
+    /// Shows the batch progress on the launcher icon, or hides it when nothing is encoding.
+    /// `LauncherProgress` skips updates that don't change the whole percent.
+    pub(super) fn sync_launcher_progress(&mut self) {
+        let progress = self
+            .is_converting
+            .then(|| QueueState::overall_progress_with_groups(&self.items, &self.groups));
+        self.launcher_progress.set(progress);
     }
 
     pub(crate) fn cancel_conversion(&mut self, cx: &mut Context<Self>) {

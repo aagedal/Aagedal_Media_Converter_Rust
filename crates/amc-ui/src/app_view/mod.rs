@@ -459,6 +459,9 @@ pub struct ConverterAppView {
     recursive_prompt: Option<sheets::RecursiveEncodingPrompt>,
     /// Conversion progress on the launcher icon (Swift Dock tile progress).
     launcher_progress: crate::launcher_entry::LauncherProgress,
+    /// An old-encode cleanup pass is running; other requests are dropped until it ends
+    /// (Swift `OutputFolderCleanupService.cleanupTask`).
+    output_cleanup_running: bool,
 }
 
 impl Drop for ConverterAppView {
