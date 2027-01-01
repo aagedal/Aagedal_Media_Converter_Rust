@@ -1577,6 +1577,20 @@ impl MergeView {
         !self.clips.is_empty()
     }
 
+    /// Changes whenever the timeline's clips, trims, markers or opened group change (not on
+    /// metadata updates). Lets a late sync check the user hasn't edited the timeline since.
+    pub fn timeline_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let clips: Vec<_> = self
+            .clips
+            .iter()
+            .map(|c| (c.id, &c.path, c.trim.start, c.trim.end))
+            .collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", (&self.editing_group_id, clips, &self.markers)).hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Installs the check for whether the opened group is encoding. Swift disables the
     /// editor while its group converts; here edits and Save to Group are blocked instead.
     ///

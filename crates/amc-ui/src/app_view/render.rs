@@ -1511,11 +1511,21 @@ impl Render for ConverterAppView {
                     });
                     cx.notify();
                 } else {
-                    // P2 card files are added once rewrapped, so sync the timeline then.
+                    // P2 card files are added once rewrapped, so sync the timeline then, but
+                    // only for a drop on the Merge page whose timeline is still untouched:
+                    // edits made during a long rewrap must not be replaced.
+                    let merge_before = (this.active_page == ActivePage::Merge)
+                        .then(|| this.merge_view.read(cx).timeline_fingerprint());
                     this.enqueue_paths_then(
                         list.to_vec(),
-                        |this, _, cx| {
-                            if this.active_page == ActivePage::Merge {
+                        move |this, added, cx| {
+                            let Some(before) = merge_before else {
+                                return;
+                            };
+                            if !added.is_empty()
+                                && this.active_page == ActivePage::Merge
+                                && this.merge_view.read(cx).timeline_fingerprint() == before
+                            {
                                 this.sync_merge_clips_from_queue(cx);
                             }
                         },
