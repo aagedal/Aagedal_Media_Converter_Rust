@@ -10,7 +10,7 @@ use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
 use amc_media::{
     AnalyticsError, CancelFlag, LoudnessAudioSelector, MediaBinaries, QualityMetricsSelection,
     analyze_audio_peaks_with_selector, analyze_audio_phase_with_selector, analyze_bitrate_stream,
-    analyze_loudness, detect_silence_with_selector, detect_video_events_with_thumbnails,
+    analyze_loudness_with_selector, detect_silence_with_selector, detect_video_events_with_thumbnails,
     extract_frame_png_at, ffmpeg_supports_filter, measure_video_quality_with_selection,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -43,6 +43,8 @@ pub struct AnalyticsItemOption {
 #[derive(Debug, Clone, Default)]
 struct AnalyticsResultSet {
     loudness_result: Option<LoudnessMeasurement>,
+    loudness_reports: Vec<(String, LoudnessMeasurement)>,
+    loudness_active: usize,
     silence_results: Option<Vec<SilenceInterval>>,
     quality_result: Option<VideoQualityMetrics>,
     quality_result_pair: Option<(PathBuf, PathBuf)>,
@@ -122,6 +124,28 @@ impl AudioTargetPicker {
         Self { kind, track, mono: roles }
     }
 
+    /// This picker switched to `selector` (the roles it doesn't set keep their tracks).
+    fn with_selector(&self, selector: &LoudnessAudioSelector) -> Self {
+        let mut p = self.clone();
+        match selector {
+            LoudnessAudioSelector::Default => {}
+            LoudnessAudioSelector::StreamIndex(i) => {
+                p.kind = AudioTargetKind::Track;
+                p.track = *i;
+            }
+            LoudnessAudioSelector::MonoPair(a, b) => {
+                p.kind = AudioTargetKind::MonoPair;
+                p.mono[0] = *a;
+                p.mono[1] = *b;
+            }
+            LoudnessAudioSelector::Surround51(ids) => {
+                p.kind = AudioTargetKind::Surround51;
+                p.mono = *ids;
+            }
+        }
+        p
+    }
+
     fn selector(&self) -> LoudnessAudioSelector {
         match self.kind {
             AudioTargetKind::Track => LoudnessAudioSelector::StreamIndex(self.track),
@@ -137,14 +161,17 @@ enum AudioSlot {
     Silence,
     Peaks,
     Phase,
+    /// One of the loudness "Audio analyses" cards.
+    Loudness(usize),
 }
 
 impl AudioSlot {
-    fn id(self) -> &'static str {
+    fn id(self) -> String {
         match self {
-            Self::Silence => "silence",
-            Self::Peaks => "peaks",
-            Self::Phase => "phase",
+            Self::Silence => "silence".into(),
+            Self::Peaks => "peaks".into(),
+            Self::Phase => "phase".into(),
+            Self::Loudness(i) => format!("loud{i}"),
         }
     }
 
@@ -248,7 +275,13 @@ pub struct AnalyticsView {
     // Loudness state
     target_preset: LoudnessTarget,
     loudness_use_encoded: bool,
+    /// The report shown in the meter (the active one of `loudness_reports`).
     loudness_result: Option<LoudnessMeasurement>,
+    /// One report per "Audio analyses" card, labelled (Swift `LoudnessResults`).
+    loudness_reports: Vec<(String, LoudnessMeasurement)>,
+    loudness_active: usize,
+    /// "Audio analyses" cards: each measures a track, mono pair or 5.1 group as one program.
+    loudness_audio: Vec<AudioTargetPicker>,
 
     // Silence detection state
     silence_noise_db: f64,
@@ -366,6 +399,9 @@ impl AnalyticsView {
             target_preset: LoudnessTarget::EbuR128,
             loudness_use_encoded: false,
             loudness_result: None,
+            loudness_reports: Vec::new(),
+            loudness_active: 0,
+            loudness_audio: vec![AudioTargetPicker::defaults(&[], false)],
             silence_noise_db: -40.0,
             silence_min_duration: 0.5,
             silence_results: None,
@@ -573,6 +609,8 @@ impl AnalyticsView {
 
     fn clear_results(&mut self) {
         self.loudness_result = None;
+        self.loudness_reports.clear();
+        self.loudness_active = 0;
         self.silence_results = None;
         self.quality_result = None;
         self.quality_result_pair = None;
@@ -597,6 +635,8 @@ impl AnalyticsView {
     fn take_results(&mut self) -> AnalyticsResultSet {
         AnalyticsResultSet {
             loudness_result: self.loudness_result.take(),
+            loudness_reports: std::mem::take(&mut self.loudness_reports),
+            loudness_active: self.loudness_active,
             silence_results: self.silence_results.take(),
             quality_result: self.quality_result.take(),
             quality_result_pair: self.quality_result_pair.take(),
@@ -612,6 +652,8 @@ impl AnalyticsView {
 
     fn put_results(&mut self, set: AnalyticsResultSet) {
         self.loudness_result = set.loudness_result;
+        self.loudness_reports = set.loudness_reports;
+        self.loudness_active = set.loudness_active;
         self.silence_results = set.silence_results;
         self.quality_result = set.quality_result;
         self.quality_result_pair = set.quality_result_pair;
@@ -729,6 +771,14 @@ impl AnalyticsView {
         }
     }
 
+    /// Audio streams of the analyzed file, in `0:a:N` order; empty for a picked file.
+    fn audio_streams(&self) -> Vec<amc_core::AudioStream> {
+        if self.custom_file_path.is_some() {
+            return Vec::new();
+        }
+        self.selected_item().map(|i| i.audio_streams.clone()).unwrap_or_default()
+    }
+
     /// Audio channel counts of the analyzed file, in `0:a:N` order. Empty for a picked file,
     /// which has no probed streams; its analyses use FFmpeg's default audio stream.
     fn audio_channels(&self) -> Vec<Option<u32>> {
@@ -755,6 +805,35 @@ impl AnalyticsView {
         self.silence_audio = AudioTargetPicker::defaults(&channels, false);
         self.peak_audio = AudioTargetPicker::defaults(&channels, false);
         self.phase_audio = AudioTargetPicker::defaults(&channels, true);
+        self.loudness_audio = vec![AudioTargetPicker::defaults(&channels, false)];
+    }
+
+    /// Swift "Add Analysis": the next suggested track, pair or 5.1 group not already chosen.
+    fn add_loudness_analysis(&mut self) {
+        let channels = self.audio_channels();
+        let chosen: Vec<LoudnessAudioSelector> =
+            self.loudness_audio.iter().map(AudioTargetPicker::selector).collect();
+        let base = AudioTargetPicker::defaults(&channels, false);
+        let next = LoudnessAudioSelector::presets(&channels)
+            .into_iter()
+            .find(|p| !chosen.contains(p))
+            .map_or_else(|| base.clone(), |p| base.with_selector(&p));
+        self.loudness_audio.push(next);
+        self.clear_loudness_reports();
+    }
+
+    fn remove_loudness_analysis(&mut self, index: usize) {
+        if self.loudness_audio.len() > 1 && index < self.loudness_audio.len() {
+            self.loudness_audio.remove(index);
+            self.clear_loudness_reports();
+        }
+    }
+
+    /// The chosen programs changed, so the reports no longer match (Swift clears them too).
+    fn clear_loudness_reports(&mut self) {
+        self.loudness_reports.clear();
+        self.loudness_active = 0;
+        self.loudness_result = None;
     }
 
     fn audio_picker(&self, slot: AudioSlot) -> &AudioTargetPicker {
@@ -762,6 +841,11 @@ impl AnalyticsView {
             AudioSlot::Silence => &self.silence_audio,
             AudioSlot::Peaks => &self.peak_audio,
             AudioSlot::Phase => &self.phase_audio,
+            AudioSlot::Loudness(i) => self
+                .loudness_audio
+                .get(i)
+                .or(self.loudness_audio.first())
+                .unwrap_or(&self.silence_audio),
         }
     }
 
@@ -771,6 +855,10 @@ impl AnalyticsView {
             AudioSlot::Silence => &mut self.silence_audio,
             AudioSlot::Peaks => &mut self.peak_audio,
             AudioSlot::Phase => &mut self.phase_audio,
+            AudioSlot::Loudness(i) => match self.loudness_audio.get_mut(i) {
+                Some(p) => p,
+                None => return,
+            },
         };
         let before = picker.clone();
         f(picker);
@@ -781,6 +869,7 @@ impl AnalyticsView {
             AudioSlot::Silence => self.silence_results = None,
             AudioSlot::Peaks => self.audio_peak_result = None,
             AudioSlot::Phase => self.audio_phase_result = None,
+            AudioSlot::Loudness(_) => self.clear_loudness_reports(),
         }
     }
 
@@ -804,6 +893,13 @@ impl AnalyticsView {
         }
         if !selector.is_valid_for(&channels) {
             return Err("Choose a different mono track for each channel.");
+        }
+        if let AudioSlot::Loudness(i) = slot
+            && self.loudness_audio[..i.min(self.loudness_audio.len())]
+                .iter()
+                .any(|p| p.selector() == selector)
+        {
+            return Err("These tracks are already included in another analysis.");
         }
         Ok(selector)
     }
@@ -862,13 +958,44 @@ impl AnalyticsView {
             return;
         };
 
+        // One program per "Audio analyses" card; the encoded output and single-stream files use
+        // the default audio stream (the cards describe the source's streams).
+        let streams = self.audio_streams();
+        let programs: Vec<(String, LoudnessAudioSelector)> = if self.loudness_use_encoded || streams.len() < 2 {
+            vec![(String::new(), LoudnessAudioSelector::Default)]
+        } else {
+            let mut programs = Vec::new();
+            for i in 0..self.loudness_audio.len() {
+                match self.audio_selector(AudioSlot::Loudness(i)) {
+                    Ok(sel) => {
+                        let label = match &sel {
+                            LoudnessAudioSelector::StreamIndex(t) if *t < streams.len() => {
+                                audio_track_label(*t, &streams[*t])
+                            }
+                            other => other.short_label(),
+                        };
+                        programs.push((label, sel));
+                    }
+                    Err(reason) => {
+                        self.notice = Some(format!("Analysis {}: {reason}", i + 1));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            programs
+        };
         let cfg = LoudnessConfig::for_target(self.target_preset);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         let run_item = self.results_owner();
         self.is_running = true;
         self.running_item = run_item;
-        self.running_label = "Measuring EBU R128 loudness & True Peak…".to_string();
+        self.running_label = if programs.len() > 1 {
+            format!("Measuring EBU R128 loudness & True Peak for {} programs…", programs.len())
+        } else {
+            "Measuring EBU R128 loudness & True Peak…".to_string()
+        };
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -876,18 +1003,34 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_loudness(&ffmpeg, &path, &cfg, None, cancel) })
+                .spawn(async move {
+                    let mut reports = Vec::with_capacity(programs.len());
+                    for (label, selector) in programs {
+                        let m = analyze_loudness_with_selector(
+                            &ffmpeg,
+                            &path,
+                            &cfg,
+                            None,
+                            &selector,
+                            cancel.clone(),
+                        )?;
+                        reports.push((label, m));
+                    }
+                    Ok::<_, AnalyticsError>(reports)
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 let (value, notice) = match result {
-                    Ok(m) => (Some(m), None),
+                    Ok(reports) => (Some(reports), None),
                     Err(AnalyticsError::Cancelled) => (None, Some("Loudness measurement cancelled.".to_string())),
                     Err(err) => (None, Some(err.to_string())),
                 };
                 if view.finish_job(run_gen, run_item, |r| {
-                    if let Some(m) = value {
-                        r.loudness_result = Some(m);
+                    if let Some(reports) = value {
+                        r.loudness_result = reports.first().map(|(_, m)| m.clone());
+                        r.loudness_reports = reports;
+                        r.loudness_active = 0;
                     }
                 }) {
                     view.notice = notice;
@@ -1602,11 +1745,7 @@ impl AnalyticsView {
     /// Swift's "Analyze" picker: a whole track, a mono pair, or six mono tracks as 5.1. Hidden
     /// when the file has fewer than two audio streams (nothing to choose).
     fn render_audio_target_picker(&self, slot: AudioSlot, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let streams: Vec<amc_core::AudioStream> = if self.custom_file_path.is_some() {
-            Vec::new()
-        } else {
-            self.selected_item().map(|i| i.audio_streams.clone()).unwrap_or_default()
-        };
+        let streams = self.audio_streams();
         if streams.len() < 2 {
             return None;
         }
@@ -1709,6 +1848,186 @@ impl AnalyticsView {
                 .when_some(error, |el, reason| {
                     el.child(div().text_xs().text_color(rgb(0xfbbf24)).child(reason))
                 })
+                .into_any_element(),
+        )
+    }
+
+    /// Swift's "Audio analyses" cards: each measures one track, mono pair or 5.1 group as a
+    /// program. Hidden for the encoded output and for files with fewer than two audio streams.
+    fn render_loudness_analyses(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.loudness_use_encoded || self.audio_streams().len() < 2 {
+            return None;
+        }
+        let theme_muted = cx.theme().muted_foreground;
+        let removable = self.loudness_audio.len() > 1;
+        let cards: Vec<AnyElement> = (0..self.loudness_audio.len())
+            .map(|i| {
+                let slot = AudioSlot::Loudness(i);
+                let valid = self.audio_selector(slot).is_ok();
+                let caption = if self.loudness_audio[i].kind == AudioTargetKind::Track {
+                    "Measures every channel in this track."
+                } else {
+                    "Measures these mono tracks together as one program."
+                };
+                div()
+                    .flex_1()
+                    .min_w(px(300.0))
+                    .p_3()
+                    .rounded(design::radius::MD)
+                    .bg(design::surface::SUBSURFACE)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Analysis {}", i + 1)),
+                            )
+                            .when(removable, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("an-loud-remove-{i}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Remove")
+                                        .tooltip("Remove this analysis")
+                                        .disabled(self.is_running)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_loudness_analysis(i);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .children(self.render_audio_target_picker(slot, cx))
+                    .when(valid, |el| {
+                        el.child(div().text_xs().text_color(theme_muted).child(caption))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Audio analyses"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme_muted)
+                                        .child("Add an analysis for each track or channel group you want to measure."),
+                                ),
+                        )
+                        .child(
+                            Button::new("an-loud-add")
+                                .outline()
+                                .xsmall()
+                                .label("Add Analysis")
+                                .disabled(self.is_running)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_loudness_analysis();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().flex().flex_wrap().gap_2().children(cards))
+                .into_any_element(),
+        )
+    }
+
+    /// Report picker and Presentation / Integrated / True peak table when several programs
+    /// were measured (Swift `LoudnessAnalysisView` results section).
+    fn render_loudness_reports(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.loudness_reports.len() < 2 {
+            return None;
+        }
+        let theme_muted = cx.theme().muted_foreground;
+        let cell = |w: f32, text: String, bold: bool| {
+            div()
+                .w(px(w))
+                .flex_shrink_0()
+                .text_xs()
+                .truncate()
+                .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(theme_muted))
+                .child(text)
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme_muted).child("Report:"))
+                        .children(self.loudness_reports.iter().enumerate().map(|(i, (label, _))| {
+                            let b = Button::new(SharedString::from(format!("an-loud-report-{i}")))
+                                .xsmall()
+                                .label(label.clone());
+                            let b = if self.loudness_active == i { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((_, m)) = this.loudness_reports.get(i) {
+                                    this.loudness_result = Some(m.clone());
+                                    this.loudness_active = i;
+                                }
+                                cx.notify();
+                            }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(cell(240.0, "Presentation".into(), true))
+                                .child(cell(110.0, "Integrated".into(), true))
+                                .child(cell(110.0, "True peak".into(), true)),
+                        )
+                        .children(self.loudness_reports.iter().map(|(label, m)| {
+                            let integrated = if m.input_i <= -70.0 {
+                                "Below gate".to_string()
+                            } else {
+                                format!("{:.1} LUFS", m.input_i)
+                            };
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(cell(240.0, label.clone(), false))
+                                .child(cell(110.0, integrated, false))
+                                .child(cell(110.0, format!("{:.1} dBTP", m.input_tp), false))
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_muted)
+                        .child("Integrated loudness is gated over each complete selected program; it is not an average of the graph."),
+                )
                 .into_any_element(),
         )
     }
@@ -2642,6 +2961,7 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
+                            .children(self.render_loudness_analyses(cx))
                             // Target standard pills
                             .child(
                                 div()
@@ -2670,6 +2990,7 @@ impl Render for AnalyticsView {
                                         }))
                                     })),
                             )
+                            .children(self.render_loudness_reports(cx))
                             // Visual LUFS meter + metrics when available
                             .when_some(self.loudness_result.clone(), |el, m| {
                                 let meets = m.meets_target(&target_cfg, 1.0);
@@ -5415,6 +5736,23 @@ mod tests {
         // With fewer mono tracks than roles, the rest repeat the first (invalid until changed).
         let p = AudioTargetPicker::defaults(&[Some(1), Some(1)], false);
         assert_eq!(p.mono, [0, 1, 0, 0, 0, 0]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn loudness_cards_take_suggested_programs() {
+        let channels = [Some(2), Some(1), Some(1)];
+        let base = AudioTargetPicker::defaults(&channels, false);
+        // "Add Analysis" picks the first suggestion not yet chosen: A2 after A1.
+        let chosen = [base.selector()];
+        let next = LoudnessAudioSelector::presets(&channels)
+            .into_iter()
+            .find(|p| !chosen.contains(p))
+            .unwrap();
+        assert_eq!(base.with_selector(&next).selector(), LoudnessAudioSelector::StreamIndex(1));
+        let pair = base.with_selector(&LoudnessAudioSelector::MonoPair(1, 2));
+        assert_eq!(pair.kind, AudioTargetKind::MonoPair);
+        assert_eq!(pair.selector(), LoudnessAudioSelector::MonoPair(1, 2));
+        assert_eq!(base.with_selector(&LoudnessAudioSelector::Default), base);
     }
 
     #[::core::prelude::v1::test]

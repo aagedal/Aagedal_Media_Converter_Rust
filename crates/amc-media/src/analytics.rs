@@ -107,6 +107,20 @@ impl LoudnessAudioSelector {
         }
     }
 
+    /// Suggested analyses for "Add Analysis", in Swift `LoudnessPresentation.presets(for:)`
+    /// order: every track, consecutive mono pairs, then each group of six mono tracks as 5.1
+    /// in L R C LFE Ls Rs order and in the alternative L R C Ls Rs LFE file order.
+    pub fn presets(channels: &[Option<u32>]) -> Vec<Self> {
+        let mut presets: Vec<Self> = (0..channels.len()).map(Self::StreamIndex).collect();
+        let mono: Vec<usize> = (0..channels.len()).filter(|&i| channels[i] == Some(1)).collect();
+        presets.extend(mono.as_chunks::<2>().0.iter().map(|[l, r]| Self::MonoPair(*l, *r)));
+        for g in mono.as_chunks::<6>().0 {
+            presets.push(Self::Surround51(*g));
+            presets.push(Self::Surround51([g[0], g[1], g[2], g[5], g[3], g[4]]));
+        }
+        presets
+    }
+
     /// Short description, e.g. "A2", "A1 + A2" or "5.1 (A1, A2, A3, A4, A5, A6)" (1-based).
     pub fn short_label(&self) -> String {
         match self {
@@ -1821,6 +1835,16 @@ mod tests {
             ]
         );
         assert_eq!(LoudnessAudioSelector::MonoPair(0, 3).short_label(), "A1 + A4");
+
+        let mut channels = vec![Some(2)];
+        channels.extend([Some(1); 7]);
+        let presets = LoudnessAudioSelector::presets(&channels);
+        assert_eq!(presets.len(), 8 + 3 + 2);
+        assert_eq!(presets[0], LoudnessAudioSelector::StreamIndex(0));
+        assert_eq!(presets[8], LoudnessAudioSelector::MonoPair(1, 2));
+        assert_eq!(presets[10], LoudnessAudioSelector::MonoPair(5, 6));
+        assert_eq!(presets[11], LoudnessAudioSelector::Surround51([1, 2, 3, 4, 5, 6]));
+        assert_eq!(presets[12], LoudnessAudioSelector::Surround51([1, 2, 3, 6, 4, 5]));
     }
 
     #[test]
