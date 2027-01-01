@@ -52,6 +52,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// Label for buttons that open a folder in the platform file manager.
+const REVEAL_FOLDER_LABEL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(target_os = "windows") {
+    "Show in Explorer"
+} else {
+    "Show in File Manager"
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
@@ -1723,6 +1732,18 @@ impl SettingsView {
         cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
         self.refresh_versions(cx);
         cx.notify();
+    }
+
+    /// Opens `dir` in the platform file manager. A missing folder is created first, as the
+    /// app would on first use anyway.
+    fn reveal_folder(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
+        match std::fs::create_dir_all(dir) {
+            Ok(()) => crate::reveal_path_on_disk(dir),
+            Err(err) => {
+                self.settings_notice = Some(format!("Couldn't open {}: {err}", dir.display()));
+                cx.notify();
+            }
+        }
     }
 
     fn pick_folder(&mut self, title: &'static str, target: FolderTarget, cx: &mut Context<Self>) {

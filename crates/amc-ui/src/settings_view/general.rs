@@ -175,17 +175,33 @@ impl SettingsView {
                                 ),
                         )
                         .child(
-                            Button::new("set-out-dir")
-                                .outline()
-                                .xsmall()
-                                .label("Choose…")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_folder(
-                                        "Select Default Output Folder",
-                                        FolderTarget::Output,
-                                        cx,
-                                    );
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("reveal-out-dir")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(REVEAL_FOLDER_LABEL)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dir = this.settings.output_dir.clone();
+                                            this.reveal_folder(&dir, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-out-dir")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Choose…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_folder(
+                                                "Select Default Output Folder",
+                                                FolderTarget::Output,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                         ),
                 )
                 .child(design::divider_h())
@@ -553,6 +569,15 @@ impl SettingsView {
                                     cache_policy.description(),
                                     amc_core::format_bytes(cache_bytes)
                                 )),
+                        )
+                        .child(
+                            Button::new("s-reveal-preview-cache")
+                                .ghost()
+                                .xsmall()
+                                .label(REVEAL_FOLDER_LABEL)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reveal_folder(&amc_media::preview_cache_dir(), cx);
+                                })),
                         )
                         .child(
                             Button::new("s-clear-preview-cache")
@@ -2034,6 +2059,21 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .child(
+                                    Button::new("s-shot-dir-reveal")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(REVEAL_FOLDER_LABEL)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dir = this
+                                                .settings
+                                                .screenshot
+                                                .output_dir
+                                                .clone()
+                                                .unwrap_or_else(|| this.settings.output_dir.clone());
+                                            this.reveal_folder(&dir, cx);
+                                        })),
+                                )
                                 .child(
                                     Button::new("s-shot-dir-pick")
                                         .outline()

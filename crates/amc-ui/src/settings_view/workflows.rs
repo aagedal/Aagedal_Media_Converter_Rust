@@ -545,17 +545,33 @@ impl SettingsView {
                         ),
                 )
                 .child(
-                    Button::new("set-dl-dir")
-                        .outline()
-                        .xsmall()
-                        .label("Choose…")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_folder(
-                                "Select Web Download Folder",
-                                FolderTarget::Download,
-                                cx,
-                            );
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("reveal-dl-dir")
+                                .ghost()
+                                .xsmall()
+                                .label(REVEAL_FOLDER_LABEL)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let dir = this.settings.download_dir.clone();
+                                    this.reveal_folder(&dir, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("set-dl-dir")
+                                .outline()
+                                .xsmall()
+                                .label("Choose…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_folder(
+                                        "Select Web Download Folder",
+                                        FolderTarget::Download,
+                                        cx,
+                                    );
+                                })),
+                        ),
                 )
                 .into_any_element(),
             cx,
