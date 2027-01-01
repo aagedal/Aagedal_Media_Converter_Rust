@@ -177,6 +177,9 @@ pub struct QueueItem {
     pub analytics_status: FollowUpStatus,
     pub subtitle_status: FollowUpStatus,
     pub upload_status: FollowUpStatus,
+    /// Metrics from the last post-conversion auto-analytics run and the encoded file they
+    /// measured (Swift `VideoItem.analyticsResults`). In memory only.
+    pub analytics_quality: Option<(PathBuf, crate::loudness::VideoQualityMetrics)>,
 }
 
 impl QueueItem {
@@ -227,6 +230,7 @@ impl QueueItem {
             analytics_status: FollowUpStatus::Idle,
             subtitle_status: FollowUpStatus::Idle,
             upload_status: FollowUpStatus::Idle,
+            analytics_quality: None,
         }
     }
 
@@ -454,6 +458,7 @@ impl QueueItem {
         self.analytics_status = FollowUpStatus::Idle;
         self.subtitle_status = FollowUpStatus::Idle;
         self.upload_status = FollowUpStatus::Idle;
+        self.analytics_quality = None;
     }
 }
 

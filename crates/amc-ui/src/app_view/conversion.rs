@@ -432,6 +432,7 @@ impl ConverterAppView {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_cancel = cancel.clone();
+        let measured_output = output_path.clone();
         std::thread::spawn(move || {
             let res = measure_video_quality_with_selection(
                 &ffmpeg,
@@ -489,7 +490,7 @@ impl ConverterAppView {
                     } else {
                         parts.join(" · ")
                     };
-                    Ok(summary)
+                    Ok((summary, metrics))
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -504,11 +505,24 @@ impl ConverterAppView {
                 match rx.try_recv() {
                     Ok(outcome) => {
                         let _ = this.update(cx, |view, cx| {
+                            let mut keep = None;
                             if let Some(item) = view.find_item_mut(item_id) {
                                 item.analytics_status = match outcome {
-                                    Ok(summary) => FollowUpStatus::Done(summary),
+                                    Ok((summary, metrics)) => {
+                                        // Keep the metrics on the item for the Analytics page.
+                                        item.analytics_quality =
+                                            Some((measured_output.clone(), metrics.clone()));
+                                        keep = Some((item.output_path.clone(), metrics));
+                                        FollowUpStatus::Done(summary)
+                                    }
                                     Err(err) => FollowUpStatus::Failed(err),
                                 };
+                            }
+                            if let Some((item_output, metrics)) = keep {
+                                let measured = measured_output.clone();
+                                view.analytics_view.update(cx, |av, cx| {
+                                    av.receive_auto_quality(item_id, item_output, measured, metrics, cx);
+                                });
                             }
                             view.finish_followup_task(&cancel, cx);
                         });

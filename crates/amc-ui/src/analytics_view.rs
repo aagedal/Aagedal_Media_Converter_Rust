@@ -33,6 +33,37 @@ pub struct AnalyticsItemOption {
     pub source_range: Option<QualitySourceRange>,
     /// The source's audio streams, in FFmpeg `0:a:N` order, for the Analyze pickers.
     pub audio_streams: Vec<amc_core::AudioStream>,
+    /// Post-conversion auto-analytics metrics and the encoded file they measured
+    /// (Swift `VideoItem.analyticsResults`).
+    pub auto_quality: Option<(PathBuf, VideoQualityMetrics)>,
+}
+
+/// One clip's analysis results, cached while another clip is shown so switching back restores
+/// them, and so a job that finishes after a switch still lands on its clip.
+#[derive(Debug, Clone, Default)]
+struct AnalyticsResultSet {
+    loudness_result: Option<LoudnessMeasurement>,
+    silence_results: Option<Vec<SilenceInterval>>,
+    quality_result: Option<VideoQualityMetrics>,
+    quality_result_pair: Option<(PathBuf, PathBuf)>,
+    bitrate_result: Option<BitrateAnalysisReport>,
+    bitrate_encoded_result: Option<BitrateAnalysisReport>,
+    bitrate_result_is_audio: bool,
+    audio_peak_result: Option<AudioPeakReport>,
+    audio_phase_result: Option<AudioPhaseReport>,
+    video_events_result: Option<VideoEventReport>,
+}
+
+impl AnalyticsResultSet {
+    fn is_empty(&self) -> bool {
+        self.loudness_result.is_none()
+            && self.silence_results.is_none()
+            && self.quality_result.is_none()
+            && self.bitrate_result.is_none()
+            && self.audio_peak_result.is_none()
+            && self.audio_phase_result.is_none()
+            && self.video_events_result.is_none()
+    }
 }
 
 /// What an audio analysis reads (Swift `AudioAnalysisConfiguration.Kind`).
@@ -263,6 +294,10 @@ pub struct AnalyticsView {
     phase_audio: AudioTargetPicker,
     /// Selected item and its audio stream count the pickers were last reset for.
     audio_targets_key: Option<(QueueItemId, usize)>,
+    /// Results of clips that aren't shown right now.
+    result_cache: std::collections::HashMap<QueueItemId, AnalyticsResultSet>,
+    /// Clip the running job analyzes (it keeps running if the view switches clips).
+    running_item: Option<QueueItemId>,
     video_events_result: Option<VideoEventReport>,
     video_event_filter: Option<VideoEventKind>,
     video_event_black_min_dur: f64,
@@ -360,6 +395,8 @@ impl AnalyticsView {
             peak_audio: AudioTargetPicker::defaults(&[], false),
             phase_audio: AudioTargetPicker::defaults(&[], true),
             audio_targets_key: None,
+            result_cache: std::collections::HashMap::new(),
+            running_item: None,
             video_events_result: None,
             video_event_filter: None,
             video_event_black_min_dur: 0.5,
@@ -456,7 +493,7 @@ impl AnalyticsView {
         distorted: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_active_job();
+        self.stash_results();
         self.custom_file_path = Some(reference.clone());
         self.quality_ref_override = Some(reference);
         self.quality_dist_override = Some(distorted);
@@ -493,18 +530,21 @@ impl AnalyticsView {
             .detach();
         }
         self.items = items;
+        let items = &self.items;
+        self.result_cache.retain(|id, _| items.iter().any(|i| i.id == *id));
 
         if let Some(target_id) = focus_item_id
             && self.items.iter().any(|i| i.id == target_id)
         {
             if self.selected_item_id != Some(target_id) || self.custom_file_path.is_some() {
-                self.cancel_active_job();
+                self.stash_results();
                 self.selected_item_id = Some(target_id);
                 self.custom_file_path = None;
                 self.quality_ref_override = None;
                 self.quality_dist_override = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.clear_results();
+                self.restore_results();
             }
         } else if self.custom_file_path.is_none()
             && self
@@ -513,24 +553,18 @@ impl AnalyticsView {
         {
             let next_id = self.items.first().map(|i| i.id);
             if self.selected_item_id != next_id {
-                self.cancel_active_job();
+                self.stash_results();
                 self.selected_item_id = next_id;
                 self.quality_ref_override = None;
                 self.quality_dist_override = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.clear_results();
+                self.restore_results();
             }
         }
         self.refresh_audio_targets();
+        self.seed_auto_quality();
         cx.notify();
-    }
-
-    fn cancel_active_job(&mut self) {
-        if let Some(flag) = self.cancel_flag.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        self.is_running = false;
-        self.running_label.clear();
     }
 
     fn clear_results(&mut self) {
@@ -548,6 +582,144 @@ impl AnalyticsView {
         self.preview_frame_loading = false;
         self.notice = None;
         self.refresh_audio_targets();
+    }
+
+    /// The clip the visible results belong to; `None` for a picked file.
+    fn results_owner(&self) -> Option<QueueItemId> {
+        self.selected_item_id.filter(|_| self.custom_file_path.is_none())
+    }
+
+    fn take_results(&mut self) -> AnalyticsResultSet {
+        AnalyticsResultSet {
+            loudness_result: self.loudness_result.take(),
+            silence_results: self.silence_results.take(),
+            quality_result: self.quality_result.take(),
+            quality_result_pair: self.quality_result_pair.take(),
+            bitrate_result: self.bitrate_result.take(),
+            bitrate_encoded_result: self.bitrate_encoded_result.take(),
+            bitrate_result_is_audio: self.bitrate_result_is_audio,
+            audio_peak_result: self.audio_peak_result.take(),
+            audio_phase_result: self.audio_phase_result.take(),
+            video_events_result: self.video_events_result.take(),
+        }
+    }
+
+    fn put_results(&mut self, set: AnalyticsResultSet) {
+        self.loudness_result = set.loudness_result;
+        self.silence_results = set.silence_results;
+        self.quality_result = set.quality_result;
+        self.quality_result_pair = set.quality_result_pair;
+        self.bitrate_result = set.bitrate_result;
+        self.bitrate_encoded_result = set.bitrate_encoded_result;
+        self.bitrate_result_is_audio = set.bitrate_result_is_audio;
+        self.audio_peak_result = set.audio_peak_result;
+        self.audio_phase_result = set.audio_phase_result;
+        self.video_events_result = set.video_events_result;
+    }
+
+    /// Moves the visible results into the cache of the clip they belong to. Call before the
+    /// selection changes.
+    fn stash_results(&mut self) {
+        let Some(id) = self.results_owner() else {
+            return;
+        };
+        let set = self.take_results();
+        if set.is_empty() {
+            self.result_cache.remove(&id);
+        } else {
+            self.result_cache.insert(id, set);
+        }
+    }
+
+    /// Shows the newly selected clip's cached results, or its auto-analytics quality metrics
+    /// when they measured the clip's current output. Call after the selection changed.
+    fn restore_results(&mut self) {
+        let Some(id) = self.results_owner() else {
+            return;
+        };
+        if let Some(set) = self.result_cache.remove(&id) {
+            self.put_results(set);
+        }
+        self.seed_auto_quality();
+        self.apply_bitrate_window();
+    }
+
+    /// Shows the clip's auto-analytics metrics when it has no quality result of its own and
+    /// they measured its current output.
+    fn seed_auto_quality(&mut self) {
+        if self.quality_result.is_some() || self.results_owner().is_none() {
+            return;
+        }
+        let seeded = self.selected_item().and_then(|item| {
+            let out = item.output_path.as_ref()?;
+            let (measured, metrics) = item.auto_quality.as_ref()?;
+            (out == measured).then(|| ((item.source_path.clone(), out.clone()), metrics.clone()))
+        });
+        if let Some((pair, metrics)) = seeded {
+            self.quality_result_pair = Some(pair);
+            self.quality_result = Some(metrics);
+        }
+    }
+
+    /// Finishes the running job and gives its result set to `apply`: the visible one when the
+    /// job's clip is still shown, otherwise that clip's cached set. Returns whether the result
+    /// is visible, so callers only post notices for the clip on screen.
+    fn finish_job(
+        &mut self,
+        run_gen: u64,
+        run_item: Option<QueueItemId>,
+        apply: impl FnOnce(&mut AnalyticsResultSet),
+    ) -> bool {
+        self.is_running = false;
+        self.cancel_flag = None;
+        self.running_item = None;
+        if self.generation == run_gen {
+            let mut set = self.take_results();
+            apply(&mut set);
+            self.put_results(set);
+            true
+        } else {
+            if let Some(id) = run_item {
+                apply(self.result_cache.entry(id).or_default());
+            }
+            false
+        }
+    }
+
+    /// Stores auto-analytics metrics that finished after the view was synced (with the item's
+    /// current output, which the view may not know yet), and shows them when that clip is on
+    /// screen without a quality result of its own.
+    pub fn receive_auto_quality(
+        &mut self,
+        item_id: QueueItemId,
+        item_output: Option<PathBuf>,
+        encoded: PathBuf,
+        metrics: VideoQualityMetrics,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) else {
+            return;
+        };
+        item.output_path = item_output;
+        item.auto_quality = Some((encoded, metrics));
+        self.seed_auto_quality();
+        cx.notify();
+    }
+
+    /// The running job's label, naming its clip when another clip is shown.
+    fn running_label_with_clip(&self) -> String {
+        match self.running_item {
+            Some(id) if self.results_owner() != Some(id) => {
+                let clip = self
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.label.as_str())
+                    .unwrap_or("another clip");
+                format!("{} ({clip})", self.running_label)
+            }
+            _ => self.running_label.clone(),
+        }
     }
 
     /// Audio channel counts of the analyzed file, in `0:a:N` order. Empty for a picked file,
@@ -686,7 +858,9 @@ impl AnalyticsView {
         let cfg = LoudnessConfig::for_target(self.target_preset);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = "Measuring EBU R128 loudness & True Peak…".to_string();
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -699,22 +873,17 @@ impl AnalyticsView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(m) => {
-                        view.loudness_result = Some(m);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(m) => (Some(m), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Loudness measurement cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(m) = value {
+                        r.loudness_result = Some(m);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Loudness measurement cancelled.".into());
-                    }
-                    Err(err) => {
-                        view.notice = Some(err.to_string());
-                    }
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -749,7 +918,9 @@ impl AnalyticsView {
         let min_dur = self.silence_min_duration;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = format!("Scanning silence below {noise_db:.0} dB{}…", audio_target_suffix(&selector));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -764,22 +935,17 @@ impl AnalyticsView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(intervals) => {
-                        view.silence_results = Some(intervals);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(intervals) => (Some(intervals), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Silence scan cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(intervals) = value {
+                        r.silence_results = Some(intervals);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Silence scan cancelled.".into());
-                    }
-                    Err(err) => {
-                        view.notice = Some(err.to_string());
-                    }
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -877,7 +1043,9 @@ impl AnalyticsView {
         let pair = (ref_path.clone(), dist_path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = format!("Computing {}…", names.join(", "));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -899,27 +1067,22 @@ impl AnalyticsView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(metrics) => {
-                        let same_pair = view.quality_result_pair.as_ref() == Some(&pair);
-                        match view.quality_result.as_mut() {
+                let (value, notice) = match result {
+                    Ok(metrics) => (Some(metrics), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Video quality check cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(metrics) = value {
+                        let same_pair = r.quality_result_pair.as_ref() == Some(&pair);
+                        match r.quality_result.as_mut() {
                             Some(existing) if merge && same_pair => existing.merge_from(metrics),
-                            _ => view.quality_result = Some(metrics),
+                            _ => r.quality_result = Some(metrics),
                         }
-                        view.quality_result_pair = Some(pair);
-                        view.notice = None;
+                        r.quality_result_pair = Some(pair);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Video quality check cancelled.".into());
-                    }
-                    Err(err) => {
-                        view.notice = Some(err.to_string());
-                    }
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -935,7 +1098,7 @@ impl AnalyticsView {
                 .await;
             if let Some(path) = picked {
                 let _ = this.update(cx, |view, cx| {
-                    view.cancel_active_job();
+                    view.stash_results();
                     view.custom_file_path = Some(path);
                     view.selected_item_id = None;
                     view.generation = view.generation.wrapping_add(1);
@@ -991,7 +1154,9 @@ impl AnalyticsView {
         let audio_stream = self.bitrate_audio_stream;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = if self.bitrate_audio_stream {
             "Analyzing audio packet bitrate…".into()
         } else {
@@ -1009,24 +1174,20 @@ impl AnalyticsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.bitrate_result = Some(report);
-                        view.bitrate_encoded_result = None;
-                        view.bitrate_selected_bucket = None;
-                        view.bitrate_result_is_audio = audio_stream;
-                        view.apply_bitrate_window();
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(report) => (Some(report), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Bitrate analysis cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(report) = value {
+                        r.bitrate_result = Some(report);
+                        r.bitrate_encoded_result = None;
+                        r.bitrate_result_is_audio = audio_stream;
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Bitrate analysis cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.apply_bitrate_window();
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -1103,7 +1264,9 @@ impl AnalyticsView {
         let audio_stream = self.bitrate_audio_stream;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = "Comparing Source vs. Encoded packet bitrate…".into();
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -1119,24 +1282,20 @@ impl AnalyticsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok((src_rep, enc_rep)) => {
-                        view.bitrate_result = Some(src_rep);
-                        view.bitrate_encoded_result = Some(enc_rep);
-                        view.bitrate_selected_bucket = None;
-                        view.bitrate_result_is_audio = audio_stream;
-                        view.apply_bitrate_window();
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(reports) => (Some(reports), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Bitrate comparison cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some((src_rep, enc_rep)) = value {
+                        r.bitrate_result = Some(src_rep);
+                        r.bitrate_encoded_result = Some(enc_rep);
+                        r.bitrate_result_is_audio = audio_stream;
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Bitrate comparison cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.apply_bitrate_window();
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -1170,7 +1329,9 @@ impl AnalyticsView {
         let peak_th = self.audio_peak_threshold_dbfs;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = format!(
             "Scanning audio peaks (threshold {peak_th:.1} dBFS){}…",
             audio_target_suffix(&selector)
@@ -1187,20 +1348,17 @@ impl AnalyticsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.audio_peak_result = Some(report);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(report) => (Some(report), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Audio peak scan cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(report) = value {
+                        r.audio_peak_result = Some(report);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Audio peak scan cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -1233,7 +1391,9 @@ impl AnalyticsView {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = format!("Measuring stereo phase correlation{}…", audio_target_suffix(&selector));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -1247,20 +1407,17 @@ impl AnalyticsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.audio_phase_result = Some(report);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(report) => (Some(report), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Phase analysis cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(report) = value {
+                        r.audio_phase_result = Some(report);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Phase analysis cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -1285,7 +1442,9 @@ impl AnalyticsView {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = "Detecting black frames, freezes & scene cuts…".into();
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -1313,20 +1472,17 @@ impl AnalyticsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.video_events_result = Some(report);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(report) => (Some(report), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Video event scan cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(report) = value {
+                        r.video_events_result = Some(report);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Video event scan cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -2118,7 +2274,7 @@ impl Render for AnalyticsView {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0x93c5fd))
-                                        .child(self.running_label.clone()),
+                                        .child(self.running_label_with_clip()),
                                 )
                                 .child(
                                     Button::new("analytics-cancel")
@@ -2178,16 +2334,20 @@ impl Render for AnalyticsView {
                                 self.custom_file_path.is_none() && selected_id == Some(id);
                             let btn = Button::new(SharedString::from(format!("an-clip-{id}")))
                                 .xsmall()
-                                .disabled(self.is_running)
                                 .label(item.label.clone());
                             let btn = if active { btn.primary() } else { btn.ghost() };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if active {
+                                    return;
+                                }
+                                this.stash_results();
                                 this.selected_item_id = Some(id);
                                 this.custom_file_path = None;
                                 this.quality_ref_override = None;
                                 this.quality_dist_override = None;
                                 this.generation = this.generation.wrapping_add(1);
                                 this.clear_results();
+                                this.restore_results();
                                 cx.notify();
                             }))
                         })),
