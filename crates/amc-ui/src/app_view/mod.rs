@@ -307,6 +307,8 @@ pub(super) struct UrlOverlayState {
 pub(super) struct RoutingSheetState {
     pub(super) audio_selected_tracks: HashSet<usize>,
     pub(super) audio_last_clicked_track: Option<usize>,
+    /// Output-track gap (0 = before the first) under the pointer while dragging outputs.
+    pub(super) audio_drop_insertion: Option<usize>,
     pub(super) subtitle_selected_tracks: HashSet<usize>,
     pub(super) subtitle_last_clicked_track: Option<usize>,
     pub(super) subtitle_expanded_lang_track: Option<usize>,

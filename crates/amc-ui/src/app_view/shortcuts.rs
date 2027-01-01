@@ -219,6 +219,14 @@ impl ConverterAppView {
                 cx.stop_propagation();
                 return;
             }
+            if cmd_mod && !alt_mod && !shift_mod && (key == "up" || key == "down")
+                && !self.routing.audio_selected_tracks.is_empty()
+            {
+                let step = if key == "up" { -1 } else { 1 };
+                self.shift_selected_audio_outputs(item_id, step, cx);
+                cx.stop_propagation();
+                return;
+            }
             if !cmd_mod && !alt_mod && (key == "backspace" || key == "delete")
                 && !self.routing.audio_selected_tracks.is_empty()
             {
