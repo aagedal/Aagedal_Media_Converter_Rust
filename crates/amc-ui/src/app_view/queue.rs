@@ -1247,129 +1247,27 @@ impl ConverterAppView {
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        fn is_hidden_or_package(path: &std::path::Path) -> bool {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
-            if name.starts_with('.') {
-                return true;
-            }
-            if path.is_dir() {
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".app")
-                    || lower.ends_with(".bundle")
-                    || lower.ends_with(".photoslibrary")
-                    || lower.ends_with(".fcpbundle")
-                {
-                    return true;
-                }
-            }
-            false
-        }
-
-        // Expand dropped folders into supported media files (up to depth 6), skipping hidden/package
-        // entries, recognizing numbered image-sequence folders, and auto-importing IMF packages
-        // with CPL virtual track display stems (Swift IMFPackageImporter parity).
+        // Expand dropped folders into supported media files (Swift FolderImportScanner parity):
+        // natural import order, image sequences beside other media, IMF packages with CPL
+        // virtual track display stems. See `amc_media::camera_card::expand_dropped_paths`.
         fn collect_media_paths(
-            path: PathBuf,
-            depth: usize,
+            paths: &[PathBuf],
             out: &mut Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
             imf_notes: &mut Vec<String>,
         ) {
-            if depth > 0 && is_hidden_or_package(&path) {
-                return;
-            }
-            if path.is_file() {
-                let seq = detect_image_sequence(&path);
-                out.push((path, seq, None));
-            } else if path.is_dir() && depth < 6 {
-                // Auto-detect SMPTE IMF package folders (ASSETMAP + CPL) on drag-drop
-                if let Ok(imf) = amc_core::parse_imf_package(&path)
-                    && !imf.essence_files.is_empty()
-                {
-                    let title_clean = amc_core::sanitize_output_stem(&imf.title)
-                        .unwrap_or_else(|| "IMF".to_string());
-                    let mut track_counts: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    let mut track_names_by_path: std::collections::HashMap<PathBuf, String> =
-                        std::collections::HashMap::new();
-                    for trk in &imf.tracks {
-                        let count = track_counts.entry(trk.kind.clone()).or_insert(0);
-                        *count += 1;
-                        let label = format!("{title_clean}_{}_{}", trk.kind, *count);
-                        track_names_by_path
-                            .entry(trk.file_path.clone())
-                            .or_insert(label);
-                    }
-                    let count = imf.essence_files.len();
-                    for ess in imf.essence_files {
-                        let stem_override = track_names_by_path.get(&ess).cloned();
-                        out.push((ess, None, stem_override));
-                    }
-                    imf_notes.push(format!("Imported IMF \"{}\" ({count} essence track(s))", imf.title));
-                    return;
-                }
-                let Ok(entries) = std::fs::read_dir(&path) else {
-                    return;
-                };
-                let mut children: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| !is_hidden_or_package(p))
-                    .collect();
-                children.sort();
-
-                // Check if this folder holds a numbered image sequence (e.g. PNG/EXR/DPX/TIFF/JPG frames)
-                if let Some(first_seq_frame) = children.iter().find(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| {
-                                matches!(
-                                    e.to_ascii_lowercase().as_str(),
-                                    "png"
-                                        | "jpg"
-                                        | "jpeg"
-                                        | "tif"
-                                        | "tiff"
-                                        | "webp"
-                                        | "exr"
-                                        | "dpx"
-                                        | "bmp"
-                                        | "tga"
-                                        | "sgi"
-                                        | "jxl"
-                                        | "jp2"
-                                        | "j2k"
-                                        | "j2c"
-                                )
-                            })
-                }) && let Some(seq) = detect_image_sequence(first_seq_frame)
-                    && seq.frame_count >= 2
-                {
-                    out.push((first_seq_frame.clone(), Some(seq), None));
-                    // Still recurse into subdirectories if any exist
-                    for child in children.into_iter().filter(|c| c.is_dir()) {
-                        collect_media_paths(child, depth + 1, out, imf_notes);
-                    }
-                    return;
-                }
-
-                for child in children {
-                    if child.is_dir() {
-                        collect_media_paths(child, depth + 1, out, imf_notes);
-                    } else if child.is_file() && is_supported_media_file(&child) {
-                        out.push((child, None, None));
-                    }
-                }
-            }
+            let dropped = amc_media::camera_card::expand_dropped_paths(paths);
+            out.extend(
+                dropped
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.path, e.image_sequence, e.custom_stem)),
+            );
+            imf_notes.extend(dropped.imf_notes);
         }
 
         let mut expanded = Vec::new();
         let mut imf_notes = Vec::new();
-        for path in paths {
-            collect_media_paths(path, 0, &mut expanded, &mut imf_notes);
-        }
+        collect_media_paths(&paths, &mut expanded, &mut imf_notes);
 
         let mut added_ids = Vec::new();
         for (path, detected_seq, custom_stem) in expanded {
@@ -1523,22 +1421,8 @@ impl ConverterAppView {
     }
 
     pub(super) fn add_paths_to_group(&mut self, gid: EncodingGroupId, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut expanded = Vec::new();
-        for p in paths {
-            if p.is_file() {
-                expanded.push(p);
-            } else if p.is_dir()
-                && let Ok(entries) = std::fs::read_dir(&p)
-            {
-                let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                kids.sort();
-                for k in kids {
-                    if k.is_file() && is_supported_media_file(&k) {
-                        expanded.push(k);
-                    }
-                }
-            }
-        }
+        // Same folder expansion as queue drops: recursive, natural order, image sequences.
+        let expanded = amc_media::camera_card::expand_dropped_paths(&paths).entries;
         let mut added_ids = Vec::new();
         let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
         let default_auto_analytics = self.settings.post_conversion.auto_analytics_default;
@@ -1546,11 +1430,15 @@ impl ConverterAppView {
         let default_embed_subtitles = self.settings.post_conversion.embed_generated_subtitles;
         let default_auto_upload = self.settings.rclone.upload_default_enabled;
         if let Some(grp) = self.groups.iter_mut().find(|g| g.id == gid) {
-            for p in expanded {
-                if grp.items.iter().any(|i| i.source_path == p) {
+            for entry in expanded {
+                if grp.items.iter().any(|i| i.source_path == entry.path) {
                     continue;
                 }
-                let mut item = QueueItem::new(p);
+                let mut item = QueueItem::new(entry.path);
+                item.image_sequence = entry.image_sequence;
+                if let Some(stem) = entry.custom_stem {
+                    item.custom_output_stem = Some(stem);
+                }
                 item.include_date_tag = default_date_tag;
                 item.auto_analytics = default_auto_analytics;
                 item.auto_transcribe = default_auto_transcribe;

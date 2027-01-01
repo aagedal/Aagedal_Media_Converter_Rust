@@ -55,7 +55,7 @@ use amc_media::{
     QualityMetricsSelection, SubtitleEmbedTrack, WatchFolderScanner, WatchPollOptions,
     apply_preview_cache_policy, build_dcp_config, build_imf_config, capture_frame_screenshot,
     check_conversion_preflight, embed_subtitle_into_video, embed_subtitles_into_video,
-    execute_conversion_job_with_phase, extract_thumbnail_png, is_supported_media_file,
+    execute_conversion_job_with_phase, extract_thumbnail_png,
     measure_path_bytes, measure_video_quality_with_selection, play_completion_sound, probe_file,
     probe_file_native, probe_file_with_bmx, run_bitmap_subtitle_ocr,
     run_conformance_merge_with_options, run_conversion, run_merge_with_options, run_transcription,

@@ -702,9 +702,251 @@ fn write_concat_list(list_path: &Path, segments: &[&PathBuf]) -> std::io::Result
     std::fs::write(list_path, body)
 }
 
+/// One queue entry found by `expand_dropped_paths`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedMediaEntry {
+    pub path: PathBuf,
+    /// Set when `path` is the first frame of a numbered image sequence.
+    pub image_sequence: Option<amc_core::ImageSequenceImport>,
+    /// Output stem override (IMF virtual track names).
+    pub custom_stem: Option<String>,
+}
+
+/// What a drop of files and folders adds to the queue or a group.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DroppedMedia {
+    pub entries: Vec<DroppedMediaEntry>,
+    /// One note per auto-imported IMF package.
+    pub imf_notes: Vec<String>,
+}
+
+/// Folder depth searched below a dropped folder.
+const DROP_SCAN_MAX_DEPTH: usize = 6;
+
+fn is_hidden_or_package(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    if path.is_dir() {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".app")
+            || lower.ends_with(".bundle")
+            || lower.ends_with(".photoslibrary")
+            || lower.ends_with(".fcpbundle")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `file` is a frame of the sequence whose ffmpeg pattern is `pattern_name`
+/// (`shot_%04d.png` or `shot_%d.png`).
+fn is_sequence_frame(file: &Path, pattern_name: &str) -> bool {
+    let (Some((prefix, rest)), Some(name)) = (
+        pattern_name.split_once('%'),
+        file.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    let Some(ext) = rest.split_once('.').map(|(_, ext)| ext) else {
+        return false;
+    };
+    let Some(stem) = name.strip_prefix(prefix).and_then(|r| r.strip_suffix(ext)) else {
+        return false;
+    };
+    let digits = stem.strip_suffix('.').unwrap_or(stem);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn collect_dropped_folder(dir: &Path, depth: usize, out: &mut DroppedMedia) {
+    if depth > 0 && is_hidden_or_package(dir) {
+        return;
+    }
+    if depth >= DROP_SCAN_MAX_DEPTH {
+        return;
+    }
+    // Auto-detect SMPTE IMF package folders (ASSETMAP + CPL) and name essences after
+    // their CPL virtual tracks (Swift IMFPackageImporter).
+    if let Ok(imf) = amc_core::parse_imf_package(dir)
+        && !imf.essence_files.is_empty()
+    {
+        let title_clean =
+            amc_core::sanitize_output_stem(&imf.title).unwrap_or_else(|| "IMF".to_string());
+        let mut track_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut track_names_by_path: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::new();
+        for trk in &imf.tracks {
+            let count = track_counts.entry(trk.kind.clone()).or_insert(0);
+            *count += 1;
+            let label = format!("{title_clean}_{}_{}", trk.kind, *count);
+            track_names_by_path
+                .entry(trk.file_path.clone())
+                .or_insert(label);
+        }
+        let count = imf.essence_files.len();
+        for ess in imf.essence_files {
+            let custom_stem = track_names_by_path.get(&ess).cloned();
+            out.entries.push(DroppedMediaEntry {
+                path: ess,
+                image_sequence: None,
+                custom_stem,
+            });
+        }
+        out.imf_notes
+            .push(format!("Imported IMF \"{}\" ({count} essence track(s))", imf.title));
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let (mut dirs, mut files): (Vec<PathBuf>, Vec<PathBuf>) = read
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !is_hidden_or_package(p))
+        .partition(|p| p.is_dir());
+    // Same order as camera cards and Swift's folder import: natural file names, a
+    // folder's own files before its subfolders.
+    sorted_for_import(&mut files);
+    sorted_for_import(&mut dirs);
+
+    // Numbered stills form image sequences; other media beside them is still imported.
+    let mut sequence_patterns: Vec<String> = Vec::new();
+    let mut soundtracks: Vec<PathBuf> = Vec::new();
+    for file in files.iter().filter(|f| f.is_file()) {
+        if sequence_patterns.iter().any(|pat| is_sequence_frame(file, pat)) {
+            continue;
+        }
+        let Some(seq) = amc_core::detect_image_sequence(file) else {
+            continue;
+        };
+        if seq.frame_count < 2 {
+            continue;
+        }
+        let Some(pattern) = seq
+            .pattern_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        // Audio a gap-free sequence uses as its soundtrack isn't queued on its own.
+        if !seq.has_gaps
+            && let Some(audio) = &seq.associated_audio_path
+        {
+            soundtracks.push(audio.clone());
+        }
+        sequence_patterns.push(pattern);
+        out.entries.push(DroppedMediaEntry {
+            path: file.clone(),
+            image_sequence: Some(seq),
+            custom_stem: None,
+        });
+    }
+    for file in files {
+        if !file.is_file()
+            || !is_supported_media_file(&file)
+            || soundtracks.contains(&file)
+            || sequence_patterns.iter().any(|pat| is_sequence_frame(&file, pat))
+        {
+            continue;
+        }
+        out.entries.push(DroppedMediaEntry {
+            path: file,
+            image_sequence: None,
+            custom_stem: None,
+        });
+    }
+    for sub in dirs {
+        collect_dropped_folder(&sub, depth + 1, out);
+    }
+}
+
+/// Expands dropped files and folders into queue entries (Swift `FolderImportScanner`).
+///
+/// Files pass through (a numbered still becomes its image sequence). Folders are searched
+/// up to six levels deep, skipping hidden entries and packages, in `sorted_for_import`
+/// order. Numbered stills become image sequences without hiding the videos and audio
+/// beside them, and IMF packages expand to their essence tracks.
+pub fn expand_dropped_paths(paths: &[PathBuf]) -> DroppedMedia {
+    let mut out = DroppedMedia::default();
+    for path in paths {
+        if path.is_file() {
+            out.entries.push(DroppedMediaEntry {
+                path: path.clone(),
+                image_sequence: amc_core::detect_image_sequence(path),
+                custom_stem: None,
+            });
+        } else if path.is_dir() {
+            collect_dropped_folder(path, 0, &mut out);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_folders_keep_media_beside_image_sequences_and_sort_naturally() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Shoot");
+        let sub = root.join("B-Cam");
+        let hidden = root.join(".cache");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        for name in ["frame_0001.png", "frame_0002.png", "frame_0003.png"] {
+            std::fs::write(root.join(name), b"png").unwrap();
+        }
+        std::fs::write(root.join("C0010.MP4"), b"v").unwrap();
+        std::fs::write(root.join("C0002.MP4"), b"v").unwrap();
+        std::fs::write(root.join("soundtrack.wav"), b"a").unwrap();
+        std::fs::write(root.join("notes.txt"), b"t").unwrap();
+        std::fs::write(sub.join("B0001.MOV"), b"v").unwrap();
+        std::fs::write(hidden.join("skip.mp4"), b"v").unwrap();
+
+        let dropped = expand_dropped_paths(std::slice::from_ref(&root));
+        let names: Vec<String> = dropped
+            .entries
+            .iter()
+            .map(|e| e.path.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        // The gap-free sequence owns the WAV as its soundtrack; videos beside it stay.
+        assert_eq!(names, ["frame_0001.png", "C0002.MP4", "C0010.MP4", "B-Cam/B0001.MOV"]);
+        let seq = dropped.entries[0].image_sequence.as_ref().unwrap();
+        assert_eq!(seq.frame_count, 3);
+        assert!(dropped.entries[1..].iter().all(|e| e.image_sequence.is_none()));
+    }
+
+    #[test]
+    fn dropped_folders_detect_every_sequence_and_keep_audio_of_gapped_stills() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a_001.jpg", "a_002.jpg", "b_010.jpg", "b_014.jpg"] {
+            std::fs::write(root.join(name), b"jpg").unwrap();
+        }
+        std::fs::write(root.join("voice.wav"), b"a").unwrap();
+        let dropped = expand_dropped_paths(&[root.to_path_buf()]);
+        let seqs: Vec<_> = dropped
+            .entries
+            .iter()
+            .filter_map(|e| e.image_sequence.as_ref())
+            .collect();
+        assert_eq!(seqs.len(), 2);
+        // `a` is gap-free and claims the WAV; a dropped file still passes through.
+        assert!(!dropped.entries.iter().any(|e| e.path.ends_with("voice.wav")));
+        assert!(is_sequence_frame(Path::new("/x/a_002.jpg"), "a_%03d.jpg"));
+        assert!(!is_sequence_frame(Path::new("/x/ab_002.jpg"), "a_%03d.jpg"));
+        assert!(!is_sequence_frame(Path::new("/x/a_002.png"), "a_%03d.jpg"));
+        let single = expand_dropped_paths(&[root.join("voice.wav")]);
+        assert_eq!(single.entries.len(), 1);
+    }
 
     #[test]
     fn scans_sony_xavc_card_and_skips_proxy_subfolders() {
