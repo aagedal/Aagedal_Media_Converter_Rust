@@ -16,7 +16,7 @@ impl SettingsView {
     pub(super) fn handle_shortcut_record_key(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -27,21 +27,28 @@ impl SettingsView {
                 cx.notify();
                 return;
             }
-            // Ctrl/Cmd+1..8 quick-jump across Settings sidebar tabs (Swift SettingsView parity).
-            if primary
-                && !event.keystroke.modifiers.alt
-                && !event.keystroke.modifiers.shift
-                && let Ok(digit) = event.keystroke.key.as_str().parse::<usize>()
-                && (1..=SettingsTab::ALL.len()).contains(&digit)
-            {
-                let next_tab = SettingsTab::ALL[digit - 1];
-                self.tab = next_tab;
-                self.sync_embedded_history_tab(cx);
-                if next_tab == SettingsTab::AudioWaveform {
-                    self.render_waveform_preview_frame();
-                }
+            let mods = &event.keystroke.modifiers;
+            if mods.alt || mods.shift {
+                return;
+            }
+            let key = event.keystroke.key.as_str();
+            // Cmd/Ctrl+F expands the sidebar and focuses the settings search (Swift ⌘F).
+            if primary && key.eq_ignore_ascii_case("f") {
+                self.focus_settings_search(window, cx);
                 cx.stop_propagation();
-                cx.notify();
+                return;
+            }
+            // Swift SettingsView tab shortcuts: ⌃1…⌃9, ⌃0, ⌃A (Updates) and ⌃K (Shortcuts).
+            // Digits also accept Cmd; letters need Ctrl so Cmd+A / Cmd+K stay free on macOS.
+            let is_digit = key.len() == 1 && key.as_bytes()[0].is_ascii_digit();
+            let jump_modifier = if is_digit {
+                primary
+            } else {
+                mods.control && !mods.platform
+            };
+            if jump_modifier && let Some(next_tab) = SettingsTab::for_quick_jump_key(key) {
+                self.open_tab(next_tab, window, cx);
+                cx.stop_propagation();
             }
             return;
         }

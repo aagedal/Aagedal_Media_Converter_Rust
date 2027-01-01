@@ -163,6 +163,26 @@ impl SettingsTab {
         }
     }
 
+    /// Tab reached by Swift's Settings window shortcuts: ⌃1…⌃9 and ⌃0 for the main
+    /// tabs, ⌃A for Updates and ⌃K for Shortcuts (`SettingsView.swift`).
+    pub fn for_quick_jump_key(key: &str) -> Option<Self> {
+        Some(match key.to_ascii_lowercase().as_str() {
+            "1" => Self::General,
+            "2" => Self::Metadata,
+            "3" => Self::Presets,
+            "4" => Self::ScreenCapture,
+            "5" => Self::AudioWaveform,
+            "6" => Self::WatchFolder,
+            "7" => Self::Downloads,
+            "8" => Self::Upload,
+            "9" => Self::Transcription,
+            "0" => Self::Analytics,
+            "a" => Self::Updates,
+            "k" => Self::Shortcuts,
+            _ => return None,
+        })
+    }
+
     pub fn label_for(self, lang: UiLanguage) -> &'static str {
         match self {
             Self::General => tr(lang, UiKey::SettingsTabGeneral),
@@ -631,6 +651,8 @@ pub struct SettingsView {
     /// Error from the last old-encode cleanup run, shown under General › Output Location.
     output_cleanup_error: Option<String>,
     _output_cleanup_task: Option<Task<()>>,
+    /// Sidebar shows icons only (Swift's "Hide Sidebar" button).
+    sidebar_collapsed: bool,
     active_slot: usize,
     syncing_inputs: bool,
     watch_warning: Option<String>,
@@ -1356,6 +1378,7 @@ impl SettingsView {
             output_cleanup_running: false,
             output_cleanup_error: None,
             _output_cleanup_task: None,
+            sidebar_collapsed: false,
             active_slot: 0,
             syncing_inputs: false,
             watch_warning: None,
@@ -1566,6 +1589,31 @@ impl SettingsView {
         if tab == SettingsTab::AudioWaveform {
             self.render_waveform_preview_frame();
         }
+        cx.notify();
+    }
+
+    /// Collapse the sidebar to icons only, or expand it again. Collapsing clears the
+    /// search filter, because the search field is hidden while collapsed.
+    fn set_sidebar_collapsed(
+        &mut self,
+        collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_collapsed = collapsed;
+        if collapsed && !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.search_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Expand the sidebar and put the cursor in the settings search field (⌘F / Ctrl+F).
+    pub(super) fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = false;
+        self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
         cx.notify();
     }
 
@@ -2088,8 +2136,9 @@ impl Render for SettingsView {
                                 })
                                 .collect();
                         let has_query = !self.search_query.trim().is_empty();
+                        let collapsed = self.sidebar_collapsed;
                         div()
-                            .w(px(224.0))
+                            .w(if collapsed { px(52.0) } else { px(224.0) })
                             .flex_shrink_0()
                             .h_full()
                             .bg(design::surface::PANEL)
@@ -2098,41 +2147,53 @@ impl Render for SettingsView {
                             .shadow(design::shadow::plane_right())
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .pt_2p5()
-                                    .pb_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.search_input).small()),
-                                    )
-                                    .when(has_query, |el| {
-                                        el.child(
-                                            Button::new("settings-search-clear")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("×")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.search_query.clear();
-                                                    this.search_input.update(cx, |inp, cx| {
-                                                        inp.set_value(String::new(), window, cx);
-                                                    });
-                                                    cx.notify();
-                                                })),
+                            .when(!collapsed, |el| {
+                                el.child(
+                                    div()
+                                        .px_2p5()
+                                        .pt_2p5()
+                                        .pb_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.search_input).small()),
                                         )
-                                    }),
-                            )
+                                        .when(has_query, |el| {
+                                            el.child(
+                                                Button::new("settings-search-clear")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("×")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.search_query.clear();
+                                                            this.search_input.update(
+                                                                cx,
+                                                                |inp, cx| {
+                                                                    inp.set_value(
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("settings-sidebar-scroll")
                                     .flex_1()
                                     .min_h_0()
                                     .px_2()
+                                    .when(collapsed, |el| el.pt_2p5())
                                     .pb_3()
                                     .overflow_y_scroll()
                                     .flex()
@@ -2174,7 +2235,14 @@ impl Render for SettingsView {
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
-                                                    .justify_start()
+                                                    .when(collapsed, |el| {
+                                                        el.justify_center().tooltip(
+                                                            design::tooltip(t.label_for(
+                                                                self.settings.app_language,
+                                                            )),
+                                                        )
+                                                    })
+                                                    .when(!collapsed, |el| el.justify_start())
                                                     .gap_2p5()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if this.tab != t {
@@ -2188,26 +2256,26 @@ impl Render for SettingsView {
                                                         cx.notify();
                                                     }))
                                                     .child(icon(t.icon(), 16.0, rgb(0x3b82f6)))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_xs()
-                                                            .font_weight(if active {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(fg)
-                                                            .truncate()
-                                                            .child(
-                                                                t.label_for(
+                                                    .when(!collapsed, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .font_weight(if active {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(fg)
+                                                                .truncate()
+                                                                .child(t.label_for(
                                                                     self.settings.app_language,
-                                                                ),
-                                                            ),
-                                                    ),
+                                                                )),
+                                                        )
+                                                    }),
                                             )
-                                            .when_some(matched_term, |el, term| {
+                                            .when_some(matched_term.filter(|_| !collapsed), |el, term| {
                                                 el.child(
                                                     div()
                                                         .pl_7()
@@ -2219,6 +2287,30 @@ impl Render for SettingsView {
                                                 )
                                             })
                                     })),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1p5()
+                                    .border_t(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
+                                    .flex()
+                                    .when(collapsed, |el| el.justify_center())
+                                    .child(
+                                        Button::new("settings-sidebar-toggle")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if collapsed { "»" } else { "«" })
+                                            .tooltip(if collapsed {
+                                                "Show Sidebar"
+                                            } else {
+                                                "Hide Sidebar"
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_sidebar_collapsed(!collapsed, window, cx);
+                                            })),
+                                    ),
                             )
                     })
                     .child(if is_presets_tab {
@@ -2293,6 +2385,9 @@ impl Render for SettingsView {
                     ("Queue", "Ctrl+S (macOS) / Alt+S", "Cycle Queue Sort Mode"),
                     ("Queue", "Ctrl/Cmd+Shift+I", "Import Memory Card"),
                     ("Queue", "Alt+D (Ctrl+D on macOS)", "Toggle Date Tag on Selected Clip"),
+                    ("Settings", "Ctrl/Cmd+F", "Show Sidebar and Search Settings"),
+                    ("Settings", "Ctrl+1…9 / Ctrl+0", "General, Metadata, Presets, Screen Capture, Waveform, Watch Folder, Downloads, Upload, Transcription / Analytics"),
+                    ("Settings", "Ctrl+A / Ctrl+K", "Updates / Shortcuts"),
                 ];
                 el.child(
                     div()
@@ -2411,6 +2506,29 @@ impl Render for SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn quick_jump_keys_match_the_swift_settings_shortcuts() {
+        let expected = [
+            ("1", SettingsTab::General),
+            ("2", SettingsTab::Metadata),
+            ("3", SettingsTab::Presets),
+            ("4", SettingsTab::ScreenCapture),
+            ("5", SettingsTab::AudioWaveform),
+            ("6", SettingsTab::WatchFolder),
+            ("7", SettingsTab::Downloads),
+            ("8", SettingsTab::Upload),
+            ("9", SettingsTab::Transcription),
+            ("0", SettingsTab::Analytics),
+            ("a", SettingsTab::Updates),
+            ("K", SettingsTab::Shortcuts),
+        ];
+        for (key, tab) in expected {
+            assert_eq!(SettingsTab::for_quick_jump_key(key), Some(tab), "key {key}");
+        }
+        assert_eq!(SettingsTab::for_quick_jump_key("b"), None);
+        assert_eq!(SettingsTab::for_quick_jump_key("10"), None);
+    }
 
     #[::core::prelude::v1::test]
     fn settings_tab_search_matches_relevant_tabs() {
