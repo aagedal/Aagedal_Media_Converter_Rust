@@ -2870,12 +2870,15 @@ pub(super) fn take_dragged_queue_items(
             continue;
         };
         let mut item = g.items.remove(pos);
-        // Swift `clearGroupOutputNameIndex`: group naming no longer applies.
+        // Swift `clearGroupOutputNameIndex`: group naming no longer applies, though a
+        // finished clip keeps the `_2` name its output already has.
         if g.sequential_naming_enabled {
             item.custom_output_stem = None;
             g.normalize_sequential_naming();
         }
-        item.output_name_index = None;
+        if item.status != ConversionStatus::Done {
+            item.output_name_index = None;
+        }
         moved.push(item);
     }
     moved

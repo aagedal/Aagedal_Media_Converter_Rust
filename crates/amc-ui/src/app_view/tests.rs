@@ -180,4 +180,12 @@ fn dragging_clips_out_of_groups_and_into_other_groups() {
     assert_eq!(moved[0].custom_output_stem, None);
     assert_eq!(moved[0].output_name_index, None);
     assert_eq!(groups[0].items.len(), 1);
+
+    // A finished clip keeps the `_2` name its output was written under.
+    let mut done = clip("d.mov");
+    done.status = ConversionStatus::Done;
+    done.output_name_index = Some(2);
+    groups[0].items.push(done.clone());
+    let moved = take_dragged_queue_items(&mut items, &mut groups, &[done.id], None);
+    assert_eq!(moved[0].output_name_index, Some(2));
 }
