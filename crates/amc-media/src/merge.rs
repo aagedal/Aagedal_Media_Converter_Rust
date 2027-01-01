@@ -366,12 +366,17 @@ fn remux_transport_stream_segment(
     let Some(cut_dts) = keyframe_cut_dts(&String::from_utf8_lossy(&listing.stdout), cut_pts) else {
         return Ok(false);
     };
+    // ffprobe and ffmpeg print times rounded to the microsecond, but a 90 kHz tick is
+    // 11.1 µs: a rounded DTS can land just after the keyframe's, and stream copy drops
+    // packets before the seek point, so the keyframe and its whole GOP would go. Seek a
+    // little early; packets are milliseconds apart, so nothing earlier comes along.
+    const SEEK_MARGIN: f64 = 0.000_02;
     // Times after `-i` count from the container start; seek roughly first so a long
     // file isn't read from the beginning.
-    let cut = (cut_dts - container_start).max(0.0);
+    let cut = (cut_dts - container_start - SEEK_MARGIN).max(0.0);
     let coarse = (cut - 10.0).max(0.0);
     let duration = match clip.trim.end {
-        Some(end) if end <= cut => return Ok(false),
+        Some(end) if end <= cut + SEEK_MARGIN => return Ok(false),
         Some(end) => Some(end - cut),
         None => None,
     };
@@ -1383,6 +1388,68 @@ mod tests {
             .filter(|n| n.to_string_lossy().starts_with(".amc_merge_"))
             .collect();
         assert!(leftovers.is_empty(), "segments are removed: {leftovers:?}");
+    }
+
+    #[test]
+    fn transport_stream_remuxes_keep_the_keyframe_when_times_are_rounded() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // NTSC frame durations and a start off the microsecond grid (the audio's, which
+        // starts first) make the printed times of some keyframes round past the real ones.
+        let clip_path = dir.path().join("ntsc.ts");
+        let status = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=s=160x90:r=60000/1001:d=8", "-f", "lavfi", "-i", "sine=d=8"])
+            .args(["-c:v", "libx264", "-g", "23", "-keyint_min", "23", "-sc_threshold", "0"])
+            .args(["-bf", "3", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(["-output_ts_offset", "0.000011", "-f", "mpegts"])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let container = probe_container(&ffmpeg, &clip_path);
+        let keyframes = crate::keyframes::probe_keyframes(&ffprobe, &clip_path).unwrap();
+        let meta = probe_file(&ffprobe, &clip_path).unwrap();
+        let count_frames = |path: &Path| -> usize {
+            let out = Command::new(&ffprobe)
+                .args(["-v", "error", "-count_packets", "-select_streams", "v:0"])
+                .args(["-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+        };
+        let total = count_frames(&clip_path);
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let mut short = Vec::new();
+        for (i, &start) in keyframes.timestamps.iter().enumerate().skip(1) {
+            let mut clip = MergeClip::from_metadata(
+                Uuid::new_v4(),
+                clip_path.clone(),
+                TrimPlan::default(),
+                Some(&meta),
+            );
+            clip.trim = TrimPlan { start: Some(start), end: None };
+            let segment = dir.path().join(format!("seg{i}.ts"));
+            let remuxed = remux_transport_stream_segment(
+                &ffprobe,
+                &ffmpeg,
+                &clip,
+                container.start,
+                &segment,
+                &cancel,
+            )
+            .unwrap();
+            assert!(remuxed);
+            let frames = count_frames(&segment);
+            if frames != total - i * 23 {
+                short.push((i, frames));
+            }
+        }
+        assert!(short.is_empty(), "of {total} frames, segments got {short:?}");
     }
 
     #[test]
