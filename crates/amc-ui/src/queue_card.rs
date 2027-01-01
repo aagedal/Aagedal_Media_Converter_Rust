@@ -352,7 +352,34 @@ pub fn render_queue_card(
         None
     };
 
-    let status_badge = design::status::badge(item.status);
+    // Upload state takes over the status pill once the row isn't downloading or encoding
+    // (Swift UPLOADING / UPLOADED / UPLOAD ERR capsule).
+    // (tint, pill text, compact text, icon)
+    let upload_pill: Option<(design::TintStyle, &'static str, &'static str, AmcIcon)> = if matches!(
+        item.status,
+        ConversionStatus::Downloading | ConversionStatus::Converting
+    ) {
+        None
+    } else {
+        match &item.upload_status {
+            FollowUpStatus::Pending | FollowUpStatus::Running(_) => {
+                Some((design::chip::BLUE, "UPLOADING", "Uploading", AmcIcon::CloudUpload))
+            }
+            FollowUpStatus::Done(_) => {
+                Some((design::chip::GREEN, "UPLOADED", "Uploaded", AmcIcon::Check))
+            }
+            FollowUpStatus::Failed(_) => Some((
+                design::chip::RED,
+                "UPLOAD ERR",
+                "Upload error",
+                AmcIcon::AlertTriangle,
+            )),
+            FollowUpStatus::Idle => None,
+        }
+    };
+    let status_badge = upload_pill
+        .map(|(tint, _, _, _)| tint)
+        .unwrap_or_else(|| design::status::badge(item.status));
     let (badge_bg, badge_border, badge_fg) = (status_badge.bg, status_badge.border, status_badge.fg);
 
     let is_partial_download = item.is_partial_download();
@@ -560,6 +587,8 @@ pub fn render_queue_card(
     let upload_followup_badge: Option<(design::TintStyle, String)> = match &item.upload_status {
         FollowUpStatus::Pending => Some((design::chip::CYAN, "Upload queued".into())),
         FollowUpStatus::Running(s) => Some((design::chip::CYAN, s.clone())),
+        // The status pill already says UPLOADED.
+        FollowUpStatus::Done(_) if upload_pill.is_some() => None,
         FollowUpStatus::Done(s) => Some((design::chip::GREEN, format!("✓ {s}"))),
         FollowUpStatus::Failed(s) => Some((design::chip::RED, format!("Upload: {s}"))),
         FollowUpStatus::Idle if item.auto_upload => {
@@ -755,6 +784,8 @@ pub fn render_queue_card(
             }
         } else if item.status == ConversionStatus::Converting {
             format!("{:.0}%", item.progress * 100.0)
+        } else if let Some((_, _, compact_label, _)) = upload_pill {
+            compact_label.to_string()
         } else if item.status == ConversionStatus::Failed {
             "Failed".to_string()
         } else {
@@ -1119,6 +1150,7 @@ pub fn render_queue_card(
     let dl_is_live = item.download.as_ref().is_some_and(|d| d.is_live);
     let dl_is_waiting = item.download.as_ref().is_some_and(|d| d.waiting_for_stream);
     let status_pill_text = match item.status {
+        _ if upload_pill.is_some() => upload_pill.map(|(_, label, _, _)| label.to_string()).unwrap_or_default(),
         ConversionStatus::Downloading => {
             if is_scheduled_download {
                 "SCHEDULED".to_string()
@@ -1145,6 +1177,7 @@ pub fn render_queue_card(
         ConversionStatus::Cancelled => "CANCELLED".to_string(),
     };
     let status_pill_icon = match item.status {
+        _ if upload_pill.is_some() => upload_pill.map(|(_, _, _, icon)| icon).unwrap_or(AmcIcon::Clock),
         ConversionStatus::Downloading => {
             if is_scheduled_download || dl_is_waiting {
                 AmcIcon::Clock
@@ -2489,10 +2522,15 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_upload(id, ev.modifiers(), window, cx);
                                         })
+                                        .when(item.upload_status.is_active(), |el| {
+                                            el.border_1().border_color(rgb(0x3b82f6))
+                                        })
                                         .tooltip(design::tooltip(if item.upload_source_file {
-                                            "Upload original source file (Alt+Click: toggle source • Shift+Cmd/Ctrl+Click: Settings)"
+                                            "Source file will upload (Alt+Click: disable • Shift+Cmd/Ctrl+Click: Settings)"
+                                        } else if item.auto_upload {
+                                            "Upload after encoding (Alt+Click: upload source file • Shift+Cmd/Ctrl+Click: Settings)"
                                         } else {
-                                            "Cloud upload (Alt+Click: upload source file • Shift+Cmd/Ctrl+Click: Settings)"
+                                            "Enable upload after encoding (Alt+Click: upload source file • Shift+Cmd/Ctrl+Click: Settings)"
                                         }))
                                         .child(icon(
                                             AmcIcon::CloudUpload,

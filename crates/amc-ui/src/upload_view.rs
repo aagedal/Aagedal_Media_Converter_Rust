@@ -1,7 +1,7 @@
 use crate::design;
 use amc_core::{
-    AWS_S3_REGIONS, FileZillaImportStatus, FileZillaSite, RcloneConfig, UploadBackendType,
-    UploadProfile, UploadSidecarKind, parse_filezilla_sites,
+    AWS_S3_REGIONS, FileZillaImportStatus, FileZillaSite, FollowUpStatus, RcloneConfig,
+    UploadBackendType, UploadProfile, UploadSidecarKind, parse_filezilla_sites,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, UploadError, list_rclone_remotes, run_rclone_upload_with_sidecars,
@@ -70,6 +70,22 @@ pub enum UploadEvent {
     ConfigChanged(RcloneConfig),
     RequestUploadCompletedQueue,
     Close,
+    /// Live upload state of one file, for the queue rows that upload it (Swift
+    /// `uploadStatus`): `Pending` while waiting for a slot, `Running` with the progress
+    /// text, `Done`, `Failed` with the error, `Idle` after a cancel.
+    PathStatus {
+        local_path: PathBuf,
+        status: FollowUpStatus,
+    },
+}
+
+/// Row text for a running upload: "Uploading 45% · 12.3 MiB/s".
+fn upload_progress_text(fraction: f64, speed: Option<&str>) -> String {
+    let pct = (fraction * 100.0).clamp(0.0, 100.0);
+    match speed.filter(|s| !s.trim().is_empty()) {
+        Some(speed) => format!("Uploading {pct:.0}% · {speed}"),
+        None => format!("Uploading {pct:.0}%"),
+    }
 }
 
 pub struct UploadView {
@@ -326,7 +342,14 @@ impl UploadView {
     /// Cancels any active or pending upload for `path` (called before re-encoding overwrites `path`,
     /// mirroring Swift `UploadManager.cancelUploadBeforeConversion`).
     pub fn cancel_upload_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let was_pending = self.pending_paths.iter().any(|p| p == path);
         self.pending_paths.retain(|p| p != path);
+        if was_pending {
+            cx.emit(UploadEvent::PathStatus {
+                local_path: path.to_path_buf(),
+                status: FollowUpStatus::Idle,
+            });
+        }
         let mut cancelled_any = false;
         for job in &mut self.jobs {
             if job.local_path == path && job.status == UploadStatus::Uploading {
@@ -385,6 +408,21 @@ impl UploadView {
         summary
     }
 
+    /// Paths in `paths` whose most recent upload failed (for "retry failed uploads").
+    pub fn failed_upload_paths(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        paths
+            .iter()
+            .filter(|path| !self.pending_paths.contains(path))
+            .filter(|path| {
+                self.jobs
+                    .iter()
+                    .find(|j| &j.local_path == *path)
+                    .is_some_and(|j| j.status == UploadStatus::Failed)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn sync_binaries(&mut self, binaries: MediaBinaries, cx: &mut Context<Self>) {
         self.binaries = binaries;
         self.refresh_remotes(cx);
@@ -426,11 +464,19 @@ impl UploadView {
     pub fn enqueue_upload(&mut self, local_path: PathBuf, cx: &mut Context<Self>) {
         if self.binaries.rclone.is_none() {
             self.notice = Some("rclone binary not found on PATH.".into());
+            cx.emit(UploadEvent::PathStatus {
+                local_path,
+                status: FollowUpStatus::Failed("rclone not found".into()),
+            });
             cx.notify();
             return;
         }
         if self.config.destination_spec().is_none() {
             self.notice = Some("Configure an rclone remote name before uploading.".into());
+            cx.emit(UploadEvent::PathStatus {
+                local_path,
+                status: FollowUpStatus::Failed("Upload not configured".into()),
+            });
             cx.notify();
             return;
         }
@@ -445,6 +491,10 @@ impl UploadView {
         }
         const MAX_CONCURRENT_UPLOADS: usize = 2;
         if self.active_count() >= MAX_CONCURRENT_UPLOADS {
+            cx.emit(UploadEvent::PathStatus {
+                local_path: local_path.clone(),
+                status: FollowUpStatus::Pending,
+            });
             self.pending_paths.push(local_path);
             self.notice = Some(format!(
                 "Queued upload ({} waiting; max {MAX_CONCURRENT_UPLOADS} concurrent).",
@@ -535,6 +585,10 @@ impl UploadView {
             },
         );
         self.notice = None;
+        cx.emit(UploadEvent::PathStatus {
+            local_path: local_path.clone(),
+            status: FollowUpStatus::Running(upload_progress_text(0.0, None)),
+        });
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -560,10 +614,20 @@ impl UploadView {
                     if let Some(p) = latest {
                         let ok = poll_this.update(cx, |view, cx| {
                             if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
+                                let before =
+                                    upload_progress_text(job.progress, job.speed.as_deref());
                                 job.progress = p.fraction;
                                 job.speed = p.speed;
                                 job.eta = p.eta;
                                 job.stage = p.stage;
+                                let text =
+                                    upload_progress_text(job.progress, job.speed.as_deref());
+                                if text != before {
+                                    cx.emit(UploadEvent::PathStatus {
+                                        local_path: job.local_path.clone(),
+                                        status: FollowUpStatus::Running(text),
+                                    });
+                                }
                                 cx.notify();
                             }
                         });
@@ -603,6 +667,20 @@ impl UploadView {
                             job.eta = None;
                         }
                     }
+                    let status = match job.status {
+                        UploadStatus::Done => FollowUpStatus::Done("Uploaded".into()),
+                        UploadStatus::Failed => FollowUpStatus::Failed(
+                            job.error.clone().unwrap_or_else(|| "Upload failed".into()),
+                        ),
+                        UploadStatus::Cancelled => FollowUpStatus::Idle,
+                        UploadStatus::Uploading => {
+                            FollowUpStatus::Running(upload_progress_text(job.progress, None))
+                        }
+                    };
+                    cx.emit(UploadEvent::PathStatus {
+                        local_path: job.local_path.clone(),
+                        status,
+                    });
                 }
                 view.pump_upload_queue(cx);
                 cx.notify();
@@ -2156,7 +2234,12 @@ impl Render for UploadView {
                                                 .small()
                                                 .label(format!("Clear Pending ({pending_count})"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pending_paths.clear();
+                                                    for local_path in this.pending_paths.drain(..) {
+                                                        cx.emit(UploadEvent::PathStatus {
+                                                            local_path,
+                                                            status: FollowUpStatus::Idle,
+                                                        });
+                                                    }
                                                     cx.notify();
                                                 })),
                                         )
@@ -2393,5 +2476,20 @@ impl Render for UploadView {
             .when_some(self.filezilla_review_sites.clone(), |el, sites| {
                 el.child(self.render_filezilla_import_modal(&sites, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upload_progress_text;
+
+    #[::core::prelude::v1::test]
+    fn upload_progress_text_shows_percent_and_speed() {
+        assert_eq!(upload_progress_text(0.0, None), "Uploading 0%");
+        assert_eq!(
+            upload_progress_text(0.456, Some("12.3 MiB/s")),
+            "Uploading 46% · 12.3 MiB/s"
+        );
+        assert_eq!(upload_progress_text(1.5, Some("  ")), "Uploading 100%");
     }
 }

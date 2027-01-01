@@ -1105,6 +1105,24 @@ impl ConverterAppView {
                 this.active_page = ActivePage::Queue;
                 cx.notify();
             }
+            UploadEvent::PathStatus { local_path, status } => {
+                let mut changed = false;
+                for item in this
+                    .items
+                    .iter_mut()
+                    .chain(this.groups.iter_mut().flat_map(|g| g.items.iter_mut()))
+                {
+                    let uploads_path = item.output_path.as_deref() == Some(local_path.as_path())
+                        || (item.upload_source_file && item.source_path == *local_path);
+                    if uploads_path && item.upload_status != *status {
+                        item.upload_status = status.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            }
         });
 
         let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {

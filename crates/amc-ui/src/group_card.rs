@@ -729,7 +729,7 @@ pub fn render_group_card(
                                             .label(if active { "☁ Upload" } else { "Upload" });
                                             let btn = if active { btn.primary() } else { btn.ghost() };
                                             btn.tooltip(
-                                                "Toggle automatic cloud upload after conversion",
+                                                "Toggle automatic cloud upload after conversion (Alt+Click: retry failed uploads)",
                                             )
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
