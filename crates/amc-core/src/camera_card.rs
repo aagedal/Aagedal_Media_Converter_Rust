@@ -419,6 +419,9 @@ pub enum CardGroupingMode {
     RecordingDay,
     RecordingDayAndGaps,
     FolderReel,
+    /// Clips that can be stream-copy merged together, wherever they are on the card
+    /// (Swift's camera card Auto-Split).
+    Format,
 }
 
 impl CardGroupingMode {
@@ -427,6 +430,7 @@ impl CardGroupingMode {
         Self::RecordingDay,
         Self::RecordingDayAndGaps,
         Self::FolderReel,
+        Self::Format,
     ];
 
     pub fn label(self) -> &'static str {
@@ -435,6 +439,7 @@ impl CardGroupingMode {
             Self::RecordingDay => "Split by Recording Day",
             Self::RecordingDayAndGaps => "Split by Day & Gaps (>2h)",
             Self::FolderReel => "Split by Folder / Reel",
+            Self::Format => "Split by Format",
         }
     }
 }
@@ -865,6 +870,10 @@ pub fn propose_card_groups(
         }
     }
 
+    if mode == CardGroupingMode::Format {
+        return propose_format_groups(logical_spans, base_name);
+    }
+
     let split_on_gaps = mode == CardGroupingMode::RecordingDayAndGaps;
 
     // 1. Split logical spans by recording day (and optional >2h gaps), keeping spans indivisible
@@ -927,6 +936,114 @@ pub fn propose_card_groups(
     }
 
     groups
+}
+
+/// Groups recording spans by format across the whole card (Swift
+/// `MergeCompatibilityPolicy.groupByCompatibility`): each span joins the first group whose
+/// first clip it can be stream-copy merged with, or starts a new group. Clips without
+/// video metadata stay on their own. Spans are never split.
+fn propose_format_groups(spans: Vec<Vec<CardClipEntry>>, base_name: &str) -> Vec<ProposedCardGroup> {
+    let has_video = |c: &CardClipEntry| c.metadata.as_ref().is_some_and(|m| !m.video_streams.is_empty());
+    let mut buckets: Vec<Vec<CardClipEntry>> = Vec::new();
+    for span in spans {
+        let joinable = has_video(&span[0]);
+        let target = joinable
+            .then(|| {
+                buckets.iter().position(|bucket| {
+                    let first = &bucket[0];
+                    if !has_video(first) {
+                        return false;
+                    }
+                    let mut pair = vec![first.to_merge_clip(first.source_path.clone())];
+                    pair.extend(span.iter().map(|c| c.to_merge_clip(c.source_path.clone())));
+                    matches!(check_stream_copy_compatibility(&pair), MergeCompatibility::Compatible)
+                })
+            })
+            .flatten();
+        match target {
+            Some(idx) => buckets[idx].extend(span),
+            None => buckets.push(span),
+        }
+    }
+    let labels: Vec<String> = if buckets.len() > 1 {
+        buckets
+            .iter()
+            .map(|b| format_group_label(base_name, b[0].metadata.as_ref()))
+            .collect()
+    } else {
+        vec![base_name.to_string(); buckets.len()]
+    };
+    dedupe_group_labels(labels)
+        .into_iter()
+        .zip(buckets)
+        .map(|(label, clips)| {
+            let merge_clips: Vec<MergeClip> = clips
+                .iter()
+                .map(|c| c.to_merge_clip(c.source_path.clone()))
+                .collect();
+            ProposedCardGroup {
+                label,
+                compatibility: check_stream_copy_compatibility(&merge_clips),
+                has_unmergeable_span: span_has_unmergeable_segments(&clips),
+                clips,
+            }
+        })
+        .collect()
+}
+
+/// `{base}_{height}{p|i}{fps}_{channels}ch_{codec}`, e.g. `Shoot_1080i25_2ch_h264`: the
+/// format a group's first clip was recorded in. Unknown parts are left out.
+pub fn format_group_label(base_name: &str, meta: Option<&MediaMetadata>) -> String {
+    let mut parts = Vec::new();
+    let video = meta.and_then(|m| m.primary_video());
+    if let Some(v) = video
+        && let Some(h) = v.height
+    {
+        let scan = if v.is_interlaced == Some(true) { "i" } else { "p" };
+        let fps = v
+            .frame_rate
+            .as_ref()
+            .map(|r| r.as_f64())
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| (f.round() as i64).to_string())
+            .unwrap_or_default();
+        parts.push(format!("{h}{scan}{fps}"));
+    }
+    if let Some(ch) = meta.and_then(|m| m.audio_streams.first()).and_then(|a| a.channels) {
+        parts.push(format!("{ch}ch"));
+    }
+    if let Some(codec) = video
+        .and_then(|v| v.codec.as_deref())
+        .map(str::to_lowercase)
+        .filter(|c| !c.is_empty())
+    {
+        parts.push(codec);
+    }
+    if parts.is_empty() {
+        base_name.to_string()
+    } else {
+        format!("{base_name}_{}", parts.join("_"))
+    }
+}
+
+/// Repeated labels get `_g2`, `_g3`, … in order; the first keeps the clean name.
+pub fn dedupe_group_labels(labels: Vec<String>) -> Vec<String> {
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    for l in &labels {
+        *totals.entry(l.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    labels
+        .into_iter()
+        .map(|l| {
+            if totals.get(&l).copied().unwrap_or(0) < 2 {
+                return l;
+            }
+            let n = seen.entry(l.clone()).or_insert(0);
+            *n += 1;
+            if *n > 1 { format!("{l}_g{n}") } else { l }
+        })
+        .collect()
 }
 
 fn push_proposed_group(
@@ -1107,6 +1224,77 @@ mod tests {
             continues_previous: false,
             selected: true,
         }
+    }
+
+    #[test]
+    fn format_split_groups_matching_clips_across_the_card_and_names_them_by_format() {
+        let mut clips = vec![
+            make_entry("C0001.MP4", "2026-05-01", 1_777_620_000, 1920, 1080),
+            make_entry("C0002.MP4", "2026-05-01", 1_777_620_020, 3840, 2160),
+            // Back to HD: joins the first group even though a UHD clip sits in between.
+            make_entry("C0003.MP4", "2026-05-02", 1_777_706_400, 1920, 1080),
+            make_entry("C0004.MP4", "2026-05-02", 1_777_706_420, 3840, 2160),
+        ];
+        // A spanned continuation stays with the clip it continues.
+        clips[3].continues_previous = true;
+
+        let groups = propose_card_groups(&clips, CardGroupingMode::Format, "Shoot");
+        let names: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|g| g.clips.iter().map(|c| c.display_name.as_str()).collect())
+            .collect();
+        assert_eq!(names, vec![vec!["C0001.MP4"], vec!["C0002.MP4"], vec!["C0003.MP4", "C0004.MP4"]]);
+        assert_eq!(groups[0].label, "Shoot_1080p25_2ch_h264");
+        assert_eq!(groups[1].label, "Shoot_2160p25_2ch_h264");
+        // C0003 can't join group 1 on its own: its span includes the UHD C0004.
+        assert_eq!(groups[2].label, "Shoot_1080p25_2ch_h264_g2");
+
+        // Without the span both HD clips merge into one group.
+        clips[3].continues_previous = false;
+        let groups = propose_card_groups(&clips, CardGroupingMode::Format, "Shoot");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].clips.len(), 2);
+        assert!(groups.iter().all(|g| g.compatibility.is_compatible()));
+
+        // One format on the whole card keeps the plain name.
+        let same = vec![clips[0].clone(), clips[2].clone()];
+        let groups = propose_card_groups(&same, CardGroupingMode::Format, "Shoot");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "Shoot");
+    }
+
+    #[test]
+    fn format_split_keeps_clips_without_video_metadata_alone() {
+        let mut unknown = make_entry("C0002.MP4", "2026-05-01", 1_777_620_020, 1920, 1080);
+        unknown.metadata = None;
+        let clips = vec![
+            make_entry("C0001.MP4", "2026-05-01", 1_777_620_000, 1920, 1080),
+            unknown.clone(),
+            unknown,
+            make_entry("C0003.MP4", "2026-05-01", 1_777_620_040, 1920, 1080),
+        ];
+        let groups = propose_card_groups(&clips, CardGroupingMode::Format, "Shoot");
+        let sizes: Vec<usize> = groups.iter().map(|g| g.clips.len()).collect();
+        assert_eq!(sizes, vec![2, 1, 1]);
+        // No format to name them by, so the tie-breaker tells them apart.
+        assert_eq!(groups[1].label, "Shoot");
+        assert_eq!(groups[2].label, "Shoot_g2");
+    }
+
+    #[test]
+    fn format_label_marks_interlaced_video_and_skips_unknown_parts() {
+        let mut meta = make_entry("C.MXF", "2026-05-01", 0, 1920, 1080).metadata.unwrap();
+        meta.video_streams[0].is_interlaced = Some(true);
+        meta.video_streams[0].codec = Some("MPEG2VIDEO".into());
+        assert_eq!(format_group_label("Card", Some(&meta)), "Card_1080i25_2ch_mpeg2video");
+        meta.audio_streams.clear();
+        meta.video_streams[0].frame_rate = None;
+        assert_eq!(format_group_label("Card", Some(&meta)), "Card_1080i_mpeg2video");
+        assert_eq!(format_group_label("Card", None), "Card");
+        assert_eq!(
+            dedupe_group_labels(vec!["A".into(), "B".into(), "A".into(), "A".into()]),
+            vec!["A", "B", "A_g2", "A_g3"]
+        );
     }
 
     #[test]

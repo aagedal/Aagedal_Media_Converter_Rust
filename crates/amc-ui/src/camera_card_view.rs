@@ -453,6 +453,15 @@ impl CameraCardImportView {
         );
     }
 
+    /// Auto-Split: regroups the card by format (Swift `performCameraCardAutoSplit`). The
+    /// groups show for review before import, where Swift queues them at once.
+    fn auto_split_by_format(&mut self, cx: &mut Context<Self>) {
+        self.grouping_mode = CardGroupingMode::Format;
+        self.force_merge_group_idx = None;
+        self.notice = Some("Grouped clips that share a format, wherever they are on the card.".into());
+        cx.notify();
+    }
+
     /// Force Merge queues a conformance-merge group with the import's preset, upload and
     /// auto-encode choices, as Swift does, instead of only opening the timeline.
     fn queue_conformance_merge(
@@ -1597,8 +1606,7 @@ impl Render for CameraCardImportView {
                                                 )
                                                 .when(
                                                     self.concat_enabled
-                                                        && self.grouping_mode
-                                                            != CardGroupingMode::RecordingDayAndGaps
+                                                        && self.grouping_mode != CardGroupingMode::Format
                                                         && groups.iter().any(|g| {
                                                             matches!(
                                                                 g.compatibility,
@@ -1611,10 +1619,9 @@ impl Render for CameraCardImportView {
                                                                 .outline()
                                                                 .small()
                                                                 .label("Auto-Split Groups")
-                                                                .tooltip("Split incompatible clips by recording day, gaps, and format compatibility")
+                                                                .tooltip("Group clips that share a format, wherever they are on the card")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.grouping_mode = CardGroupingMode::RecordingDayAndGaps;
-                                                                    cx.notify();
+                                                                    this.auto_split_by_format(cx);
                                                                 })),
                                                         )
                                                     },
@@ -1751,7 +1758,7 @@ impl Render for CameraCardImportView {
                                 )
                                 .when(self.concat_enabled && group.requires_review(), |el| {
                                     let is_fm_open = self.force_merge_group_idx == Some(gidx);
-                                    let can_split = self.grouping_mode != CardGroupingMode::RecordingDayAndGaps;
+                                    let can_split = self.grouping_mode != CardGroupingMode::Format;
                                     let fm_clips = group.clips.clone();
                                     let fm_label = group.label.clone();
                                     let fm_ref_idx = self
@@ -1798,15 +1805,9 @@ impl Render for CameraCardImportView {
                                                                     .primary()
                                                                     .xsmall()
                                                                     .label("Auto-Split Groups")
+                                                                    .tooltip("Group clips that share a format, wherever they are on the card")
                                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.grouping_mode =
-                                                                            CardGroupingMode::RecordingDayAndGaps;
-                                                                        this.force_merge_group_idx = None;
-                                                                        this.notice = Some(
-                                                                            "Split clips into groups by recording day & time gaps."
-                                                                                .into(),
-                                                                        );
-                                                                        cx.notify();
+                                                                        this.auto_split_by_format(cx);
                                                                     })),
                                                                 )
                                                             })
