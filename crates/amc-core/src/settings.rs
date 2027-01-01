@@ -1121,8 +1121,12 @@ pub struct AppSettings {
     /// Maximum sampled frames for SSIMULACRA2 quality analysis (5..500).
     #[serde(default = "default_ssimulacra2_max_frames")]
     pub analytics_ssimulacra2_max_frames: usize,
-    /// Selected VMAF model (`default`, `4k`, `phone`).
-    #[serde(default = "default_vmaf_model")]
+    /// Selected VMAF model as a libvmaf version string (see `VmafModel`); legacy
+    /// `default` / `4k` / `phone` keys are migrated on load.
+    #[serde(
+        default = "default_vmaf_model",
+        deserialize_with = "crate::analytics::deserialize_vmaf_model_key"
+    )]
     pub analytics_vmaf_model: String,
     /// Master enable toggle for output filename processing rules.
     #[serde(default = "crate::default_true")]
@@ -1257,7 +1261,7 @@ fn default_ssimulacra2_max_frames() -> usize {
 }
 
 fn default_vmaf_model() -> String {
-    "default".to_string()
+    crate::analytics::VmafModel::default().version().to_string()
 }
 
 fn default_watch_ledger_retention_days() -> u32 {

@@ -395,11 +395,13 @@ impl ConverterAppView {
 
     /// Runs configured post-conversion quality analytics (`PSNR`/`XPSNR`/`SSIM`/`VMAF`/`SSIMULACRA2`)
     /// comparing `source_path` against `output_path` and optionally writes an HTML sidecar report.
+    /// `source_range` is the encode's trim, so the source is compared from the matching frame.
     pub(super) fn spawn_post_conversion_analytics(
         &mut self,
         item_id: QueueItemId,
         source_path: PathBuf,
         output_path: PathBuf,
+        source_range: Option<amc_core::QualitySourceRange>,
         cx: &mut Context<Self>,
     ) {
         let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
@@ -415,8 +417,8 @@ impl ConverterAppView {
             self.settings.analytics_ssimulacra2_max_frames.clamp(1, 240),
         );
         selection.compare_at_source_res = self.settings.analytics_comparison_use_source_res;
-        selection.vmaf_model = (!self.settings.analytics_vmaf_model.trim().is_empty())
-            .then(|| self.settings.analytics_vmaf_model.clone());
+        selection.vmaf_model = amc_core::VmafModel::from_key(&self.settings.analytics_vmaf_model);
+        selection.source_range = source_range;
         let export_report = post.auto_analytics_export_report;
         let export_format = post.auto_analytics_export_format;
 
@@ -1520,6 +1522,7 @@ impl ConverterAppView {
                                         anchor_id,
                                         first_src.clone(),
                                         path.clone(),
+                                        None,
                                         cx,
                                     );
                                 }
@@ -2223,10 +2226,14 @@ impl ConverterAppView {
                             }
                         }
                         if eff_auto_analytics {
+                            let source_range = view.find_item(item_id).and_then(|i| {
+                                amc_core::QualitySourceRange::from_trim(i.trim.start, i.trim.end)
+                            });
                             view.spawn_post_conversion_analytics(
                                 item_id,
                                 source_path.clone(),
                                 out_path.clone(),
+                                source_range,
                                 cx,
                             );
                         }

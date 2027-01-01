@@ -290,9 +290,83 @@ pub struct VideoQualityMetrics {
     pub ssimulacra2_frames: Option<usize>,
     #[serde(default)]
     pub frame_samples: Vec<QualityFrameSample>,
+    /// Comparison setup: source range, resolution policy, VMAF model and timing warnings.
+    #[serde(default)]
+    pub comparison: Option<crate::analytics::QualityComparison>,
 }
 
 impl VideoQualityMetrics {
+    /// Adds the metrics measured in `other` to `self` (Swift "Additional Metrics" Run / Run
+    /// All append to the existing results instead of replacing them). Values present in
+    /// `other` win; per-frame samples are merged by frame index.
+    pub fn merge_from(&mut self, other: VideoQualityMetrics) {
+        fn take<T>(dst: &mut Option<T>, src: Option<T>) {
+            if src.is_some() {
+                *dst = src;
+            }
+        }
+        let had_psnr = other.psnr_avg.is_some();
+        take(&mut self.psnr_avg, other.psnr_avg);
+        if had_psnr {
+            self.psnr_y = other.psnr_y;
+            self.psnr_u = other.psnr_u;
+            self.psnr_v = other.psnr_v;
+            self.psnr_min = other.psnr_min;
+            self.psnr_max = other.psnr_max;
+        }
+        take(&mut self.ssim_all, other.ssim_all);
+        take(&mut self.vmaf, other.vmaf);
+        take(&mut self.xpsnr, other.xpsnr);
+        if other.ssimulacra2.is_some() {
+            self.ssimulacra2 = other.ssimulacra2;
+            self.ssimulacra2_min = other.ssimulacra2_min;
+            self.ssimulacra2_p5 = other.ssimulacra2_p5;
+            self.ssimulacra2_max = other.ssimulacra2_max;
+            self.ssimulacra2_frames = other.ssimulacra2_frames;
+        }
+
+        if !other.frame_samples.is_empty() {
+            let mut by_frame: std::collections::BTreeMap<usize, QualityFrameSample> = self
+                .frame_samples
+                .drain(..)
+                .map(|s| (s.frame_index, s))
+                .collect();
+            for s in other.frame_samples {
+                let entry = by_frame.entry(s.frame_index).or_insert(QualityFrameSample {
+                    frame_index: s.frame_index,
+                    time_secs: s.time_secs,
+                    psnr: None,
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                });
+                if entry.time_secs.is_none() {
+                    entry.time_secs = s.time_secs;
+                }
+                take(&mut entry.psnr, s.psnr);
+                take(&mut entry.ssim, s.ssim);
+                take(&mut entry.vmaf, s.vmaf);
+                take(&mut entry.ssimulacra2, s.ssimulacra2);
+            }
+            self.frame_samples = by_frame.into_values().collect();
+        }
+
+        match (&mut self.comparison, other.comparison) {
+            (Some(mine), Some(theirs)) => {
+                if theirs.vmaf_model.is_some() {
+                    mine.vmaf_model = theirs.vmaf_model;
+                }
+                for w in theirs.warnings {
+                    if !mine.warnings.contains(&w) {
+                        mine.warnings.push(w);
+                    }
+                }
+            }
+            (mine @ None, Some(theirs)) => *mine = Some(theirs),
+            _ => {}
+        }
+    }
+
     pub fn has_any(&self) -> bool {
         self.psnr_avg.is_some()
             || self.ssim_all.is_some()

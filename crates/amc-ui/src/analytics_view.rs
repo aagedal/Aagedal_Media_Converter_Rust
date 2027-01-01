@@ -2,9 +2,9 @@ use crate::design;
 use crate::mpv_preview::png_bytes_to_render_image;
 use amc_core::{
     AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, CombinedAnalyticsReport,
-    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QueueItemId, SilenceInterval,
-    VideoEventKind, VideoEventReport, VideoQualityMetrics, format_bitrate, format_duration,
-    format_timecode, suggest_non_silent_trim,
+    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QualitySourceRange, QueueItemId,
+    SilenceInterval, VideoEventKind, VideoEventReport, VideoQualityMetrics, VmafModel,
+    format_bitrate, format_duration, format_timecode, suggest_non_silent_trim,
 };
 use amc_media::{
     AnalyticsError, CancelFlag, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
@@ -28,6 +28,8 @@ pub struct AnalyticsItemOption {
     pub output_path: Option<PathBuf>,
     pub duration: Option<f64>,
     pub fps: Option<f64>,
+    /// The encode's trim, applied to the source in quality comparisons.
+    pub source_range: Option<QualitySourceRange>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,51 @@ impl QualityChartMetric {
     }
 }
 
+/// Quality metrics that can be run individually (Swift "Additional Metrics").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityMetricKind {
+    Vmaf,
+    Psnr,
+    Xpsnr,
+    Ssim,
+    Ssimulacra2,
+}
+
+impl QualityMetricKind {
+    const ALL: [Self; 5] = [Self::Vmaf, Self::Psnr, Self::Xpsnr, Self::Ssim, Self::Ssimulacra2];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vmaf => "VMAF",
+            Self::Psnr => "PSNR",
+            Self::Xpsnr => "XPSNR",
+            Self::Ssim => "SSIM",
+            Self::Ssimulacra2 => "SSIMULACRA2",
+        }
+    }
+
+    /// Swift `QualityMetric.description` (SSIM is Rust-only).
+    fn description(self) -> &'static str {
+        match self {
+            Self::Vmaf => "Video Multi-Method Assessment Fusion. Perceptual quality metric developed by Netflix. Scale: 0-100.",
+            Self::Psnr => "Peak Signal-to-Noise Ratio. Traditional mathematical quality metric measured in dB.",
+            Self::Xpsnr => "Extended PSNR by Fraunhofer HHI. Perceptually weighted PSNR metric measured in dB.",
+            Self::Ssim => "Structural Similarity Index. Compares luminance, contrast and structure; 1.0 is identical.",
+            Self::Ssimulacra2 => "Perceptual image quality metric by Cloudinary. A perfect match scores 100; severe distortion can produce negative scores.",
+        }
+    }
+
+    fn is_measured(self, q: &VideoQualityMetrics) -> bool {
+        match self {
+            Self::Vmaf => q.vmaf.is_some(),
+            Self::Psnr => q.psnr_avg.is_some(),
+            Self::Xpsnr => q.xpsnr.is_some(),
+            Self::Ssim => q.ssim_all.is_some(),
+            Self::Ssimulacra2 => q.ssimulacra2.is_some(),
+        }
+    }
+}
+
 pub struct AnalyticsView {
     binaries: MediaBinaries,
     vmaf_available: bool,
@@ -95,9 +142,12 @@ pub struct AnalyticsView {
     include_vmaf: bool,
     include_ssimulacra2: bool,
     compare_at_source_res: bool,
-    vmaf_model: String,
+    vmaf_model: VmafModel,
     ssimulacra2_max_frames: usize,
     quality_result: Option<VideoQualityMetrics>,
+    /// Reference/encoded pair `quality_result` was measured on (extra metrics merge only
+    /// into results for the same pair).
+    quality_result_pair: Option<(PathBuf, PathBuf)>,
     quality_chart_metric: QualityChartMetric,
     // Inline paused-frame preview (works for both queue items & custom files)
     preview_frame: Option<(f64, Arc<RenderImage>)>,
@@ -189,9 +239,10 @@ impl AnalyticsView {
             include_vmaf: false,
             include_ssimulacra2: false,
             compare_at_source_res: true,
-            vmaf_model: String::new(),
+            vmaf_model: VmafModel::default(),
             ssimulacra2_max_frames: 30,
             quality_result: None,
+            quality_result_pair: None,
             quality_chart_metric: QualityChartMetric::Auto,
             preview_frame: None,
             preview_frame_loading: false,
@@ -289,7 +340,7 @@ impl AnalyticsView {
         cx: &mut Context<Self>,
     ) {
         self.compare_at_source_res = use_source_res;
-        self.vmaf_model = vmaf_model;
+        self.vmaf_model = VmafModel::from_key(&vmaf_model);
         self.ssimulacra2_max_frames = ssimulacra2_max_frames.clamp(1, 240);
         cx.notify();
     }
@@ -380,6 +431,7 @@ impl AnalyticsView {
         self.loudness_result = None;
         self.silence_results = None;
         self.quality_result = None;
+        self.quality_result_pair = None;
         self.bitrate_result = None;
         self.bitrate_encoded_result = None;
         self.bitrate_selected_bucket = None;
@@ -539,7 +591,45 @@ impl AnalyticsView {
         .detach();
     }
 
+    /// The encode's trim, when the comparison uses the selected clip's own source and output.
+    fn quality_source_range(&self) -> Option<QualitySourceRange> {
+        if self.quality_ref_override.is_some() || self.quality_dist_override.is_some() {
+            return None;
+        }
+        self.selected_item().and_then(|i| i.source_range)
+    }
+
+    fn metric_available(&self, kind: QualityMetricKind) -> bool {
+        match kind {
+            QualityMetricKind::Vmaf => self.vmaf_available,
+            QualityMetricKind::Ssimulacra2 => self.binaries.ssimulacra2.is_some(),
+            _ => true,
+        }
+    }
+
     fn run_quality_check(&mut self, cx: &mut Context<Self>) {
+        let mut kinds = Vec::new();
+        if self.include_psnr {
+            kinds.push(QualityMetricKind::Psnr);
+        }
+        if self.include_xpsnr {
+            kinds.push(QualityMetricKind::Xpsnr);
+        }
+        if self.include_ssim {
+            kinds.push(QualityMetricKind::Ssim);
+        }
+        if self.include_vmaf {
+            kinds.push(QualityMetricKind::Vmaf);
+        }
+        if self.include_ssimulacra2 {
+            kinds.push(QualityMetricKind::Ssimulacra2);
+        }
+        self.start_quality_run(kinds, false, cx);
+    }
+
+    /// Runs `kinds`; with `merge`, adds them to the existing results for the same pair
+    /// (Swift "Additional Metrics" Run / Run All) instead of replacing them.
+    fn start_quality_run(&mut self, kinds: Vec<QualityMetricKind>, merge: bool, cx: &mut Context<Self>) {
         if self.is_running {
             return;
         }
@@ -557,28 +647,42 @@ impl AnalyticsView {
             return;
         };
 
-        let include_vmaf = self.include_vmaf && self.vmaf_available;
+        let has = |k: QualityMetricKind| kinds.contains(&k);
+        let include_vmaf = has(QualityMetricKind::Vmaf) && self.vmaf_available;
         let ssim2_bin = self.binaries.ssimulacra2.clone();
-        let include_ssim2 = self.include_ssimulacra2 && ssim2_bin.is_some();
+        let include_ssim2 = has(QualityMetricKind::Ssimulacra2) && ssim2_bin.is_some();
         let selection = QualityMetricsSelection {
-            psnr: self.include_psnr,
-            xpsnr: self.include_xpsnr,
-            ssim: self.include_ssim,
+            psnr: has(QualityMetricKind::Psnr),
+            xpsnr: has(QualityMetricKind::Xpsnr),
+            ssim: has(QualityMetricKind::Ssim),
             vmaf: include_vmaf,
             ssimulacra2: include_ssim2,
             ssimulacra2_max_frames: self.ssimulacra2_max_frames.clamp(1, 240),
             compare_at_source_res: self.compare_at_source_res,
-            vmaf_model: (!self.vmaf_model.trim().is_empty()).then(|| self.vmaf_model.clone()),
+            vmaf_model: self.vmaf_model,
+            source_range: self.quality_source_range(),
         };
+        if !(selection.psnr || selection.xpsnr || selection.ssim || selection.vmaf || selection.ssimulacra2) {
+            self.notice = Some("Turn on at least one quality metric.".into());
+            cx.notify();
+            return;
+        }
+        let names: Vec<&str> = QualityMetricKind::ALL
+            .into_iter()
+            .filter(|k| match k {
+                QualityMetricKind::Vmaf => selection.vmaf,
+                QualityMetricKind::Psnr => selection.psnr,
+                QualityMetricKind::Xpsnr => selection.xpsnr,
+                QualityMetricKind::Ssim => selection.ssim,
+                QualityMetricKind::Ssimulacra2 => selection.ssimulacra2,
+            })
+            .map(QualityMetricKind::label)
+            .collect();
+        let pair = (ref_path.clone(), dist_path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
-        self.running_label = match (include_vmaf, include_ssim2) {
-            (true, true) => "Computing PSNR, SSIM, XPSNR, VMAF, and SSIMULACRA2…".to_string(),
-            (true, false) => "Computing PSNR, SSIM, XPSNR, and VMAF…".to_string(),
-            (false, true) => "Computing PSNR, SSIM, XPSNR, and SSIMULACRA2…".to_string(),
-            (false, false) => "Computing PSNR, SSIM, and XPSNR…".to_string(),
-        };
+        self.running_label = format!("Computing {}…", names.join(", "));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -606,7 +710,12 @@ impl AnalyticsView {
                 view.cancel_flag = None;
                 match result {
                     Ok(metrics) => {
-                        view.quality_result = Some(metrics);
+                        let same_pair = view.quality_result_pair.as_ref() == Some(&pair);
+                        match view.quality_result.as_mut() {
+                            Some(existing) if merge && same_pair => existing.merge_from(metrics),
+                            _ => view.quality_result = Some(metrics),
+                        }
+                        view.quality_result_pair = Some(pair);
                         view.notice = None;
                     }
                     Err(AnalyticsError::Cancelled) => {
@@ -656,6 +765,7 @@ impl AnalyticsView {
                         view.quality_dist_override = Some(path);
                     }
                     view.quality_result = None;
+                    view.quality_result_pair = None;
                     cx.notify();
                 });
             }
@@ -1047,6 +1157,117 @@ impl AnalyticsView {
             )
             .child(div().text_xs().text_color(muted).child(sub))
             .into_any_element()
+    }
+
+    /// Comparison summary, timing warnings and the "Additional Metrics" list shown under the
+    /// quality results (Swift `AnalyticsResultsView` comparison + `missingMetricsSection`).
+    fn render_quality_comparison(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(q) = self.quality_result.as_ref() else {
+            return Vec::new();
+        };
+        let muted = cx.theme().muted_foreground;
+        let mut out = Vec::new();
+        if let Some(c) = &q.comparison {
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("Comparison: {}", c.summary()))
+                    .into_any_element(),
+            );
+            for w in &c.warnings {
+                out.push(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xfbbf24))
+                        .child(format!("⚠ {w}"))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let missing: Vec<QualityMetricKind> = QualityMetricKind::ALL
+            .into_iter()
+            .filter(|k| !k.is_measured(q))
+            .collect();
+        if missing.is_empty() {
+            return out;
+        }
+        let runnable: Vec<QualityMetricKind> = missing
+            .iter()
+            .copied()
+            .filter(|k| self.metric_available(*k))
+            .collect();
+        let busy = self.is_running;
+        let mut section = div()
+            .mt_1()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("Additional Metrics"),
+            );
+        for kind in missing {
+            let available = self.metric_available(kind);
+            section = section.child(
+                div()
+                    .p_2()
+                    .rounded(design::radius::MD)
+                    .bg(design::surface::SUBSURFACE)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(kind.label()))
+                            .child(div().text_xs().text_color(muted).child(kind.description())),
+                    )
+                    .child(if available {
+                        Button::new(SharedString::from(format!("an-q-add-{}", kind.label())))
+                            .outline()
+                            .xsmall()
+                            .label("Run")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_quality_run(vec![kind], true, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Tool unavailable")
+                            .into_any_element()
+                    }),
+            );
+        }
+        if runnable.len() > 1 {
+            section = section.child(
+                div().child(
+                    Button::new("an-q-add-all")
+                        .outline()
+                        .xsmall()
+                        .label("Run All")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_quality_run(runnable.clone(), true, cx);
+                        })),
+                ),
+            );
+        }
+        out.push(section.into_any_element());
+        out
     }
 }
 
@@ -2374,6 +2595,21 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
+                            .when_some(self.quality_source_range(), |el, r| {
+                                let end = r
+                                    .end
+                                    .map(format_duration)
+                                    .unwrap_or_else(|| "end".to_string());
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme_muted)
+                                        .child(format!(
+                                            "Source range from the encode's trim: {} – {end}",
+                                            format_duration(r.start)
+                                        )),
+                                )
+                            })
                             // Results tiles
                             .when_some(self.quality_result.clone(), |el, q| {
                                 let psnr_str = match q.psnr_avg {
@@ -2489,6 +2725,12 @@ impl Render for AnalyticsView {
                                 )
                                 // Per-frame Quality Timeline Inspection (Swift QualityInspectionView parity)
                                 .when(!q.frame_samples.is_empty(), |el| {
+                                    // Chart times are encode-relative; the preview plays the source.
+                                    let seek_offset = q
+                                        .comparison
+                                        .as_ref()
+                                        .map(|c| c.source_range.start)
+                                        .unwrap_or(0.0);
                                     let has_vmaf = q.frame_samples.iter().any(|s| s.vmaf.is_some());
                                     let has_psnr = q.frame_samples.iter().any(|s| s.psnr.is_some());
                                     let has_ssim = q.frame_samples.iter().any(|s| s.ssim.is_some());
@@ -2709,7 +2951,7 @@ impl Render for AnalyticsView {
                                                                             .on_click(cx.listener(move |_, _, _, cx| {
                                                                                 cx.emit(AnalyticsEvent::SeekPreview {
                                                                                     item_id: id,
-                                                                                    time_secs: seek_t,
+                                                                                    time_secs: seek_t + seek_offset,
                                                                                 });
                                                                             })),
                                                                     )
@@ -2742,7 +2984,7 @@ impl Render for AnalyticsView {
                                                                 el.on_click(cx.listener(move |_, _, _, cx| {
                                                                     cx.emit(AnalyticsEvent::SeekPreview {
                                                                         item_id: id,
-                                                                        time_secs: t,
+                                                                        time_secs: t + seek_offset,
                                                                     });
                                                                 }))
                                                             })
@@ -2778,7 +3020,7 @@ impl Render for AnalyticsView {
                                                                     b.on_click(cx.listener(move |_, _, _, cx| {
                                                                         cx.emit(AnalyticsEvent::SeekPreview {
                                                                             item_id: id,
-                                                                            time_secs: t,
+                                                                            time_secs: t + seek_offset,
                                                                         });
                                                                     }))
                                                                 } else {
@@ -2790,7 +3032,8 @@ impl Render for AnalyticsView {
                                             }),
                                     )
                                 })
-                            }),
+                            })
+                            .children(self.render_quality_comparison(cx)),
                     )
                     // 4. Bitrate Profile & GOP Analysis
                     .child(

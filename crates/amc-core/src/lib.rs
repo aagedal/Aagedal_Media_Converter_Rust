@@ -52,6 +52,10 @@ pub use analytics::{
     VideoEventReport, parse_audio_peak_output, parse_audio_phase_output,
     parse_bitrate_packets_json, parse_video_events_stderr,
 };
+pub use analytics::{
+    QualityComparison, QualitySourceRange, QualityTiming, VmafModel, canonical_vmaf_model_key,
+    quality_timing_warnings,
+};
 pub use audio_routing::{
     AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, AudioTrackMcaOverride,
     AudioTrackRoute, ChannelDownmix,

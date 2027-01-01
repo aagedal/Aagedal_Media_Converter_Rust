@@ -9,6 +9,9 @@ use amc_core::{
     parse_ssim_stats_file, parse_ssim_stderr, parse_ssimulacra2_score, parse_video_events_stderr,
     parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr, summarize_ssimulacra2_scores,
 };
+use amc_core::{
+    QualityComparison, QualitySourceRange, QualityTiming, VmafModel, quality_timing_warnings,
+};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -321,7 +324,7 @@ pub fn measure_video_quality(
 }
 
 /// Explicit per-metric selection for quality measurement (mirrors Swift `AnalyticsSettingsSnapshot`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QualityMetricsSelection {
     pub psnr: bool,
     pub xpsnr: bool,
@@ -332,8 +335,12 @@ pub struct QualityMetricsSelection {
     /// When `true`, scales distorted to reference resolution (compare at source res);
     /// when `false`, scales reference to distorted resolution (compare at encoded res).
     pub compare_at_source_res: bool,
-    /// Optional libvmaf model version string (e.g. `"vmaf_v0.6.1"`, `"vmaf_4k_v0.6.1"`).
-    pub vmaf_model: Option<String>,
+    /// Requested libvmaf model. Falls back along `VmafModel::fallback_chain` when the FFmpeg
+    /// build's libvmaf lacks it.
+    pub vmaf_model: VmafModel,
+    /// Source interval the distorted file was encoded from (the encode's trim). `None`
+    /// compares both files from their first frame.
+    pub source_range: Option<QualitySourceRange>,
 }
 
 impl Default for QualityMetricsSelection {
@@ -346,7 +353,8 @@ impl Default for QualityMetricsSelection {
             ssimulacra2: false,
             ssimulacra2_max_frames: 30,
             compare_at_source_res: true,
-            vmaf_model: None,
+            vmaf_model: VmafModel::default(),
+            source_range: None,
         }
     }
 }
@@ -363,7 +371,8 @@ impl QualityMetricsSelection {
             ssimulacra2: has("ssimulacra2"),
             ssimulacra2_max_frames: ssimulacra2_max_frames.clamp(1, 240),
             compare_at_source_res: true,
-            vmaf_model: None,
+            vmaf_model: VmafModel::default(),
+            source_range: None,
         };
         if !sel.psnr && !sel.xpsnr && !sel.ssim && !sel.vmaf && !sel.ssimulacra2 {
             Self::default()
@@ -404,8 +413,171 @@ pub fn measure_video_quality_extended(
     )
 }
 
+/// Checks whether the FFmpeg build's libvmaf can load a built-in model, by scoring two
+/// 640×360 frames against themselves. Cached per FFmpeg binary and model.
+pub fn ffmpeg_supports_vmaf_model(ffmpeg_path: &Path, model: VmafModel) -> bool {
+    static MODEL_CACHE: OnceLock<Mutex<HashMap<(PathBuf, VmafModel), bool>>> = OnceLock::new();
+    let cache = MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (ffmpeg_path.to_path_buf(), model);
+    if let Some(ok) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return *ok;
+    }
+    // Smaller frames make libvmaf's v1 SpEED features fail (or crash) regardless of the model.
+    let ok = Command::new(ffmpeg_path)
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=25:d=0.08,format=yuv420p",
+            "-lavfi",
+        ])
+        .arg(format!("split[a][b];[a][b]libvmaf=model=version={}", model.version()))
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, ok);
+    ok
+}
+
+/// Picks the first model in `requested.fallback_chain()` the FFmpeg build can load.
+pub fn resolve_vmaf_model(ffmpeg_path: &Path, requested: VmafModel) -> Option<VmafModel> {
+    requested
+        .fallback_chain()
+        .into_iter()
+        .find(|m| ffmpeg_supports_vmaf_model(ffmpeg_path, *m))
+}
+
+/// Builds the libvmaf filter options. v1 models get CAMBI's encoded bit depth, escaped so
+/// it survives the filter-graph parser and stays inside the `model` option.
+fn vmaf_filter_spec(model: VmafModel, encoded_bit_depth: Option<u32>, log_path: Option<&Path>) -> String {
+    let mut model_opt = format!("model=version={}", model.version());
+    if model.uses_v1_features()
+        && let Some(depth) = encoded_bit_depth.filter(|d| (8..=16).contains(d))
+    {
+        model_opt.push_str(&format!("\\\\:cambi.enc_bitdepth={depth}"));
+    }
+    let mut opts = vec![model_opt];
+    if let Some(p) = log_path {
+        opts.push("log_fmt=json".to_string());
+        opts.push(format!(
+            "log_path='{}'",
+            escape_ffmpeg_filter_path(&p.to_string_lossy())
+        ));
+    }
+    format!("libvmaf={}", opts.join(":"))
+}
+
+/// Appends one comparison chain: scale one side to the other, then fan out to `filters`.
+/// Each filter receives `[distorted][reference]`.
+fn push_quality_chain(
+    parts: &mut Vec<String>,
+    d_in: &str,
+    r_in: &str,
+    tag: &str,
+    filters: &[String],
+    compare_at_source_res: bool,
+) {
+    let (d, r) = if compare_at_source_res {
+        parts.push(format!("{r_in}split=2[{tag}rs][{tag}rc]"));
+        parts.push(format!("{d_in}[{tag}rs]scale=rw:rh:flags=bicubic[{tag}ds]"));
+        (format!("[{tag}ds]"), format!("[{tag}rc]"))
+    } else {
+        parts.push(format!("{d_in}split=2[{tag}dc][{tag}dr]"));
+        parts.push(format!("{r_in}[{tag}dr]scale=rw:rh:flags=bicubic[{tag}rs]"));
+        (format!("[{tag}dc]"), format!("[{tag}rs]"))
+    };
+    if filters.len() == 1 {
+        parts.push(format!("{d}{r}{}", filters[0]));
+        return;
+    }
+    let n = filters.len();
+    let d_outs: String = (1..=n).map(|i| format!("[{tag}d{i}]")).collect();
+    let r_outs: String = (1..=n).map(|i| format!("[{tag}r{i}]")).collect();
+    parts.push(format!("{d}split={n}{d_outs}"));
+    parts.push(format!("{r}split={n}{r_outs}"));
+    for (idx, f) in filters.iter().enumerate() {
+        parts.push(format!("[{tag}d{i}][{tag}r{i}]{f}", i = idx + 1));
+    }
+}
+
+/// Builds the single-pass comparison graph. Input 0 is the distorted (encoded) file, input 1
+/// the reference (source). `native` filters (PSNR/SSIM/XPSNR) compare native pixel formats;
+/// a v1 VMAF filter gets its own chain with both inputs promoted to 10-bit before scaling
+/// (Swift `buildVMAFArguments`), while a v0.6.x VMAF filter shares the native chain.
+fn build_quality_filter_graph(
+    native: &[String],
+    vmaf: Option<(&str, bool)>,
+    compare_at_source_res: bool,
+) -> Option<String> {
+    let mut shared: Vec<String> = native.to_vec();
+    let mut vmaf_ten_bit = None;
+    match vmaf {
+        Some((spec, true)) => vmaf_ten_bit = Some(spec.to_string()),
+        Some((spec, false)) => shared.push(spec.to_string()),
+        None => {}
+    }
+    if shared.is_empty() && vmaf_ten_bit.is_none() {
+        return None;
+    }
+    let mut parts = vec![
+        "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw]".to_string(),
+        "[1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw]".to_string(),
+    ];
+    match (shared.is_empty(), vmaf_ten_bit) {
+        (false, None) => {
+            push_quality_chain(&mut parts, "[dist_raw]", "[ref_raw]", "n", &shared, compare_at_source_res);
+        }
+        (true, Some(spec)) => {
+            parts.push("[dist_raw]format=yuv420p10le[dist_v]".to_string());
+            parts.push("[ref_raw]format=yuv420p10le[ref_v]".to_string());
+            push_quality_chain(&mut parts, "[dist_v]", "[ref_v]", "v", &[spec], compare_at_source_res);
+        }
+        (false, Some(spec)) => {
+            parts.push("[dist_raw]split=2[dist_n][dist_vr]".to_string());
+            parts.push("[ref_raw]split=2[ref_n][ref_vr]".to_string());
+            parts.push("[dist_vr]format=yuv420p10le[dist_v]".to_string());
+            parts.push("[ref_vr]format=yuv420p10le[ref_v]".to_string());
+            push_quality_chain(&mut parts, "[dist_n]", "[ref_n]", "n", &shared, compare_at_source_res);
+            push_quality_chain(&mut parts, "[dist_v]", "[ref_v]", "v", &[spec], compare_at_source_res);
+        }
+        (true, None) => unreachable!(),
+    }
+    Some(parts.join(";"))
+}
+
+fn probe_quality_timing(path: &Path) -> (Option<QualityTiming>, Option<(u32, u32)>, Option<u32>) {
+    let Ok(meta) = amc_metadata::probe_path(path) else {
+        return (None, None, None);
+    };
+    let video = meta.video_tracks.first();
+    let timing = QualityTiming {
+        duration: video
+            .and_then(|v| v.duration_secs)
+            .or(meta.duration_secs)
+            .filter(|d| d.is_finite() && *d > 0.0),
+        frame_rate: video
+            .and_then(|v| v.frame_rate)
+            .filter(|f| f.is_finite() && *f > 0.0),
+        frame_count: None,
+    };
+    let dims = video.and_then(|v| Some((v.width?, v.height?)));
+    (Some(timing), dims, video.and_then(|v| v.bit_depth))
+}
+
 /// Measures only the metrics enabled in `selection`, respecting user toggles for PSNR, XPSNR,
-/// SSIM, VMAF, and SSIMULACRA2.
+/// SSIM, VMAF, and SSIMULACRA2. The reference is trimmed to `selection.source_range`, an
+/// unavailable VMAF model falls back to one the build has, and a failing VMAF branch is
+/// dropped (with a warning) instead of failing the other metrics.
 pub fn measure_video_quality_with_selection(
     ffmpeg_path: &Path,
     ssimulacra2_path: Option<&Path>,
@@ -414,7 +586,34 @@ pub fn measure_video_quality_with_selection(
     selection: QualityMetricsSelection,
     cancel: CancelFlag,
 ) -> Result<VideoQualityMetrics, AnalyticsError> {
-    let use_vmaf = selection.vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf");
+    let source_range = selection
+        .source_range
+        .filter(|r| r.is_valid())
+        .unwrap_or_default();
+    let (source_timing, source_dims, _) = probe_quality_timing(reference);
+    let (encoded_timing, encoded_dims, encoded_bit_depth) = probe_quality_timing(distorted);
+    let mut warnings = quality_timing_warnings(
+        source_timing.as_ref(),
+        encoded_timing.as_ref(),
+        &source_range,
+    );
+
+    let mut vmaf_model = None;
+    if selection.vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf") {
+        vmaf_model = resolve_vmaf_model(ffmpeg_path, selection.vmaf_model);
+        match vmaf_model {
+            Some(m) if m != selection.vmaf_model => warnings.push(format!(
+                "{} isn't available in this FFmpeg build; used {} instead.",
+                selection.vmaf_model.display_name(),
+                m.display_name()
+            )),
+            Some(_) => {}
+            None => warnings.push(format!(
+                "VMAF skipped: this FFmpeg build's libvmaf can't load {} or a fallback model.",
+                selection.vmaf_model.display_name()
+            )),
+        }
+    }
     let use_xpsnr = selection.xpsnr && ffmpeg_supports_filter(ffmpeg_path, "xpsnr");
 
     let stats_dir = tempfile::tempdir().ok();
@@ -422,109 +621,49 @@ pub fn measure_video_quality_with_selection(
     let ssim_stats_path = stats_dir.as_ref().map(|d| d.path().join("ssim.log"));
     let vmaf_json_path = stats_dir.as_ref().map(|d| d.path().join("vmaf.json"));
 
-    let mut branches: Vec<String> = Vec::new();
+    let mut native: Vec<String> = Vec::new();
     if selection.ssim {
         if let Some(p) = &ssim_stats_path {
-            branches.push(format!(
+            native.push(format!(
                 "ssim=stats_file='{}'",
                 escape_ffmpeg_filter_path(&p.to_string_lossy())
             ));
         } else {
-            branches.push("ssim".to_string());
+            native.push("ssim".to_string());
         }
     }
     if selection.psnr {
         if let Some(p) = &psnr_stats_path {
-            branches.push(format!(
+            native.push(format!(
                 "psnr=stats_file='{}'",
                 escape_ffmpeg_filter_path(&p.to_string_lossy())
             ));
         } else {
-            branches.push("psnr".to_string());
+            native.push("psnr".to_string());
         }
     }
     if use_xpsnr {
-        branches.push("xpsnr".to_string());
+        native.push("xpsnr".to_string());
     }
-    if use_vmaf {
-        let model_opt = selection
-            .vmaf_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| {
-                !m.is_empty()
-                    && *m != "auto"
-                    && *m != "default"
-                    && m.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            });
-        let mut opts: Vec<String> = Vec::new();
-        if let Some(m) = model_opt {
-            opts.push(format!("model=version={m}"));
-        }
-        if let Some(p) = &vmaf_json_path {
-            opts.push("log_fmt=json".to_string());
-            opts.push(format!(
-                "log_path='{}'",
-                escape_ffmpeg_filter_path(&p.to_string_lossy())
-            ));
-        }
-        if opts.is_empty() {
-            branches.push("libvmaf".to_string());
-        } else {
-            branches.push(format!("libvmaf={}", opts.join(":")));
-        }
-    }
+    let vmaf_spec = vmaf_model.map(|m| {
+        (
+            vmaf_filter_spec(m, encoded_bit_depth, vmaf_json_path.as_deref()),
+            m.uses_v1_features(),
+        )
+    });
 
     let mut metrics = VideoQualityMetrics::default();
+    let mut vmaf_error: Option<AnalyticsError> = None;
 
-    if !branches.is_empty() {
-        let count = branches.len();
-        let (scale_stage, d_in, r_in) = if selection.compare_at_source_res {
-            (
-                "[ref_raw]split=2[ref_scale][ref_cmp];[dist_raw][ref_scale]scale=rw:rh:flags=bicubic[dist_s]",
-                "[dist_s]",
-                "[ref_cmp]",
-            )
-        } else {
-            (
-                "[dist_raw]split=2[dist_scale][dist_cmp];[ref_raw][dist_scale]scale=rw:rh:flags=bicubic[ref_s]",
-                "[dist_cmp]",
-                "[ref_s]",
-            )
-        };
-        let graph = if count == 1 {
-            let f = &branches[0];
-            format!(
-                "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
-                 [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-                 {scale_stage};\
-                 {d_in}{r_in}{f}"
-            )
-        } else {
-            let d_outs: String = (1..=count).map(|i| format!("[d{i}]")).collect();
-            let r_outs: String = (1..=count).map(|i| format!("[r{i}]")).collect();
-            let filters: String = branches
-                .iter()
-                .enumerate()
-                .map(|(idx, f)| format!("[d{}][r{}]{f}", idx + 1, idx + 1))
-                .collect::<Vec<_>>()
-                .join(";");
-            format!(
-                "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
-                 [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-                 {scale_stage};\
-                 {d_in}split={count}{d_outs};\
-                 {r_in}split={count}{r_outs};\
-                 {filters}"
-            )
-        };
-
-        let args: Vec<String> = vec![
+    let run_graph = |graph: String| -> Result<String, AnalyticsError> {
+        let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-nostdin".into(),
             "-i".into(),
             distorted.to_string_lossy().into_owned(),
+        ];
+        args.extend(source_range.input_args());
+        args.extend([
             "-i".into(),
             reference.to_string_lossy().into_owned(),
             "-lavfi".into(),
@@ -532,9 +671,35 @@ pub fn measure_video_quality_with_selection(
             "-f".into(),
             "null".into(),
             "-".into(),
-        ];
+        ]);
+        run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())
+    };
 
-        let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
+    let mut stderr = None;
+    if let Some(graph) = build_quality_filter_graph(
+        &native,
+        vmaf_spec.as_ref().map(|(s, ten)| (s.as_str(), *ten)),
+        selection.compare_at_source_res,
+    ) {
+        match run_graph(graph) {
+            Ok(out) => stderr = Some(out),
+            Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
+            Err(err) if vmaf_model.is_some() => {
+                // Keep the other metrics: retry once without the VMAF branch.
+                warnings.push(format!("VMAF failed and was skipped: {err}"));
+                vmaf_model = None;
+                vmaf_error = Some(err);
+                if let Some(graph) =
+                    build_quality_filter_graph(&native, None, selection.compare_at_source_res)
+                {
+                    stderr = Some(run_graph(graph)?);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if let Some(stderr) = stderr {
         if selection.psnr {
             let psnr = parse_psnr_details_stderr(&stderr);
             metrics.psnr_avg = psnr.avg;
@@ -549,7 +714,7 @@ pub fn measure_video_quality_with_selection(
         } else {
             None
         };
-        metrics.vmaf = if use_vmaf {
+        metrics.vmaf = if vmaf_model.is_some() {
             parse_vmaf_stderr(&stderr)
         } else {
             None
@@ -560,56 +725,46 @@ pub fn measure_video_quality_with_selection(
             None
         };
 
-        // Parse per-frame quality timelines for Quality Inspection chart
-        let ref_fps = amc_metadata::probe_path(reference)
-            .ok()
-            .and_then(|m| m.video_tracks.first().and_then(|v| v.frame_rate))
-            .filter(|fps| fps.is_finite() && *fps > 0.0);
+        // Parse per-frame quality timelines for Quality Inspection chart. Metric filters emit
+        // one result per distorted frame, so frame indices follow the encoded frame rate.
+        let frame_fps = encoded_timing
+            .and_then(|t| t.frame_rate)
+            .or(source_timing.and_then(|t| t.frame_rate));
         let mut by_frame: std::collections::BTreeMap<usize, QualityFrameSample> =
             std::collections::BTreeMap::new();
-        if let Some(p) = &psnr_stats_path
+        let mut insert = |idx: usize, apply: &dyn Fn(&mut QualityFrameSample)| {
+            let entry = by_frame.entry(idx).or_insert(QualityFrameSample {
+                frame_index: idx,
+                time_secs: frame_fps.map(|fps| idx as f64 / fps),
+                psnr: None,
+                ssim: None,
+                vmaf: None,
+                ssimulacra2: None,
+            });
+            apply(entry);
+        };
+        if selection.psnr
+            && let Some(p) = &psnr_stats_path
             && let Ok(txt) = std::fs::read_to_string(p)
         {
             for (idx, val) in parse_psnr_stats_file(&txt) {
-                let entry = by_frame.entry(idx).or_insert(QualityFrameSample {
-                    frame_index: idx,
-                    time_secs: ref_fps.map(|fps| idx as f64 / fps),
-                    psnr: None,
-                    ssim: None,
-                    vmaf: None,
-                    ssimulacra2: None,
-                });
-                entry.psnr = Some(val);
+                insert(idx, &|e| e.psnr = Some(val));
             }
         }
-        if let Some(p) = &ssim_stats_path
+        if selection.ssim
+            && let Some(p) = &ssim_stats_path
             && let Ok(txt) = std::fs::read_to_string(p)
         {
             for (idx, val) in parse_ssim_stats_file(&txt) {
-                let entry = by_frame.entry(idx).or_insert(QualityFrameSample {
-                    frame_index: idx,
-                    time_secs: ref_fps.map(|fps| idx as f64 / fps),
-                    psnr: None,
-                    ssim: None,
-                    vmaf: None,
-                    ssimulacra2: None,
-                });
-                entry.ssim = Some(val);
+                insert(idx, &|e| e.ssim = Some(val));
             }
         }
-        if let Some(p) = &vmaf_json_path
+        if vmaf_model.is_some()
+            && let Some(p) = &vmaf_json_path
             && let Ok(txt) = std::fs::read_to_string(p)
         {
             for (idx, val) in parse_vmaf_json_frames(&txt) {
-                let entry = by_frame.entry(idx).or_insert(QualityFrameSample {
-                    frame_index: idx,
-                    time_secs: ref_fps.map(|fps| idx as f64 / fps),
-                    psnr: None,
-                    ssim: None,
-                    vmaf: None,
-                    ssimulacra2: None,
-                });
-                entry.vmaf = Some(val);
+                insert(idx, &|e| e.vmaf = Some(val));
             }
         }
         if !by_frame.is_empty() {
@@ -619,12 +774,13 @@ pub fn measure_video_quality_with_selection(
     }
 
     if selection.ssimulacra2 && let Some(s2_bin) = ssimulacra2_path {
-        match measure_ssimulacra2_frames(
+        match measure_ssimulacra2_frames_in_range(
             ffmpeg_path,
             s2_bin,
             reference,
             distorted,
             selection.ssimulacra2_max_frames.clamp(1, 240),
+            &source_range,
             cancel,
         ) {
             Ok(scores) => {
@@ -635,9 +791,12 @@ pub fn measure_video_quality_with_selection(
                     metrics.ssimulacra2_max = Some(max);
                     metrics.ssimulacra2_frames = Some(scores.len());
                     if metrics.frame_samples.is_empty() {
-                        let dur = amc_metadata::probe_path(reference)
-                            .ok()
-                            .and_then(|m| m.duration_secs)
+                        let dur = encoded_timing
+                            .and_then(|t| t.duration)
+                            .or(source_range.duration())
+                            .or(source_timing
+                                .and_then(|t| t.duration)
+                                .map(|d| (d - source_range.start).max(0.0)))
                             .filter(|d| d.is_finite() && *d > 0.0);
                         let n = scores.len().max(1);
                         metrics.frame_samples = scores
@@ -673,8 +832,24 @@ pub fn measure_video_quality_with_selection(
     }
 
     if !metrics.has_any() {
-        return Err(AnalyticsError::NoQualityData);
+        return Err(vmaf_error.unwrap_or(AnalyticsError::NoQualityData));
     }
+
+    let dims = if selection.compare_at_source_res {
+        source_dims
+    } else {
+        encoded_dims
+    };
+    metrics.comparison = Some(QualityComparison {
+        compare_at_source_res: selection.compare_at_source_res,
+        width: dims.map(|d| d.0),
+        height: dims.map(|d| d.1),
+        source_range,
+        vmaf_model: vmaf_model.filter(|_| metrics.vmaf.is_some()),
+        source_timing,
+        encoded_timing,
+        warnings,
+    });
 
     Ok(metrics)
 }
@@ -689,6 +864,27 @@ pub fn measure_ssimulacra2_frames(
     max_frames: usize,
     cancel: CancelFlag,
 ) -> Result<Vec<f64>, AnalyticsError> {
+    measure_ssimulacra2_frames_in_range(
+        ffmpeg_path,
+        ssimulacra2_path,
+        reference,
+        distorted,
+        max_frames,
+        &QualitySourceRange::default(),
+        cancel,
+    )
+}
+
+/// [`measure_ssimulacra2_frames`] with the reference trimmed to `source_range`.
+fn measure_ssimulacra2_frames_in_range(
+    ffmpeg_path: &Path,
+    ssimulacra2_path: &Path,
+    reference: &Path,
+    distorted: &Path,
+    max_frames: usize,
+    source_range: &QualitySourceRange,
+    cancel: CancelFlag,
+) -> Result<Vec<f64>, AnalyticsError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(AnalyticsError::Cancelled);
     }
@@ -696,10 +892,14 @@ pub fn measure_ssimulacra2_frames(
     let ref_pattern = dir.path().join("ref_%04d.png");
     let dist_pattern = dir.path().join("dist_%04d.png");
 
-    // Distribute sampled frames evenly across the full clip duration (fallback to 1 fps if unknown).
-    let sample_fps_expr = amc_metadata::probe_path(reference)
-        .ok()
-        .and_then(|m| m.duration_secs)
+    // Distribute sampled frames evenly across the compared duration (fallback to 1 fps if unknown).
+    let compared_duration = source_range.duration().or_else(|| {
+        amc_metadata::probe_path(reference)
+            .ok()
+            .and_then(|m| m.duration_secs)
+            .map(|d| (d - source_range.start).max(0.0))
+    });
+    let sample_fps_expr = compared_duration
         .filter(|&d| d.is_finite() && d > max_frames as f64)
         .map(|d| format!("{max_frames}/{d:.3}"))
         .unwrap_or_else(|| "1".to_string());
@@ -708,7 +908,7 @@ pub fn measure_ssimulacra2_frames(
          [1:v]setpts=PTS-STARTPTS,fps={sample_fps_expr},split=2[ref_scale][ref_out];\
          [dist_raw][ref_scale]scale=rw:rh:flags=bicubic[dist_s]"
     );
-    let args = vec![
+    let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
@@ -716,6 +916,9 @@ pub fn measure_ssimulacra2_frames(
         "-y".into(),
         "-i".into(),
         distorted.to_string_lossy().into_owned(),
+    ];
+    args.extend(source_range.input_args());
+    args.extend([
         "-i".into(),
         reference.to_string_lossy().into_owned(),
         "-filter_complex".into(),
@@ -730,7 +933,7 @@ pub fn measure_ssimulacra2_frames(
         "-frames:v".into(),
         max_frames.to_string(),
         dist_pattern.to_string_lossy().into_owned(),
-    ];
+    ]);
     let _ = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
 
     let mut scores = Vec::new();
@@ -1374,5 +1577,132 @@ mod tests {
         let events = detect_video_events(&ffmpeg, &src, 0.2, 0.5, 10.0, cancel).unwrap();
         // testsrc2 has moving frames so no error; verify parser completed cleanly
         let _ = events.events.len();
+    }
+
+    #[test]
+    fn quality_graph_gives_v1_vmaf_its_own_ten_bit_chain() {
+        let native = vec!["ssim".to_string(), "psnr".to_string()];
+        // Legacy VMAF shares the native chain.
+        let g = build_quality_filter_graph(&native, Some(("libvmaf=model=version=vmaf_v0.6.1", false)), true)
+            .unwrap();
+        assert!(!g.contains("yuv420p10le"), "{g}");
+        assert!(g.contains("[nds]split=3"), "{g}");
+        assert!(g.contains("[nd3][nr3]libvmaf=model=version=vmaf_v0.6.1"), "{g}");
+
+        // v1 VMAF: both inputs promoted to 10-bit before scaling, native metrics untouched.
+        let g = build_quality_filter_graph(&native, Some(("libvmaf=X", true)), false).unwrap();
+        assert!(g.contains("[dist_raw]split=2[dist_n][dist_vr]"), "{g}");
+        assert!(g.contains("[dist_vr]format=yuv420p10le[dist_v]"), "{g}");
+        assert!(g.contains("[ref_vr]format=yuv420p10le[ref_v]"), "{g}");
+        assert!(g.contains("[ref_v][vdr]scale=rw:rh:flags=bicubic[vrs]"), "{g}");
+        assert!(g.contains("[vdc][vrs]libvmaf=X"), "{g}");
+        assert!(g.contains("[nd2][nr2]psnr"), "{g}");
+
+        // VMAF only.
+        let g = build_quality_filter_graph(&[], Some(("libvmaf=X", true)), true).unwrap();
+        assert!(!g.contains("[dist_n]"), "{g}");
+        assert!(g.ends_with("[vds][vrc]libvmaf=X"), "{g}");
+
+        assert!(build_quality_filter_graph(&[], None, true).is_none());
+    }
+
+    #[test]
+    fn vmaf_spec_escapes_cambi_bit_depth_inside_model_option() {
+        let spec = vmaf_filter_spec(VmafModel::V1_0_16, Some(10), None);
+        assert_eq!(spec, "libvmaf=model=version=vmaf_v1.0.16_3d0h\\\\:cambi.enc_bitdepth=10");
+        // Legacy models and out-of-range depths get no CAMBI option.
+        assert_eq!(vmaf_filter_spec(VmafModel::V0_6_1, Some(10), None), "libvmaf=model=version=vmaf_v0.6.1");
+        assert_eq!(
+            vmaf_filter_spec(VmafModel::V1_0_16Phone, Some(32), None),
+            "libvmaf=model=version=vmaf_v1.0.16_5d0h"
+        );
+    }
+
+    #[test]
+    fn trimmed_encode_is_compared_against_matching_source_frames() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.mkv");
+        let enc = dir.path().join("enc.mkv");
+        let ok = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                "testsrc2=size=640x360:rate=25:duration=4", "-c:v", "ffv1",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        // Encode seconds 1.0–3.0 of the source (the "trim").
+        let ok = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", "1", "-t", "2", "-i"])
+            .arg(&src)
+            .args(["-c:v", "ffv1"])
+            .arg(&enc)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let base = QualityMetricsSelection {
+            psnr: true,
+            xpsnr: false,
+            ssim: false,
+            vmaf: false,
+            ssimulacra2: false,
+            ..Default::default()
+        };
+        let untrimmed =
+            measure_video_quality_with_selection(&ffmpeg, None, &src, &enc, base.clone(), cancel.clone())
+                .unwrap();
+        let trimmed = measure_video_quality_with_selection(
+            &ffmpeg,
+            None,
+            &src,
+            &enc,
+            QualityMetricsSelection {
+                source_range: QualitySourceRange::from_trim(Some(1.0), Some(3.0)),
+                ..base
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+        let wrong = untrimmed.psnr_avg.unwrap();
+        let right = trimmed.psnr_avg.unwrap();
+        assert!(right.is_infinite() || right > 60.0, "trimmed lossless compare should match, got {right}");
+        assert!(wrong < 30.0, "untrimmed compare should be misaligned, got {wrong}");
+        let cmp = trimmed.comparison.unwrap();
+        assert_eq!(cmp.source_range.start, 1.0);
+        assert_eq!(cmp.source_range.end, Some(3.0));
+        // Untrimmed: source (4 s) vs encode (2 s) durations differ.
+        let warnings = untrimmed.comparison.unwrap().warnings;
+        assert!(warnings.iter().any(|w| w.contains("encoded duration differ")), "{warnings:?}");
+
+        if ffmpeg_supports_filter(&ffmpeg, "libvmaf") {
+            let with_vmaf = measure_video_quality_with_selection(
+                &ffmpeg,
+                None,
+                &src,
+                &enc,
+                QualityMetricsSelection {
+                    vmaf: true,
+                    vmaf_model: VmafModel::V1_0_16,
+                    source_range: QualitySourceRange::from_trim(Some(1.0), Some(3.0)),
+                    ..base
+                },
+                cancel,
+            )
+            .unwrap();
+            assert!(with_vmaf.psnr_avg.is_some());
+            let vmaf = with_vmaf.vmaf.expect("VMAF score");
+            assert!(vmaf > 90.0, "lossless trimmed VMAF should be high, got {vmaf}");
+            assert!(with_vmaf.frame_samples.iter().any(|s| s.vmaf.is_some()));
+            assert!(with_vmaf.comparison.unwrap().vmaf_model.is_some());
+        }
     }
 }

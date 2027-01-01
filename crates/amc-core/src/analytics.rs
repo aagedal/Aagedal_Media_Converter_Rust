@@ -962,7 +962,14 @@ impl CombinedAnalyticsReport {
                 }
                 md.push('\n');
             }
-            md.push_str(&format!("- Verdict: {}\n\n", q.quality_verdict()));
+            md.push_str(&format!("- Verdict: {}\n", q.quality_verdict()));
+            if let Some(c) = &q.comparison {
+                md.push_str(&format!("- Comparison: {}\n", c.summary()));
+                for w in &c.warnings {
+                    md.push_str(&format!("- Warning: {w}\n"));
+                }
+            }
+            md.push('\n');
         }
         md
     }
@@ -1040,7 +1047,20 @@ impl CombinedAnalyticsReport {
                 .filter_map(|s| s.vmaf.or(s.ssim.map(|x| x * 100.0)).or(s.psnr))
                 .collect();
             let q_chart = svg_sparkline(&q_vals, "#22c55e", "rgba(34,197,94,0.18)");
-            sections.push_str(&format!("<section><h2>Video Quality Metrics</h2><div class=\"grid\">{cards}</div>{q_chart}</section>"));
+            let mut q_notes = String::new();
+            if let Some(c) = &q.comparison {
+                q_notes.push_str(&format!(
+                    "<p style=\"color:#64748b;font-size:.85rem;\">{}</p>",
+                    esc(&c.summary())
+                ));
+                for w in &c.warnings {
+                    q_notes.push_str(&format!(
+                        "<p style=\"color:#d97706;font-size:.85rem;\">⚠ {}</p>",
+                        esc(w)
+                    ));
+                }
+            }
+            sections.push_str(&format!("<section><h2>Video Quality Metrics</h2><div class=\"grid\">{cards}</div>{q_notes}{q_chart}</section>"));
         }
 
         if let Some(l) = &self.loudness {
@@ -1206,6 +1226,327 @@ impl CombinedAnalyticsReport {
             title = esc(&self.file_name)
         )
     }
+}
+
+/// VMAF model variants built into the bundled libvmaf 3.2.1 (`-Dbuilt_in_models=true`)
+/// (Swift `VMAFModel`). The serialized form is the libvmaf `version=` string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum VmafModel {
+    #[default]
+    #[serde(rename = "vmaf_v1.0.16_3d0h")]
+    V1_0_16,
+    #[serde(rename = "vmaf_v1.0.16_5d0h")]
+    V1_0_16Phone,
+    #[serde(rename = "vmaf_v1.0.16_1d5h_2160")]
+    V1_0_16Uhd,
+    #[serde(rename = "vmaf_v1.0.16_hfr_3d0h")]
+    V1_0_16Hfr,
+    #[serde(rename = "vmaf_v1.0.16_hfr_5d0h")]
+    V1_0_16PhoneHfr,
+    #[serde(rename = "vmaf_v1.0.16_hfr_1d5h_2160")]
+    V1_0_16UhdHfr,
+    #[serde(rename = "vmaf_v0.6.1")]
+    V0_6_1,
+    #[serde(rename = "vmaf_v0.6.1neg")]
+    V0_6_1Neg,
+    #[serde(rename = "vmaf_4k_v0.6.1")]
+    Uhd4kV0_6_1,
+}
+
+impl VmafModel {
+    /// Picker order (matches Swift `VMAFModel.allCases`).
+    pub const ALL: [Self; 9] = [
+        Self::V1_0_16,
+        Self::V1_0_16Phone,
+        Self::V1_0_16Uhd,
+        Self::V1_0_16Hfr,
+        Self::V1_0_16PhoneHfr,
+        Self::V1_0_16UhdHfr,
+        Self::V0_6_1,
+        Self::V0_6_1Neg,
+        Self::Uhd4kV0_6_1,
+    ];
+
+    /// libvmaf built-in model `version=` string; also the persisted settings key.
+    pub fn version(self) -> &'static str {
+        match self {
+            Self::V1_0_16 => "vmaf_v1.0.16_3d0h",
+            Self::V1_0_16Phone => "vmaf_v1.0.16_5d0h",
+            Self::V1_0_16Uhd => "vmaf_v1.0.16_1d5h_2160",
+            Self::V1_0_16Hfr => "vmaf_v1.0.16_hfr_3d0h",
+            Self::V1_0_16PhoneHfr => "vmaf_v1.0.16_hfr_5d0h",
+            Self::V1_0_16UhdHfr => "vmaf_v1.0.16_hfr_1d5h_2160",
+            Self::V0_6_1 => "vmaf_v0.6.1",
+            Self::V0_6_1Neg => "vmaf_v0.6.1neg",
+            Self::Uhd4kV0_6_1 => "vmaf_4k_v0.6.1",
+        }
+    }
+
+    /// Parses a persisted settings key. Accepts libvmaf version strings and the legacy
+    /// Rust keys (`default`, `4k`, `phone`); anything unknown falls back to the default model.
+    pub fn from_key(key: &str) -> Self {
+        let key = key.trim();
+        if let Some(model) = Self::ALL.iter().copied().find(|m| m.version().eq_ignore_ascii_case(key)) {
+            return model;
+        }
+        match key.to_ascii_lowercase().as_str() {
+            "4k" | "uhd" | "2160p" => Self::V1_0_16Uhd,
+            "phone" | "mobile" => Self::V1_0_16Phone,
+            "neg" => Self::V0_6_1Neg,
+            _ => Self::default(),
+        }
+    }
+
+    /// v1 models add CAMBI banding and chroma features; Swift promotes both inputs to
+    /// 10-bit before scaling and passes the encoded bit depth to CAMBI.
+    pub fn uses_v1_features(self) -> bool {
+        !matches!(self, Self::V0_6_1 | Self::V0_6_1Neg | Self::Uhd4kV0_6_1)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::V1_0_16 => "VMAF v1.0.16 (Default)",
+            Self::V1_0_16Phone => "VMAF v1.0.16 (Phone)",
+            Self::V1_0_16Uhd => "VMAF v1.0.16 (4K)",
+            Self::V1_0_16Hfr => "VMAF v1.0.16 (50/60 fps)",
+            Self::V1_0_16PhoneHfr => "VMAF v1.0.16 (Phone, 50/60 fps)",
+            Self::V1_0_16UhdHfr => "VMAF v1.0.16 (4K, 50/60 fps)",
+            Self::V0_6_1 => "VMAF v0.6.1 (Legacy)",
+            Self::V0_6_1Neg => "VMAF v0.6.1neg (No Enhancement Gain)",
+            Self::Uhd4kV0_6_1 => "VMAF 4K v0.6.1 (4K content)",
+        }
+    }
+
+    /// Compact picker label.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::V1_0_16 => "v1 Default",
+            Self::V1_0_16Phone => "v1 Phone",
+            Self::V1_0_16Uhd => "v1 4K",
+            Self::V1_0_16Hfr => "v1 50/60",
+            Self::V1_0_16PhoneHfr => "v1 Phone 50/60",
+            Self::V1_0_16UhdHfr => "v1 4K 50/60",
+            Self::V0_6_1 => "v0.6.1",
+            Self::V0_6_1Neg => "v0.6.1 NEG",
+            Self::Uhd4kV0_6_1 => "4K v0.6.1",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::V1_0_16 | Self::V1_0_16Hfr => {
+                "VMAF v1 for 1080p viewing at three screen heights. Includes banding and chroma assessment. Choose the 50/60 fps variant for high-frame-rate video."
+            }
+            Self::V1_0_16Phone | Self::V1_0_16PhoneHfr => {
+                "VMAF v1 for phone viewing at five screen heights. Choose the 50/60 fps variant for high-frame-rate video."
+            }
+            Self::V1_0_16Uhd | Self::V1_0_16UhdHfr => {
+                "VMAF v1 for 4K viewing at 1.5 screen heights, with scores from 0 to 100. Choose the 50/60 fps variant for high-frame-rate video."
+            }
+            Self::V0_6_1 => "Previous-generation VMAF model. Retained for comparison with earlier scores.",
+            Self::V0_6_1Neg => "Penalizes enhancement artifacts. Use when encoder may sharpen or upscale.",
+            Self::Uhd4kV0_6_1 => "Optimized for 4K/UHD content. Use for high-resolution videos.",
+        }
+    }
+
+    /// Models to try, in order, when `self` is missing from the FFmpeg build's libvmaf
+    /// (older libvmaf releases ship only the v0.6.x models).
+    pub fn fallback_chain(self) -> Vec<Self> {
+        let mut chain = vec![self];
+        if matches!(self, Self::V1_0_16Uhd | Self::V1_0_16UhdHfr) {
+            chain.push(Self::Uhd4kV0_6_1);
+        }
+        if self != Self::V0_6_1 {
+            chain.push(Self::V0_6_1);
+        }
+        chain
+    }
+}
+
+/// Normalizes a persisted VMAF model key to its libvmaf version string, migrating the legacy
+/// `default` / `4k` / `phone` keys.
+pub fn canonical_vmaf_model_key(key: &str) -> String {
+    VmafModel::from_key(key).version().to_string()
+}
+
+/// Serde `deserialize_with` helper migrating legacy VMAF model keys on load.
+pub fn deserialize_vmaf_model_key<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(canonical_vmaf_model_key(&raw))
+}
+
+/// The source interval an output was encoded from (Swift `AnalyticsSourceRange`). Quality
+/// comparisons seek the source to `start` and stop at `end`, so trimmed encodes are scored
+/// against the matching source frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualitySourceRange {
+    pub start: f64,
+    #[serde(default)]
+    pub end: Option<f64>,
+}
+
+impl QualitySourceRange {
+    /// Builds a range from a queue item's trim points; `None` when the encode is untrimmed.
+    pub fn from_trim(start: Option<f64>, end: Option<f64>) -> Option<Self> {
+        let start = start.filter(|s| s.is_finite() && *s > 0.0005).unwrap_or(0.0);
+        let end = end.filter(|e| e.is_finite() && *e > start + 0.0005);
+        (start > 0.0 || end.is_some()).then_some(Self { start, end })
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        self.end.map(|e| e - self.start)
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.start <= 0.0 && self.end.is_none()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.start.is_finite()
+            && self.start >= 0.0
+            && self.end.is_none_or(|e| e.is_finite() && e > self.start)
+    }
+
+    /// FFmpeg input options placed before the source `-i`.
+    pub fn input_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.start > 0.0 {
+            args.push("-ss".to_string());
+            args.push(format!("{:.6}", self.start));
+        }
+        if let Some(d) = self.duration() {
+            args.push("-t".to_string());
+            args.push(format!("{d:.6}"));
+        }
+        args
+    }
+}
+
+/// Timing metadata for one side of a quality comparison (Swift `AnalyticsTiming`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualityTiming {
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub frame_rate: Option<f64>,
+    #[serde(default)]
+    pub frame_count: Option<u64>,
+}
+
+/// How a quality comparison was set up (Swift `AnalyticsComparison`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualityComparison {
+    /// `true`: encoded scaled to source resolution; `false`: source scaled to encoded resolution.
+    pub compare_at_source_res: bool,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    pub source_range: QualitySourceRange,
+    /// libvmaf model actually used (after any fallback).
+    #[serde(default)]
+    pub vmaf_model: Option<VmafModel>,
+    #[serde(default)]
+    pub source_timing: Option<QualityTiming>,
+    #[serde(default)]
+    pub encoded_timing: Option<QualityTiming>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl QualityComparison {
+    /// One-line description in the style of Swift `AnalyticsComparison.summary`.
+    pub fn summary(&self) -> String {
+        let mut text = if self.compare_at_source_res {
+            "Source resolution".to_string()
+        } else {
+            "Encoded resolution".to_string()
+        };
+        if let (Some(w), Some(h)) = (self.width, self.height) {
+            text.push_str(&format!(" ({w} × {h})"));
+        }
+        text.push_str(" • bicubic • source start ");
+        text.push_str(&format_seconds_compact(self.source_range.start));
+        if let Some(end) = self.source_range.end {
+            text.push_str(", end ");
+            text.push_str(&format_seconds_compact(end));
+        }
+        if let Some(model) = self.vmaf_model {
+            text.push_str(" • ");
+            text.push_str(model.version());
+            if model.uses_v1_features() {
+                text.push_str(" (YUV 4:2:0 10-bit before scaling)");
+            }
+        }
+        text
+    }
+}
+
+fn format_seconds_compact(secs: f64) -> String {
+    let s = format!("{secs:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}s")
+}
+
+/// Port of Swift `AnalyticsComparison.timingWarnings`: flags duration, frame-rate and
+/// frame-count mismatches between the source interval and the encoded file.
+pub fn quality_timing_warnings(
+    source: Option<&QualityTiming>,
+    encoded: Option<&QualityTiming>,
+    range: &QualitySourceRange,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let source_duration = source
+        .and_then(|s| s.duration)
+        .map(|d| (d - range.start).max(0.0));
+    let expected = range.duration().or(source_duration);
+    let rate = encoded
+        .and_then(|e| e.frame_rate)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .unwrap_or(24.0);
+    let tolerance = (1.0 / rate).max(0.05);
+    if let (Some(expected), Some(actual)) = (expected, encoded.and_then(|e| e.duration))
+        && (expected - actual).abs() > tolerance
+    {
+        warnings.push(
+            "Source interval and encoded duration differ; only overlapping video is compared."
+                .to_string(),
+        );
+    }
+    if let (Some(a), Some(b)) = (
+        source.and_then(|s| s.frame_rate),
+        encoded.and_then(|e| e.frame_rate),
+    ) && (a - b).abs() > 0.01
+    {
+        warnings.push(
+            "Frame rates differ; timestamp matching may repeat or drop frames.".to_string(),
+        );
+    }
+    if range.is_full()
+        && let (Some(a), Some(b)) = (
+            source.and_then(|s| s.frame_count),
+            encoded.and_then(|e| e.frame_count),
+        )
+        && a != b
+    {
+        warnings.push(format!(
+            "Source and encoded frame counts differ ({a} versus {b})."
+        ));
+    }
+    let incomplete = source.and_then(|s| s.duration).is_none()
+        || encoded.and_then(|e| e.duration).is_none()
+        || source.and_then(|s| s.frame_rate).is_none()
+        || encoded.and_then(|e| e.frame_rate).is_none();
+    if incomplete {
+        warnings.push(
+            "Timing metadata is incomplete; frame alignment could not be fully checked."
+                .to_string(),
+        );
+    }
+    warnings
 }
 
 fn parse_db_value(raw: &str) -> Option<f64> {
@@ -1381,5 +1722,147 @@ lavfi.aphasemeter.phase=0.85
         let evs = VideoEventReport::default();
         let edl = evs.export_edl("Reel 1\r\nInjected|Pipe", 25.0);
         assert!(edl.starts_with("TITLE: Reel 1  Injected/Pipe\r\n"));
+    }
+
+    #[test]
+    fn vmaf_model_keys_migrate_and_round_trip() {
+        assert_eq!(VmafModel::from_key("default"), VmafModel::V1_0_16);
+        assert_eq!(VmafModel::from_key("4k"), VmafModel::V1_0_16Uhd);
+        assert_eq!(VmafModel::from_key("phone"), VmafModel::V1_0_16Phone);
+        assert_eq!(VmafModel::from_key(""), VmafModel::V1_0_16);
+        assert_eq!(VmafModel::from_key("bogus"), VmafModel::V1_0_16);
+        for m in VmafModel::ALL {
+            assert_eq!(VmafModel::from_key(m.version()), m);
+            let json = serde_json::to_string(&m).unwrap();
+            assert_eq!(json, format!("\"{}\"", m.version()));
+            assert_eq!(serde_json::from_str::<VmafModel>(&json).unwrap(), m);
+        }
+        assert_eq!(canonical_vmaf_model_key("4k"), "vmaf_v1.0.16_1d5h_2160");
+        assert!(VmafModel::V1_0_16PhoneHfr.uses_v1_features());
+        assert!(!VmafModel::V0_6_1Neg.uses_v1_features());
+        assert_eq!(
+            VmafModel::V1_0_16UhdHfr.fallback_chain(),
+            vec![VmafModel::V1_0_16UhdHfr, VmafModel::Uhd4kV0_6_1, VmafModel::V0_6_1]
+        );
+        assert_eq!(VmafModel::V0_6_1.fallback_chain(), vec![VmafModel::V0_6_1]);
+    }
+
+    #[test]
+    fn vmaf_setting_deserializer_migrates_legacy_keys() {
+        #[derive(Deserialize)]
+        struct S {
+            #[serde(deserialize_with = "deserialize_vmaf_model_key")]
+            model: String,
+        }
+        let s: S = serde_json::from_str(r#"{"model":"phone"}"#).unwrap();
+        assert_eq!(s.model, "vmaf_v1.0.16_5d0h");
+        let s: S = serde_json::from_str(r#"{"model":"vmaf_v0.6.1neg"}"#).unwrap();
+        assert_eq!(s.model, "vmaf_v0.6.1neg");
+    }
+
+    #[test]
+    fn source_range_from_trim_and_input_args() {
+        assert_eq!(QualitySourceRange::from_trim(None, None), None);
+        assert_eq!(QualitySourceRange::from_trim(Some(0.0), None), None);
+        let r = QualitySourceRange::from_trim(Some(2.5), Some(10.0)).unwrap();
+        assert_eq!(r.duration(), Some(7.5));
+        assert!(r.is_valid() && !r.is_full());
+        assert_eq!(r.input_args(), vec!["-ss", "2.500000", "-t", "7.500000"]);
+        let tail = QualitySourceRange::from_trim(None, Some(4.0)).unwrap();
+        assert_eq!(tail.input_args(), vec!["-t", "4.000000"]);
+        // An end before the start is dropped instead of producing a negative duration.
+        let bad = QualitySourceRange::from_trim(Some(5.0), Some(3.0)).unwrap();
+        assert_eq!(bad.end, None);
+        assert!(QualitySourceRange::default().input_args().is_empty());
+    }
+
+    #[test]
+    fn timing_warnings_match_swift_rules() {
+        let src = QualityTiming { duration: Some(20.0), frame_rate: Some(25.0), frame_count: Some(500) };
+        let enc_ok = QualityTiming { duration: Some(7.5), frame_rate: Some(25.0), frame_count: None };
+        let range = QualitySourceRange { start: 2.5, end: Some(10.0) };
+        assert!(quality_timing_warnings(Some(&src), Some(&enc_ok), &range).is_empty());
+
+        let enc_long = QualityTiming { duration: Some(20.0), frame_rate: Some(29.97), frame_count: Some(499) };
+        let w = quality_timing_warnings(Some(&src), Some(&enc_long), &range);
+        assert!(w.iter().any(|m| m.contains("encoded duration differ")));
+        assert!(w.iter().any(|m| m.contains("Frame rates differ")));
+        // Frame counts are only compared for full-length comparisons.
+        assert!(!w.iter().any(|m| m.contains("frame counts")));
+        let w = quality_timing_warnings(Some(&src), Some(&enc_long), &QualitySourceRange::default());
+        assert!(w.iter().any(|m| m.contains("(500 versus 499)")));
+
+        let w = quality_timing_warnings(None, Some(&enc_ok), &range);
+        assert!(w.iter().any(|m| m.contains("incomplete")));
+    }
+
+    #[test]
+    fn comparison_summary_mentions_range_and_model() {
+        let c = QualityComparison {
+            compare_at_source_res: false,
+            width: Some(1920),
+            height: Some(1080),
+            source_range: QualitySourceRange { start: 2.5, end: Some(10.0) },
+            vmaf_model: Some(VmafModel::V1_0_16),
+            ..Default::default()
+        };
+        let s = c.summary();
+        assert!(s.starts_with("Encoded resolution (1920 × 1080)"), "{s}");
+        assert!(s.contains("source start 2.5s, end 10s"), "{s}");
+        assert!(s.contains("vmaf_v1.0.16_3d0h (YUV 4:2:0 10-bit before scaling)"), "{s}");
+    }
+
+    #[test]
+    fn merging_quality_metrics_keeps_earlier_results() {
+        let sample = |i: usize, psnr: Option<f64>, vmaf: Option<f64>| crate::QualityFrameSample {
+            frame_index: i,
+            time_secs: Some(i as f64 / 25.0),
+            psnr,
+            ssim: None,
+            vmaf,
+            ssimulacra2: None,
+        };
+        let mut base = VideoQualityMetrics {
+            psnr_avg: Some(41.0),
+            psnr_y: Some(43.0),
+            ssim_all: Some(0.98),
+            frame_samples: vec![sample(0, Some(40.0), None), sample(2, Some(42.0), None)],
+            comparison: Some(QualityComparison {
+                warnings: vec!["a".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let extra = VideoQualityMetrics {
+            vmaf: Some(95.0),
+            frame_samples: vec![sample(0, None, Some(94.0)), sample(1, None, Some(96.0))],
+            comparison: Some(QualityComparison {
+                vmaf_model: Some(VmafModel::V1_0_16),
+                warnings: vec!["a".into(), "b".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        base.merge_from(extra);
+        assert_eq!(base.psnr_avg, Some(41.0));
+        assert_eq!(base.psnr_y, Some(43.0));
+        assert_eq!(base.ssim_all, Some(0.98));
+        assert_eq!(base.vmaf, Some(95.0));
+        let idx: Vec<usize> = base.frame_samples.iter().map(|s| s.frame_index).collect();
+        assert_eq!(idx, vec![0, 1, 2]);
+        assert_eq!(base.frame_samples[0].psnr, Some(40.0));
+        assert_eq!(base.frame_samples[0].vmaf, Some(94.0));
+        let c = base.comparison.unwrap();
+        assert_eq!(c.vmaf_model, Some(VmafModel::V1_0_16));
+        assert_eq!(c.warnings, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn legacy_vmaf_setting_loads_as_v1_model_key() {
+        let legacy: crate::settings::AppSettings =
+            toml::from_str("analytics_vmaf_model = \"4k\"\n").expect("legacy TOML parses");
+        assert_eq!(legacy.analytics_vmaf_model, "vmaf_v1.0.16_1d5h_2160");
+        let fresh: crate::settings::AppSettings = toml::from_str("").expect("empty TOML parses");
+        assert_eq!(fresh.analytics_vmaf_model, "vmaf_v1.0.16_3d0h");
     }
 }

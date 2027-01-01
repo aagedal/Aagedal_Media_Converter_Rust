@@ -1878,16 +1878,17 @@ impl SettingsView {
                 ))
                 .child(self.pill_row(
                     "VMAF Model",
-                    [("default", "HD (1080p)"), ("4k", "4K UHD"), ("phone", "Phone")]
+                    amc_core::VmafModel::ALL
                         .into_iter()
-                        .map(|(k, lbl)| {
-                            let active = vmaf_m == k;
-                            let b = Button::new(SharedString::from(format!("s-vmaf-{k}")))
+                        .map(|model| {
+                            let active = amc_core::VmafModel::from_key(&vmaf_m) == model;
+                            let b = Button::new(SharedString::from(format!("s-vmaf-{}", model.version())))
                                 .xsmall()
-                                .label(lbl);
+                                .label(model.short_label())
+                                .tooltip(model.display_name());
                             let b = if active { b.primary() } else { b.ghost() };
                             b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.analytics_vmaf_model = k.to_string();
+                                this.settings.analytics_vmaf_model = model.version().to_string();
                                 this.commit(cx);
                             }))
                             .into_any_element()
@@ -1895,6 +1896,13 @@ impl SettingsView {
                         .collect(),
                     cx,
                 ))
+                .child({
+                    let model = amc_core::VmafModel::from_key(&vmaf_m);
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{}: {}", model.display_name(), model.description()))
+                })
                 .child(
                     div()
                         .text_xs()
