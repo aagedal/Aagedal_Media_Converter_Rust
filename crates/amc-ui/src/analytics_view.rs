@@ -10,7 +10,7 @@ use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
 use amc_media::{
     AnalyticsError, CancelFlag, LoudnessAudioSelector, MediaBinaries, QualityMetricsSelection,
     analyze_audio_peaks_with_selector, analyze_audio_phase_with_selector, analyze_bitrate_stream,
-    analyze_loudness, detect_silence_with_selector, detect_video_events_with_options,
+    analyze_loudness, detect_silence_with_selector, detect_video_events_with_thumbnails,
     extract_frame_png_at, ffmpeg_supports_filter, measure_video_quality_with_selection,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -52,6 +52,7 @@ struct AnalyticsResultSet {
     audio_peak_result: Option<AudioPeakReport>,
     audio_phase_result: Option<AudioPhaseReport>,
     video_events_result: Option<VideoEventReport>,
+    scene_cut_thumbnails: Vec<Option<Arc<RenderImage>>>,
 }
 
 impl AnalyticsResultSet {
@@ -299,6 +300,8 @@ pub struct AnalyticsView {
     /// Clip the running job analyzes (it keeps running if the view switches clips).
     running_item: Option<QueueItemId>,
     video_events_result: Option<VideoEventReport>,
+    /// Decoded scene-cut thumbnails, in scene-cut order (Swift `SceneCutAnalysisOutput`).
+    scene_cut_thumbnails: Vec<Option<Arc<RenderImage>>>,
     video_event_filter: Option<VideoEventKind>,
     video_event_black_min_dur: f64,
     video_event_black_pic_th: f64,
@@ -398,6 +401,7 @@ impl AnalyticsView {
             result_cache: std::collections::HashMap::new(),
             running_item: None,
             video_events_result: None,
+            scene_cut_thumbnails: Vec::new(),
             video_event_filter: None,
             video_event_black_min_dur: 0.5,
             video_event_black_pic_th: 0.98,
@@ -578,6 +582,7 @@ impl AnalyticsView {
         self.audio_peak_result = None;
         self.audio_phase_result = None;
         self.video_events_result = None;
+        self.scene_cut_thumbnails.clear();
         self.preview_frame = None;
         self.preview_frame_loading = false;
         self.notice = None;
@@ -601,6 +606,7 @@ impl AnalyticsView {
             audio_peak_result: self.audio_peak_result.take(),
             audio_phase_result: self.audio_phase_result.take(),
             video_events_result: self.video_events_result.take(),
+            scene_cut_thumbnails: std::mem::take(&mut self.scene_cut_thumbnails),
         }
     }
 
@@ -615,6 +621,7 @@ impl AnalyticsView {
         self.audio_peak_result = set.audio_peak_result;
         self.audio_phase_result = set.audio_phase_result;
         self.video_events_result = set.video_events_result;
+        self.scene_cut_thumbnails = set.scene_cut_thumbnails;
     }
 
     /// Moves the visible results into the cache of the clip they belong to. Call before the
@@ -1459,7 +1466,7 @@ impl AnalyticsView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    detect_video_events_with_options(
+                    let mut report = detect_video_events_with_thumbnails(
                         &ffmpeg,
                         &path,
                         black_min,
@@ -1467,19 +1474,27 @@ impl AnalyticsView {
                         black_pix,
                         freeze_min,
                         scene_th,
+                        true,
                         cancel,
-                    )
+                    )?;
+                    let thumbs: Vec<Option<Arc<RenderImage>>> =
+                        std::mem::take(&mut report.scene_cut_thumbnails)
+                            .iter()
+                            .map(|jpg| png_bytes_to_render_image(jpg))
+                            .collect();
+                    Ok::<_, AnalyticsError>((report, thumbs))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 let (value, notice) = match result {
-                    Ok(report) => (Some(report), None),
+                    Ok(found) => (Some(found), None),
                     Err(AnalyticsError::Cancelled) => (None, Some("Video event scan cancelled.".to_string())),
                     Err(err) => (None, Some(err.to_string())),
                 };
                 if view.finish_job(run_gen, run_item, |r| {
-                    if let Some(report) = value {
+                    if let Some((report, thumbs)) = value {
                         r.video_events_result = Some(report);
+                        r.scene_cut_thumbnails = thumbs;
                     }
                 }) {
                     view.notice = notice;
@@ -4763,6 +4778,14 @@ impl Render for AnalyticsView {
                                     .cloned()
                                     .collect();
                                 let ev_report = &ev;
+                                // Scene cut start time → its thumbnail (thumbnails follow cut order).
+                                let cut_thumbs: std::collections::HashMap<u64, Arc<RenderImage>> = ev
+                                    .events
+                                    .iter()
+                                    .filter(|e| e.kind == VideoEventKind::SceneCut)
+                                    .zip(self.scene_cut_thumbnails.iter())
+                                    .filter_map(|(e, t)| t.clone().map(|t| (e.start_secs.to_bits(), t)))
+                                    .collect();
                                 el.child(
                                     div()
                                         .flex()
@@ -4948,6 +4971,33 @@ impl Render for AnalyticsView {
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap_2()
+                                                                .when_some(
+                                                                    (e.kind == VideoEventKind::SceneCut)
+                                                                        .then(|| cut_thumbs.get(&e.start_secs.to_bits()).cloned())
+                                                                        .flatten(),
+                                                                    |row, thumb| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!("an-ev-thumb-{idx}")))
+                                                                                .w(px(80.0))
+                                                                                .h(px(45.0))
+                                                                                .flex_shrink_0()
+                                                                                .rounded(px(3.0))
+                                                                                .overflow_hidden()
+                                                                                .bg(rgb(0x000000))
+                                                                                .cursor_pointer()
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.inspect_frame_at(start_t, cx);
+                                                                                }))
+                                                                                .child(
+                                                                                    img(thumb)
+                                                                                        .w_full()
+                                                                                        .h_full()
+                                                                                        .object_fit(ObjectFit::Contain),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                )
                                                                 .child(
                                                                     div()
                                                                         .font_weight(FontWeight::MEDIUM)

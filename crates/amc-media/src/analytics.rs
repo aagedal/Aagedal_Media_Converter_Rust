@@ -1405,6 +1405,46 @@ pub fn detect_video_events_with_options(
     scene_threshold: f64,
     cancel: CancelFlag,
 ) -> Result<VideoEventReport, AnalyticsError> {
+    detect_video_events_with_thumbnails(
+        ffmpeg_path,
+        input,
+        black_min_duration,
+        picture_black_ratio,
+        pixel_threshold,
+        freeze_min_duration,
+        scene_threshold,
+        false,
+        cancel,
+    )
+}
+
+/// Reads `cut_00001.jpg`, `cut_00002.jpg`, … in order until one is missing.
+fn read_scene_cut_thumbnails(dir: &Path) -> Vec<Vec<u8>> {
+    (1..)
+        .map_while(|n| std::fs::read(dir.join(format!("cut_{n:05}.jpg"))).ok())
+        .collect()
+}
+
+/// Scene-cut thumbnail box; the list shows them at 80×45, so this is 2×.
+const SCENE_THUMB_W: u32 = 160;
+const SCENE_THUMB_H: u32 = 90;
+
+/// Video event detection that can also write a thumbnail per scene cut in the same pass
+/// (Swift `VideoEventAnalysisService.sceneCutFilterGraph`). The opening frame is interleaved in
+/// so the JPEG muxer always gets a frame; it is dropped afterwards. Thumbnails are kept only if
+/// their count matches the detected cuts.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_video_events_with_thumbnails(
+    ffmpeg_path: &Path,
+    input: &Path,
+    black_min_duration: f64,
+    picture_black_ratio: f64,
+    pixel_threshold: f64,
+    freeze_min_duration: f64,
+    scene_threshold: f64,
+    thumbnails: bool,
+    cancel: CancelFlag,
+) -> Result<VideoEventReport, AnalyticsError> {
     let b_dur = black_min_duration.clamp(0.05, 60.0);
     let pic_th = picture_black_ratio.clamp(0.50, 1.0);
     let pix_th = pixel_threshold.clamp(0.01, 0.50);
@@ -1413,24 +1453,76 @@ pub fn detect_video_events_with_options(
     let vf = format!(
         "blackdetect=d={b_dur:.2}:pic_th={pic_th:.2}:pix_th={pix_th:.2},freezedetect=n=-60dB:d={f_dur:.2},scdet=t={sc_thresh:.1}"
     );
-    let args: Vec<String> = vec![
+    let thumb_dir = if thumbnails {
+        let dir = std::env::temp_dir()
+            .join("amc-scene-cut-thumbnails")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).ok().map(|_| dir)
+    } else {
+        None
+    };
+    let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
         "-i".into(),
         input.to_string_lossy().into_owned(),
-        "-map".into(),
-        "0:V:0".into(),
-        "-an".into(),
-        "-sn".into(),
-        "-dn".into(),
-        "-vf".into(),
-        vf,
-        "-f".into(),
-        "null".into(),
-        "-".into(),
     ];
-    let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?;
+    if let Some(dir) = &thumb_dir {
+        args.extend([
+            "-filter_complex".into(),
+            format!(
+                "[0:V:0]{vf},split=3[det][first][marked];\
+                 [first]trim=end_frame=1[opening];\
+                 [marked]metadata=mode=select:key=lavfi.scd.time[selected];\
+                 [opening][selected]interleave=nb_inputs=2,\
+                 scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1,\
+                 scale=w={SCENE_THUMB_W}:h={SCENE_THUMB_H}:force_original_aspect_ratio=decrease:force_divisible_by=2[thumbs]"
+            ),
+            "-map".into(),
+            "[det]".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+            "-map".into(),
+            "[thumbs]".into(),
+            "-fps_mode".into(),
+            "passthrough".into(),
+            "-q:v".into(),
+            "4".into(),
+            "-f".into(),
+            "image2".into(),
+            dir.join("cut_%05d.jpg").to_string_lossy().into_owned(),
+        ]);
+    } else {
+        args.extend([
+            "-map".into(),
+            "0:V:0".into(),
+            "-an".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-vf".into(),
+            vf,
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]);
+    }
+    let result = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel);
+    let thumbs = thumb_dir.as_deref().map(read_scene_cut_thumbnails).unwrap_or_default();
+    if let Some(dir) = &thumb_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let stderr = result?;
     let mut report = parse_video_events_stderr(&stderr);
+    let cuts = report
+        .events
+        .iter()
+        .filter(|e| e.kind == amc_core::VideoEventKind::SceneCut)
+        .count();
+    // Image 1 is the opening frame; one image per cut follows.
+    if thumbs.len() == cuts + 1 {
+        report.scene_cut_thumbnails = thumbs.into_iter().skip(1).collect();
+    }
     report.minimum_duration = b_dur;
     report.picture_black_ratio = pic_th;
     report.pixel_threshold = pix_th;
@@ -1652,6 +1744,49 @@ mod tests {
         assert!(g.ends_with("[vds][vrc]libvmaf=X"), "{g}");
 
         assert!(build_quality_filter_graph(&[], None, true).is_none());
+    }
+
+    #[test]
+    fn scene_cuts_get_one_thumbnail_each() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cuts.mkv");
+        // Black, white, gray for one second each: two hard cuts.
+        let ok = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=320x180:r=25:d=1",
+                "-f", "lavfi", "-i", "color=c=white:s=320x180:r=25:d=1",
+                "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=25:d=1",
+                "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0",
+                "-c:v", "ffv1",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let report = detect_video_events_with_thumbnails(
+            &ffmpeg, &src, 0.5, 0.98, 0.10, 2.0, 10.0, true, cancel.clone(),
+        )
+        .unwrap();
+        let cuts = report
+            .events
+            .iter()
+            .filter(|e| e.kind == amc_core::VideoEventKind::SceneCut)
+            .count();
+        assert_eq!(cuts, 2, "events: {:?}", report.events);
+        assert_eq!(report.scene_cut_thumbnails.len(), 2);
+        assert!(report.scene_cut_thumbnails.iter().all(|jpg| jpg.starts_with(&[0xFF, 0xD8])));
+
+        let plain = detect_video_events_with_options(&ffmpeg, &src, 0.5, 0.98, 0.10, 2.0, 10.0, cancel)
+            .unwrap();
+        assert!(plain.scene_cut_thumbnails.is_empty());
+        assert_eq!(plain.events.len(), report.events.len());
     }
 
     #[test]

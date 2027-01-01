@@ -35,7 +35,7 @@ pub use analytics::{
 };
 pub use analytics::{
     analyze_audio_peaks_with_selector, analyze_audio_phase_with_selector,
-    detect_silence_with_selector,
+    detect_silence_with_selector, detect_video_events_with_thumbnails,
 };
 pub use analytics::{ffmpeg_supports_vmaf_model, resolve_vmaf_model};
 pub use av2::{

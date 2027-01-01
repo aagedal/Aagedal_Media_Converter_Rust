@@ -706,6 +706,11 @@ pub struct VideoEventReport {
     /// `StitchMarkerMedia.timecode`).
     #[serde(default)]
     pub start_timecode: Option<String>,
+    /// JPEG thumbnail per scene cut, in scene-cut order, when the analyzer made them
+    /// (Swift `SceneCutAnalysisOutput.thumbnails`). In memory only; empty if the count
+    /// didn't match the detected cuts.
+    #[serde(skip)]
+    pub scene_cut_thumbnails: Vec<Vec<u8>>,
 }
 
 impl Default for VideoEventReport {
@@ -718,6 +723,7 @@ impl Default for VideoEventReport {
             scene_threshold: default_scene_threshold(),
             frame_rate: None,
             start_timecode: None,
+            scene_cut_thumbnails: Vec::new(),
         }
     }
 }
