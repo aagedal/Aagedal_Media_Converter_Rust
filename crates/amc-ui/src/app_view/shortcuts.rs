@@ -149,7 +149,18 @@ impl ConverterAppView {
             || self.confirm_action.is_some()
             || self.recursive_prompt.is_some()
         {
-            cx.stop_propagation();
+            // The recursive-encoding prompt has a text field. Plain characters have no key
+            // binding, and Linux only inserts typed text for keys that keep propagating.
+            let typing_in_prompt = !self.show_about_modal
+                && self.preset_override_target.is_none()
+                && self.confirm_action.is_none()
+                && self
+                    .recursive_prompt
+                    .as_ref()
+                    .is_some_and(|p| p.input.focus_handle(cx).is_focused(window));
+            if !typing_in_prompt {
+                cx.stop_propagation();
+            }
             return;
         }
 
