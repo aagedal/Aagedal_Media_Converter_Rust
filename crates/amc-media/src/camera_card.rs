@@ -224,6 +224,11 @@ pub fn scan_camera_card(root: &Path) -> CameraCardScanResult {
 }
 
 fn scan_p2_contents(contents_dir: &Path) -> Vec<P2Shot> {
+    group_p2_clips_into_shots(read_p2_card_clips(contents_dir))
+}
+
+/// Every clip described in a card's `CONTENTS/CLIP` folder that has essence files.
+fn read_p2_card_clips(contents_dir: &Path) -> Vec<amc_core::P2Clip> {
     let clip_dir = contents_dir.join("CLIP");
     let Ok(entries) = std::fs::read_dir(&clip_dir) else {
         return Vec::new();
@@ -248,7 +253,205 @@ fn scan_p2_contents(contents_dir: &Path) -> Vec<P2Shot> {
             clips.push(clip);
         }
     }
-    group_p2_clips_into_shots(clips)
+    clips
+}
+
+/// Whether `dir` is a P2 card: `CONTENTS/CLIP` beside `CONTENTS/VIDEO` or `CONTENTS/AUDIO`
+/// (Swift `P2CardImporter.isCardRoot`).
+pub fn is_p2_card_root(dir: &Path) -> bool {
+    let contents = dir.join("CONTENTS");
+    contents.join("CLIP").is_dir()
+        && (contents.join("VIDEO").is_dir() || contents.join("AUDIO").is_dir())
+}
+
+/// The P2 card `path` is on: the card folder itself, its `CONTENTS` folder or anything in
+/// it. Files beside `CONTENTS`, like other media next to a copied card, aren't on the card.
+pub fn p2_card_root_for(path: &Path) -> Option<PathBuf> {
+    let mut candidate = path.to_path_buf();
+    // A card file is at most three levels below the root (CONTENTS/VIDEO/file).
+    for _ in 0..4 {
+        if is_p2_card_root(&candidate) {
+            let on_card = path == candidate || path.starts_with(candidate.join("CONTENTS"));
+            return on_card.then_some(candidate);
+        }
+        candidate = candidate.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// The clip a card file belongs to. Audio and voice-memo files add a two-digit channel or
+/// memo number to the clip name.
+pub fn p2_clip_name_for_file(path: &Path) -> String {
+    let base = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let folder = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(folder.as_str(), "AUDIO" | "VOICE") && base.chars().count() > 2 {
+        base.chars().take(base.chars().count() - 2).collect()
+    } else {
+        base
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum P2DropEntry {
+    File(PathBuf),
+    Card(PathBuf),
+}
+
+/// A drop holding P2 card files, planned so each card's files give way to one rewrapped
+/// file per shot (Swift `P2CardImporter.resolveCards`).
+#[derive(Debug, Clone, Default)]
+pub struct P2DropPlan {
+    entries: Vec<P2DropEntry>,
+    /// Shots to rewrap, each with the card it's placed with (the card of its first clip).
+    pub shots: Vec<(PathBuf, P2Shot)>,
+    /// Card files whose clip metadata couldn't be read; they're added as they are.
+    unread: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+    /// Shots missing part of a spanned recording that's on a card not in the drop.
+    pub incomplete: Vec<String>,
+}
+
+impl P2DropPlan {
+    /// Whether some card files had no readable clip metadata.
+    pub fn has_unread_files(&self) -> bool {
+        self.unread.values().any(|files| !files.is_empty())
+    }
+
+    /// The paths to add, in drop order: each card's rewrapped shots (then its unread files)
+    /// where the card's first file was. `rewrapped[i]` is the file for `shots[i]`, or `None`
+    /// when it failed or was cancelled.
+    pub fn resolve(&self, rewrapped: &[Option<PathBuf>]) -> Vec<PathBuf> {
+        let mut by_card: std::collections::HashMap<&Path, Vec<PathBuf>> = Default::default();
+        for ((root, _), file) in self.shots.iter().zip(rewrapped) {
+            if let Some(file) = file {
+                by_card.entry(root.as_path()).or_default().push(file.clone());
+            }
+        }
+        self.entries
+            .iter()
+            .flat_map(|entry| match entry {
+                P2DropEntry::File(path) => vec![path.clone()],
+                P2DropEntry::Card(root) => {
+                    let mut out = by_card.remove(root.as_path()).unwrap_or_default();
+                    out.extend(self.unread.get(root).cloned().unwrap_or_default());
+                    out
+                }
+            })
+            .collect()
+    }
+}
+
+/// Plans a drop whose files include P2 card files: only shots with a dropped file are
+/// rewrapped, so dropping one clip doesn't import the whole card; a shot spanned over
+/// several dropped cards is joined; other paths pass through. `None` when no path is on
+/// a P2 card.
+pub fn plan_p2_drop(paths: &[PathBuf]) -> Option<P2DropPlan> {
+    use std::collections::{HashMap, HashSet};
+    let mut entries = Vec::new();
+    let mut requested: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut requested_files: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut root_by_folder: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    for path in paths {
+        let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let root = root_by_folder
+            .entry(folder)
+            .or_insert_with(|| p2_card_root_for(path))
+            .clone();
+        let Some(root) = root else {
+            entries.push(P2DropEntry::File(path.clone()));
+            continue;
+        };
+        if !requested.contains_key(&root) {
+            entries.push(P2DropEntry::Card(root.clone()));
+        }
+        requested
+            .entry(root.clone())
+            .or_default()
+            .insert(p2_clip_name_for_file(path).to_ascii_uppercase());
+        requested_files.entry(root).or_default().push(path.clone());
+    }
+    if requested.is_empty() {
+        return None;
+    }
+
+    let mut unread = HashMap::new();
+    let mut clips_by_card = Vec::new();
+    for entry in &entries {
+        let P2DropEntry::Card(root) = entry else {
+            continue;
+        };
+        let card_clips = read_p2_card_clips(&root.join("CONTENTS"));
+        let names: HashSet<String> = card_clips.iter().map(|c| c.name.to_ascii_uppercase()).collect();
+        let files: Vec<PathBuf> = requested_files
+            .get(root)
+            .into_iter()
+            .flatten()
+            .filter(|f| !names.contains(&p2_clip_name_for_file(f).to_ascii_uppercase()))
+            .cloned()
+            .collect();
+        unread.insert(root.clone(), files);
+        clips_by_card.push((root.clone(), card_clips));
+    }
+    let (all_clips, card_by_clip) = assign_p2_cards(clips_by_card, &requested);
+    let shots: Vec<(PathBuf, P2Shot)> = group_p2_clips_into_shots(all_clips)
+        .into_iter()
+        .filter(|shot| {
+            shot.clips.iter().any(|clip| {
+                card_by_clip
+                    .get(&clip.global_clip_id)
+                    .and_then(|root| requested.get(root))
+                    .is_some_and(|names| names.contains(&clip.name.to_ascii_uppercase()))
+            })
+        })
+        .filter_map(|shot| {
+            let root = card_by_clip.get(&shot.clips.first()?.global_clip_id)?.clone();
+            Some((root, shot))
+        })
+        .collect();
+    let incomplete = shots
+        .iter()
+        .filter(|(_, s)| s.is_missing_parts())
+        .map(|(_, s)| s.name().to_string())
+        .collect();
+    Some(P2DropPlan {
+        entries,
+        shots,
+        unread,
+        incomplete,
+    })
+}
+
+/// Picks one card per clip by global clip ID (Swift `assignCards`). A clip on several
+/// cards (a card and its copy) goes with a card it was picked from, so picking different
+/// clips from each card keeps them all. `requested` holds upper-cased clip names per card.
+fn assign_p2_cards(
+    clips_by_card: Vec<(PathBuf, Vec<amc_core::P2Clip>)>,
+    requested: &std::collections::HashMap<PathBuf, std::collections::HashSet<String>>,
+) -> (Vec<amc_core::P2Clip>, std::collections::HashMap<String, PathBuf>) {
+    let mut all = Vec::new();
+    let mut card_by_clip = std::collections::HashMap::new();
+    for picked in [true, false] {
+        for (root, clips) in &clips_by_card {
+            for clip in clips {
+                let was_picked = requested
+                    .get(root)
+                    .is_some_and(|names| names.contains(&clip.name.to_ascii_uppercase()));
+                if was_picked == picked && !card_by_clip.contains_key(&clip.global_clip_id) {
+                    card_by_clip.insert(clip.global_clip_id.clone(), root.clone());
+                    all.push(clip.clone());
+                }
+            }
+        }
+    }
+    (all, card_by_clip)
 }
 
 const MAX_CARD_SCAN_DEPTH: usize = 16;
@@ -1108,6 +1311,104 @@ pub fn expand_dropped_paths(paths: &[PathBuf]) -> DroppedMedia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes a P2 clip (XML, video, two audio channels) onto the card at `root`.
+    fn write_p2_clip(root: &Path, name: &str, global_id: &str, relation: &str) {
+        let contents = root.join("CONTENTS");
+        for dir in ["CLIP", "VIDEO", "AUDIO"] {
+            std::fs::create_dir_all(contents.join(dir)).unwrap();
+        }
+        std::fs::write(
+            contents.join("CLIP").join(format!("{name}.XML")),
+            format!(
+                "<P2Main><ClipContent><ClipName>{name}</ClipName>\
+                 <GlobalClipID>{global_id}</GlobalClipID>{relation}</ClipContent></P2Main>"
+            ),
+        )
+        .unwrap();
+        std::fs::write(contents.join("VIDEO").join(format!("{name}.MXF")), b"v").unwrap();
+        for ch in 0..2 {
+            std::fs::write(contents.join("AUDIO").join(format!("{name}{ch:02}.MXF")), b"a").unwrap();
+        }
+    }
+
+    #[test]
+    fn p2_drop_rewraps_only_dropped_shots_in_place_of_their_card_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = dir.path().join("CARD1");
+        write_p2_clip(&card, "0001AB", "GID-1", "");
+        write_p2_clip(&card, "0002CD", "GID-2", "");
+        let beside = dir.path().join("beside.mp4");
+        std::fs::write(&beside, b"v").unwrap();
+        let contents = card.join("CONTENTS");
+
+        assert_eq!(p2_card_root_for(&contents.join("VIDEO/0001AB.MXF")), Some(card.clone()));
+        assert_eq!(p2_card_root_for(&card), Some(card.clone()));
+        assert_eq!(p2_card_root_for(&beside), None);
+        assert_eq!(p2_clip_name_for_file(&contents.join("AUDIO/0001AB01.MXF")), "0001AB");
+        assert_eq!(p2_clip_name_for_file(&contents.join("VIDEO/0001AB.MXF")), "0001AB");
+        assert!(plan_p2_drop(std::slice::from_ref(&beside)).is_none());
+
+        // The video and an audio file of the first clip, between two ordinary files.
+        let before = dir.path().join("before.mov");
+        let plan = plan_p2_drop(&[
+            before.clone(),
+            contents.join("VIDEO/0001AB.MXF"),
+            contents.join("AUDIO/0001AB00.MXF"),
+            beside.clone(),
+        ])
+        .unwrap();
+        assert_eq!(plan.shots.len(), 1);
+        assert_eq!(plan.shots[0].1.name(), "0001AB");
+        assert!(!plan.has_unread_files());
+        assert!(plan.incomplete.is_empty());
+        let rewrap = PathBuf::from("/cache/0001AB.mxf");
+        assert_eq!(plan.resolve(&[Some(rewrap.clone())]), vec![before.clone(), rewrap, beside.clone()]);
+        // A failed rewrap drops the shot and keeps the rest.
+        assert_eq!(plan.resolve(&[None]), vec![before, beside]);
+    }
+
+    #[test]
+    fn p2_drop_joins_shots_spanned_over_cards_and_keeps_unreadable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (card1, card2) = (dir.path().join("CARD1"), dir.path().join("CARD2"));
+        write_p2_clip(
+            &card1,
+            "0001AB",
+            "GID-A",
+            "<Relation><Connection><Top><GlobalClipID>SHOT</GlobalClipID></Top>\
+             <Offset>0</Offset><Next><GlobalClipID>GID-B</GlobalClipID></Next></Connection></Relation>",
+        );
+        write_p2_clip(
+            &card2,
+            "0002CD",
+            "GID-B",
+            "<Relation><Connection><Top><GlobalClipID>SHOT</GlobalClipID></Top>\
+             <Offset>1</Offset></Connection></Relation>",
+        );
+        // A card file whose clip has no metadata.
+        let stray = card2.join("CONTENTS/VIDEO/0009ZZ.MXF");
+        std::fs::write(&stray, b"v").unwrap();
+
+        let plan = plan_p2_drop(&[
+            card1.join("CONTENTS/VIDEO/0001AB.MXF"),
+            card2.join("CONTENTS/VIDEO/0002CD.MXF"),
+            stray.clone(),
+        ])
+        .unwrap();
+        assert_eq!(plan.shots.len(), 1);
+        let (root, shot) = &plan.shots[0];
+        assert_eq!(root, &card1);
+        assert!(shot.is_spanned());
+        assert!(plan.has_unread_files());
+        let rewrap = PathBuf::from("/cache/shot.mxf");
+        // The shot goes with its first card; the second card contributes its stray file.
+        assert_eq!(plan.resolve(&[Some(rewrap.clone())]), vec![rewrap, stray]);
+
+        // Only the second half dropped: the shot is reported as missing a part.
+        let half = plan_p2_drop(&[card2.join("CONTENTS/VIDEO/0002CD.MXF")]).unwrap();
+        assert_eq!(half.incomplete, vec!["0002CD".to_string()]);
+    }
 
     #[test]
     fn dropped_folders_keep_media_beside_image_sequences_and_sort_naturally() {

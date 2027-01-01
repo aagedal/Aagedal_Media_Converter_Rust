@@ -1269,6 +1269,37 @@ impl ConverterAppView {
         let mut imf_notes = Vec::new();
         collect_media_paths(&paths, &mut expanded, &mut imf_notes);
 
+        // Files on P2 cards become one rewrapped file per shot first (Swift P2CardImporter).
+        let expanded_paths: Vec<PathBuf> = expanded.iter().map(|(p, _, _)| p.clone()).collect();
+        if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
+            self.resolve_p2_drop(
+                plan,
+                move |this, resolved, cx| {
+                    let mut by_path: HashMap<PathBuf, (Option<amc_core::ImageSequenceImport>, Option<String>)> =
+                        expanded.into_iter().map(|(p, seq, stem)| (p, (seq, stem))).collect();
+                    let entries = resolved
+                        .into_iter()
+                        .map(|p| {
+                            let (seq, stem) = by_path.remove(&p).unwrap_or_default();
+                            (p, seq, stem)
+                        })
+                        .collect();
+                    this.enqueue_expanded_paths(entries, imf_notes, cx);
+                },
+                cx,
+            );
+            return;
+        }
+        self.enqueue_expanded_paths(expanded, imf_notes, cx);
+    }
+
+    /// Adds expanded drop entries (path, image sequence, display stem) to the queue.
+    fn enqueue_expanded_paths(
+        &mut self,
+        expanded: Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
+        imf_notes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let mut added_ids = Vec::new();
         for (path, detected_seq, custom_stem) in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
@@ -1299,6 +1330,117 @@ impl ConverterAppView {
         self.persist_last_session();
         self.status_notice = (!imf_notes.is_empty()).then(|| imf_notes.join(" · "));
         cx.notify();
+    }
+
+    /// Rewraps the P2 shots of a drop one by one, with progress and Cancel in the P2 overlay
+    /// (Swift `P2CardImporter.resolveCards`), then hands the drop's paths, with rewrapped
+    /// shots in place of their card files, to `finish`. Problems show in the failure capsule.
+    fn resolve_p2_drop(
+        &mut self,
+        plan: amc_media::camera_card::P2DropPlan,
+        finish: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.p2_import_progress.is_some() {
+            self.status_notice = Some("Wait until the P2 clips being prepared are done, then add more.".into());
+            cx.notify();
+            return;
+        }
+        let mut notes = Vec::new();
+        if plan.has_unread_files() {
+            notes.push("Some P2 clip metadata couldn't be read. Those files were added as they are.".to_string());
+        }
+        match plan.incomplete.as_slice() {
+            [] => {}
+            [one] => notes.push(format!(
+                "P2 clip {one} is missing part of its recording. Import all of its cards together to join it."
+            )),
+            many => notes.push(format!(
+                "P2 clips {} are missing parts of their recordings. Import all of their cards together to join them.",
+                many.join(", ")
+            )),
+        }
+        if plan.shots.is_empty() {
+            self.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+            finish(self, plan.resolve(&[]), cx);
+            return;
+        }
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        self.p2_import_cancel = Some(cancel.clone());
+        self.p2_import_progress = Some((0.0, "Preparing P2 clips…".into()));
+        cx.notify();
+        let binaries = self.binaries.clone();
+        let cache_dir = crate::camera_card_view::CameraCardImportView::p2_cache_dir();
+        cx.spawn(async move |this, cx| {
+            let shots: Vec<amc_core::P2Shot> = plan.shots.iter().map(|(_, shot)| shot.clone()).collect();
+            let (space_error, sizes) = {
+                let (shots, cache_dir, binaries) = (shots.clone(), cache_dir.clone(), binaries.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        let refs: Vec<&amc_core::P2Shot> = shots.iter().collect();
+                        let space = amc_media::camera_card::check_p2_rewrap_space(&refs, &cache_dir, &binaries)
+                            .err()
+                            .map(|e| e.to_string());
+                        let sizes: Vec<u64> = shots
+                            .iter()
+                            .map(|s| {
+                                s.source_paths()
+                                    .iter()
+                                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                                    .sum()
+                            })
+                            .collect();
+                        (space, sizes)
+                    })
+                    .await
+            };
+            let mut results: Vec<Option<PathBuf>> = vec![None; shots.len()];
+            let mut failures = Vec::new();
+            match space_error {
+                Some(err) => notes.push(err),
+                None => {
+                    let total = sizes.iter().sum::<u64>().max(1) as f32;
+                    let mut done = 0u64;
+                    for (idx, shot) in shots.iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let name = shot.name().to_string();
+                        let count = shots.len();
+                        let frac = done as f32 / total;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.p2_import_progress.is_some() {
+                                view.p2_import_progress =
+                                    Some((frac, format!("Preparing P2 clip {} of {count} ({name})…", idx + 1)));
+                                cx.notify();
+                            }
+                        });
+                        let (shot_bg, dir, bins, flag) =
+                            (shot.clone(), cache_dir.clone(), binaries.clone(), cancel.clone());
+                        let prepared = cx
+                            .background_executor()
+                            .spawn(async move { amc_media::camera_card::prepare_p2_shot(&shot_bg, &dir, &bins, flag) })
+                            .await;
+                        match prepared {
+                            Ok(path) => results[idx] = Some(path),
+                            Err(amc_media::camera_card::CameraCardError::Cancelled) => break,
+                            Err(err) => failures.push(format!("{name} ({err})")),
+                        }
+                        done += sizes.get(idx).copied().unwrap_or(0);
+                    }
+                }
+            }
+            if !failures.is_empty() {
+                notes.push(format!("Couldn't prepare P2 clip(s): {}.", failures.join(", ")));
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.p2_import_progress = None;
+                view.p2_import_cancel = None;
+                view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+                finish(view, plan.resolve(&results), cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn find_item(&self, id: QueueItemId) -> Option<&QueueItem> {
@@ -1423,6 +1565,40 @@ impl ConverterAppView {
     pub(super) fn add_paths_to_group(&mut self, gid: EncodingGroupId, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         // Same folder expansion as queue drops: recursive, natural order, image sequences.
         let expanded = amc_media::camera_card::expand_dropped_paths(&paths).entries;
+        // Files on P2 cards become one rewrapped file per shot first (Swift P2CardImporter).
+        let expanded_paths: Vec<PathBuf> = expanded.iter().map(|e| e.path.clone()).collect();
+        if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
+            self.resolve_p2_drop(
+                plan,
+                move |this, resolved, cx| {
+                    let mut by_path: HashMap<PathBuf, amc_media::camera_card::DroppedMediaEntry> =
+                        expanded.into_iter().map(|e| (e.path.clone(), e)).collect();
+                    let entries = resolved
+                        .into_iter()
+                        .map(|path| {
+                            by_path.remove(&path).unwrap_or(amc_media::camera_card::DroppedMediaEntry {
+                                path,
+                                image_sequence: None,
+                                custom_stem: None,
+                            })
+                        })
+                        .collect();
+                    this.add_entries_to_group(gid, entries, cx);
+                },
+                cx,
+            );
+            return;
+        }
+        self.add_entries_to_group(gid, expanded, cx);
+    }
+
+    /// Adds expanded drop entries to a group.
+    fn add_entries_to_group(
+        &mut self,
+        gid: EncodingGroupId,
+        expanded: Vec<amc_media::camera_card::DroppedMediaEntry>,
+        cx: &mut Context<Self>,
+    ) {
         let mut added_ids = Vec::new();
         let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
         let default_auto_analytics = self.settings.post_conversion.auto_analytics_default;

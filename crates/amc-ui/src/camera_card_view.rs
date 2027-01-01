@@ -374,7 +374,7 @@ impl CameraCardImportView {
             .await
     }
 
-    fn p2_cache_dir() -> PathBuf {
+    pub(crate) fn p2_cache_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
             && !xdg.trim().is_empty()
         {
