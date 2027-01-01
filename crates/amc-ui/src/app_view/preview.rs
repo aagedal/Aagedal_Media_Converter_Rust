@@ -99,6 +99,11 @@ impl ConverterAppView {
                         .collect()
                 })
                 .unwrap_or_default();
+            let audio_track_layouts: Vec<Option<String>> = item
+                .metadata
+                .as_ref()
+                .map(|m| m.audio_streams.iter().map(|a| a.channel_layout.clone()).collect())
+                .unwrap_or_default();
             let audio_labels: Vec<String> = item
                 .metadata
                 .as_ref()
@@ -174,6 +179,7 @@ impl ConverterAppView {
                 preview.set_sequence_media(seq_mf_url, is_img_seq.then_some(seq_fps), seq_audio);
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
                 preview.set_audio_track_channels(audio_track_channels, cx);
+                preview.set_audio_track_layouts(audio_track_layouts);
                 preview.set_track_labels(audio_labels, sub_labels, cx);
                 preview.set_has_video(has_video, cx);
                 preview.set_loop_playback(loop_playback);

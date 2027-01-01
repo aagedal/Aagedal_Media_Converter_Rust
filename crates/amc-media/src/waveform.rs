@@ -121,7 +121,8 @@ pub fn extract_waveform_png_for_stream_scaled(
     } else {
         String::new()
     };
-    let scale_mode = if log_scale { "log" } else { "sqrt" };
+    // Swift's "linear" amplitude scale is linear (`WaveformAmplitudeScale.linear`), not sqrt.
+    let scale_mode = if log_scale { "log" } else { "lin" };
     let input_pad = match audio_stream_index {
         Some(idx) => format!("[0:a:{idx}]"),
         None => String::new(),
@@ -199,7 +200,8 @@ pub fn extract_waveform_png_for_stream_channels(
     } else {
         String::new()
     };
-    let scale_mode = if log_scale { "log" } else { "sqrt" };
+    // Swift's "linear" amplitude scale is linear (`WaveformAmplitudeScale.linear`), not sqrt.
+    let scale_mode = if log_scale { "log" } else { "lin" };
     let input_pad = match audio_stream_index {
         Some(idx) => format!("[0:a:{idx}]"),
         None => String::new(),

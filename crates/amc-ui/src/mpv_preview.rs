@@ -188,6 +188,81 @@ fn timeline_placeholder(text: &'static str, color: Hsla) -> Div {
         .child(text)
 }
 
+/// Waveform lane names from the FFmpeg channel layout (Swift
+/// `NativeWaveformRenderer.channelNames`).
+fn waveform_channel_names(count: usize, layout: Option<&str>) -> Vec<String> {
+    let known: &[&str] = match layout.map(str::to_ascii_lowercase).as_deref() {
+        Some("mono") => &["Mono"],
+        Some("stereo") => &["Left", "Right"],
+        Some("2.1") => &["Left", "Right", "LFE"],
+        Some("3.0") => &["Left", "Right", "Center"],
+        Some("3.0(back)") => &["Left", "Right", "Back Center"],
+        Some("3.1") => &["Left", "Right", "Center", "LFE"],
+        Some("4.0") => &["Left", "Right", "Center", "Back Center"],
+        Some("quad") => &["Left", "Right", "Back Left", "Back Right"],
+        Some("quad(side)") => &["Left", "Right", "Side Left", "Side Right"],
+        Some("5.0") => &["Left", "Right", "Center", "Back Left", "Back Right"],
+        Some("5.0(side)") => &["Left", "Right", "Center", "Side Left", "Side Right"],
+        Some("5.1") => &["Left", "Right", "Center", "LFE", "Back Left", "Back Right"],
+        Some("5.1(side)") => &["Left", "Right", "Center", "LFE", "Side Left", "Side Right"],
+        Some("6.1") => &["Left", "Right", "Center", "LFE", "Back Center", "Side Left", "Side Right"],
+        Some("7.1") => &[
+            "Left", "Right", "Center", "LFE", "Back Left", "Back Right", "Side Left", "Side Right",
+        ],
+        Some("7.1(wide)") => &[
+            "Left",
+            "Right",
+            "Center",
+            "LFE",
+            "Back Left",
+            "Back Right",
+            "Front Left of Center",
+            "Front Right of Center",
+        ],
+        _ => &[],
+    };
+    if known.len() == count {
+        return known.iter().map(|name| (*name).to_string()).collect();
+    }
+    match count {
+        1 => vec!["Mono".to_string()],
+        2 => vec!["Left".to_string(), "Right".to_string()],
+        _ => (1..=count).map(|n| format!("Channel {n}")).collect(),
+    }
+}
+
+/// Clipping `(start, end)` seconds per waveform lane.
+type LaneClipRuns = Vec<Vec<(f64, f64)>>;
+
+/// Time ranges per channel where the meter track's peak, raised by `gain_db`, reaches full
+/// scale (Swift marks `peak × gain ≥ 1` with yellow caps). Runs closer than `merge_gap`
+/// seconds join, so dense clipping stays a handful of marks.
+fn clipping_runs(
+    meter: &AudioMeterTrack,
+    channels: usize,
+    gain_db: f64,
+    merge_gap: f64,
+) -> LaneClipRuns {
+    let bucket = f64::from(meter.bucket_ms.max(1)) / 1000.0;
+    (0..channels.min(MAX_METER_CHANNELS))
+        .map(|ch| {
+            let mut runs: Vec<(f64, f64)> = Vec::new();
+            for sample in &meter.samples {
+                if f64::from(sample.peak_db(ch)) + gain_db < -0.001 {
+                    continue;
+                }
+                let start = sample.timestamp_secs;
+                let end = start + bucket;
+                match runs.last_mut() {
+                    Some(last) if start - last.1 <= merge_gap + 1e-9 => last.1 = end,
+                    _ => runs.push((start, end)),
+                }
+            }
+            runs
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TimelineDragMode {
     None,
@@ -805,6 +880,10 @@ pub struct MpvPreviewView {
     audio_track_count: usize,
     audio_track_labels: Vec<String>,
     audio_track_channels: Vec<u32>,
+    /// FFmpeg channel layout per audio stream, for waveform lane names.
+    audio_track_layouts: Vec<Option<String>>,
+    /// Clipping runs per waveform lane, keyed by (meter generation, buckets, gain bits).
+    waveform_clip_cache: Option<((u64, usize, u64), Rc<LaneClipRuns>)>,
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
     subtitle_track_labels: Vec<String>,
@@ -962,6 +1041,8 @@ impl MpvPreviewView {
             audio_track_count: 0,
             audio_track_labels: Vec::new(),
             audio_track_channels: Vec::new(),
+            audio_track_layouts: Vec::new(),
+            waveform_clip_cache: None,
             selected_audio_track: None,
             subtitle_track_count: 0,
             subtitle_track_labels: Vec::new(),
@@ -1414,6 +1495,40 @@ impl MpvPreviewView {
     pub fn set_audio_track_channels(&mut self, channels: Vec<u32>, cx: &mut Context<Self>) {
         self.audio_track_channels = channels;
         cx.notify();
+    }
+
+    pub fn set_audio_track_layouts(&mut self, layouts: Vec<Option<String>>) {
+        self.audio_track_layouts = layouts;
+    }
+
+    /// Names for the waveform lanes of the active audio stream.
+    fn waveform_lane_names(&self, channels: u32) -> Vec<String> {
+        let stream = self
+            .selected_audio_track
+            .and_then(|n| n.checked_sub(1))
+            .unwrap_or(0);
+        let layout = self.audio_track_layouts.get(stream).and_then(|l| l.as_deref());
+        waveform_channel_names(channels as usize, layout)
+    }
+
+    /// Where the gained audio would clip, per waveform lane, while the volume line sets the
+    /// export volume (Swift `marksWaveformClipping`). Cached across playback redraws.
+    fn waveform_clip_runs(&mut self, channels: u32) -> Rc<LaneClipRuns> {
+        let line = self.volume_line();
+        let (Some(meter), true) = (self.audio_meter.as_ref(), line.applies_to_export) else {
+            return Rc::default();
+        };
+        let gain_db = 20.0 * f64::from(self.waveform_gain_scale()).log10();
+        let key = (self.audio_asset_generation, meter.samples.len(), gain_db.to_bits());
+        if let Some((cached_key, runs)) = &self.waveform_clip_cache
+            && *cached_key == key
+        {
+            return runs.clone();
+        }
+        let merge_gap = self.state.duration.max(0.0) / 1000.0;
+        let runs = Rc::new(clipping_runs(meter, channels as usize, gain_db, merge_gap));
+        self.waveform_clip_cache = Some((key, runs.clone()));
+        runs
     }
 
     pub fn set_display_aspect_ratio(&mut self, dar: Option<f64>, cx: &mut Context<Self>) {
@@ -2266,6 +2381,8 @@ impl MpvPreviewView {
         self.audio_track_count = 0;
         self.audio_track_labels.clear();
         self.audio_track_channels.clear();
+        self.audio_track_layouts.clear();
+        self.waveform_clip_cache = None;
         self.subtitle_track_count = 0;
         self.subtitle_track_labels.clear();
         self.selected_audio_track = None;
@@ -3311,6 +3428,15 @@ impl Render for MpvPreviewView {
         } else {
             408.0_f32
         } - (timeline_h - TIMELINE_LEGACY_H).max(0.0);
+        // One lane per channel in the waveform image, labelled like Swift, with yellow caps
+        // where an export volume would clip.
+        let (wave_lane_names, wave_clip_runs) = match self.active_audio_stream_and_channels() {
+            Some((_, channels)) if waveform_h > 0.0 && self.waveform.is_some() => (
+                self.waveform_lane_names(channels),
+                self.waveform_clip_runs(channels),
+            ),
+            _ => (Vec::new(), Rc::default()),
+        };
         let viewport_w = (viewport_h * (16.0 / 9.0)).round();
         let recorded_vp = self.viewport_bounds.get();
         let actual_vp_w = f32::from(recorded_vp.size.width);
@@ -4421,6 +4547,48 @@ impl Render for MpvPreviewView {
                                                         .opacity(0.95)
                                                         .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
                                                 )
+                                                .children({
+                                                    let lanes = wave_lane_names.len().max(1) as f32;
+                                                    let mono = theme_mono.clone();
+                                                    wave_lane_names.iter().enumerate().map(move |(lane, name)| {
+                                                        // Clear of the 10 px In handle at the left edge.
+                                                        div()
+                                                            .absolute()
+                                                            .left(px(14.0))
+                                                            .top(relative(lane as f32 / lanes))
+                                                            .mt(px(2.0))
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .font_family(mono.clone())
+                                                            .text_color(rgb(0x808080))
+                                                            .child(name.clone())
+                                                    }).collect::<Vec<_>>()
+                                                })
+                                                .children({
+                                                    let lanes = wave_lane_names.len().max(1) as f32;
+                                                    let dur = self.state.duration.max(0.001);
+                                                    let mut caps = Vec::new();
+                                                    for (lane, runs) in wave_clip_runs.iter().enumerate() {
+                                                        let lane_top = lane as f32 / lanes;
+                                                        let lane_bottom = (lane + 1) as f32 / lanes;
+                                                        for &(start, end) in runs {
+                                                            let left = (start / dur).clamp(0.0, 1.0) as f32;
+                                                            let width = ((end - start) / dur).clamp(0.0, 1.0) as f32;
+                                                            let cap = || {
+                                                                div()
+                                                                    .absolute()
+                                                                    .left(relative(left))
+                                                                    .w(relative(width))
+                                                                    .min_w(px(1.0))
+                                                                    .h(px(2.0))
+                                                                    .bg(rgb(0xffd91a))
+                                                            };
+                                                            caps.push(cap().top(relative(lane_top)));
+                                                            caps.push(cap().top(relative(lane_bottom)).mt(px(-2.0)));
+                                                        }
+                                                    }
+                                                    caps
+                                                })
                                                 // Volume line (Swift `VolumeLineLayer`): solid while it sets the export
                                                 // volume, dashed while it only enlarges the waveform, dimmed while
                                                 // loudness normalization applies. Drag in 0.5 dB steps; double-click
@@ -6010,6 +6178,65 @@ mod tests {
         assert_eq!(timeline_sections(false, Filmstrip, false), (0.0, 138.0));
         // Compact mode (and the open crop panel) is only the scrub bar.
         assert_eq!(timeline_sections(true, Both, true), (0.0, 0.0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn waveform_lanes_use_swift_channel_names() {
+        assert_eq!(waveform_channel_names(1, Some("mono")), vec!["Mono"]);
+        assert_eq!(waveform_channel_names(2, Some("Stereo")), vec!["Left", "Right"]);
+        assert_eq!(
+            waveform_channel_names(6, Some("5.1(side)")),
+            vec!["Left", "Right", "Center", "LFE", "Side Left", "Side Right"]
+        );
+        // Unknown layouts, or a layout that disagrees with the channel count, fall back.
+        assert_eq!(waveform_channel_names(2, None), vec!["Left", "Right"]);
+        assert_eq!(waveform_channel_names(1, Some("stereo")), vec!["Mono"]);
+        assert_eq!(
+            waveform_channel_names(3, Some("weird")),
+            vec!["Channel 1", "Channel 2", "Channel 3"]
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn clipping_runs_mark_peaks_that_reach_full_scale_after_gain() {
+        let peaks = [-20.0_f32, -5.0, -5.5, -30.0, -5.0, -2.0];
+        let samples = peaks
+            .iter()
+            .enumerate()
+            .map(|(idx, &peak)| {
+                let mut sample = AudioMeterSample {
+                    timestamp_secs: idx as f64 * 0.05,
+                    channels: 2,
+                    ..AudioMeterSample::default()
+                };
+                sample.channel_peak_db[0] = peak;
+                sample
+            })
+            .collect();
+        let meter = AudioMeterTrack {
+            bucket_ms: 50,
+            channels: 2,
+            samples,
+        };
+        let close = |runs: &[(f64, f64)], expected: &[(f64, f64)]| {
+            runs.len() == expected.len()
+                && runs
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9)
+        };
+        // +5 dB clips the -5 dB buckets (and louder); the quiet right channel never clips.
+        let runs = clipping_runs(&meter, 2, 5.0, 0.0);
+        assert!(close(&runs[0], &[(0.05, 0.10), (0.20, 0.30)]), "{runs:?}");
+        assert!(runs[1].is_empty());
+        // +6 dB also clips the -5.5 dB bucket, joining the first run.
+        let runs = clipping_runs(&meter, 2, 6.0, 0.0);
+        assert!(close(&runs[0], &[(0.05, 0.15), (0.20, 0.30)]), "{runs:?}");
+        // A merge gap joins runs separated by a short quiet stretch.
+        let runs = clipping_runs(&meter, 2, 5.0, 0.1);
+        assert!(close(&runs[0], &[(0.05, 0.30)]), "{runs:?}");
+        // No gain: nothing here reaches full scale.
+        assert!(clipping_runs(&meter, 2, 0.0, 0.0)[0].is_empty());
     }
 
     #[::core::prelude::v1::test]
