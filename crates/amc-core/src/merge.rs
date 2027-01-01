@@ -1240,6 +1240,45 @@ impl StitchingTimeline {
         changed
     }
 
+    /// The clip's frame rate for snapping trims, when known and plausible (1–1000 fps).
+    pub fn clip_frame_rate(clip: &MergeClip) -> Option<f64> {
+        clip.fps.filter(|r| r.is_finite() && (1.0..=1000.0).contains(r))
+    }
+
+    /// Moves one trim edge of `clip` to `value` (source seconds), as Swift's
+    /// `StitchingTimeline.trim` does for clip-edge drags: the value snaps to the nearest
+    /// whole frame and stays at least one frame (and the editor's 0.05 s floor) away from
+    /// the other edge. Dragging past either end of the source clears that trim. Returns
+    /// whether the trim changed; clips with an unknown duration can't be trimmed.
+    pub fn trim_edge(clip: &mut MergeClip, start: bool, value: f64) -> bool {
+        let Some(duration) = clip.source_duration.filter(|d| d.is_finite() && *d > 0.0) else {
+            return false;
+        };
+        if !value.is_finite() {
+            return false;
+        }
+        let rate = Self::clip_frame_rate(clip);
+        let gap = rate.map_or(0.1, |r| 1.0 / r).max(0.05).min(duration);
+        let snapped = rate.map_or(value, |r| (value * r).round() / r);
+        let before = clip.trim.clone();
+        if start {
+            let end = clip.trim.end.unwrap_or(duration).min(duration);
+            let latest = rate.map_or(end - gap, |r| ((end - gap) * r + 1e-6).floor() / r);
+            let v = snapped.min(latest).max(0.0);
+            clip.trim.start = (v > 0.0).then_some(v);
+        } else {
+            let begin = clip.trim_start();
+            let earliest = rate.map_or(begin + gap, |r| ((begin + gap) * r - 1e-6).ceil() / r);
+            let v = if value >= duration {
+                duration
+            } else {
+                snapped.max(earliest).min(duration)
+            };
+            clip.trim.end = (v < duration).then_some(v);
+        }
+        clip.trim != before
+    }
+
     pub fn reset_trim(clips: &mut [MergeClip], clip_id: QueueItemId) -> bool {
         let Some(clip) = clips.iter_mut().find(|c| c.id == clip_id) else {
             return false;
@@ -2258,6 +2297,46 @@ mod tests {
             start_timecode: None,
             pixel_aspect_ratio: None,
         }
+    }
+
+    #[test]
+    fn trim_edge_snaps_to_frames_and_keeps_a_minimum_clip() {
+        let mut clip = sample_clip("a.mp4", 10.0);
+        // 25 fps: 1.013 s snaps to frame 25 (1.0 s); 1.03 s to frame 26 (1.04 s).
+        assert!(StitchingTimeline::trim_edge(&mut clip, true, 1.013));
+        assert_eq!(clip.trim.start, Some(1.0));
+        assert!(StitchingTimeline::trim_edge(&mut clip, true, 1.03));
+        assert!((clip.trim.start.unwrap() - 1.04).abs() < 1e-9);
+        assert!(!StitchingTimeline::trim_edge(&mut clip, true, 1.035));
+
+        assert!(StitchingTimeline::trim_edge(&mut clip, false, 4.0));
+        assert_eq!(clip.trim.end, Some(4.0));
+        // The in-point can't pass the out-point: it stops 0.05 s (two frames) before it.
+        StitchingTimeline::trim_edge(&mut clip, true, 9.0);
+        assert!((clip.trim.start.unwrap() - 3.92).abs() < 1e-9);
+        // And the out-point stops the same distance after the in-point.
+        StitchingTimeline::trim_edge(&mut clip, false, 0.0);
+        assert!((clip.trim.end.unwrap() - 4.0).abs() < 1e-9);
+
+        // Dragging past either end clears that trim.
+        assert!(StitchingTimeline::trim_edge(&mut clip, false, 12.0));
+        assert_eq!(clip.trim.end, None);
+        assert!(StitchingTimeline::trim_edge(&mut clip, true, -3.0));
+        assert_eq!(clip.trim.start, None);
+    }
+
+    #[test]
+    fn trim_edge_needs_a_duration_and_tolerates_unknown_frame_rates() {
+        let mut clip = sample_clip("a.mp4", 10.0);
+        clip.fps = None;
+        assert!(StitchingTimeline::trim_edge(&mut clip, true, 1.013));
+        assert_eq!(clip.trim.start, Some(1.013));
+        StitchingTimeline::trim_edge(&mut clip, false, 0.0);
+        assert!((clip.trim.end.unwrap() - 1.113).abs() < 1e-9);
+
+        clip.source_duration = None;
+        assert!(!StitchingTimeline::trim_edge(&mut clip, true, 0.5));
+        assert!(!StitchingTimeline::trim_edge(&mut clip, true, f64::NAN));
     }
 
     fn done_group(concat: bool) -> crate::group::EncodingGroup {

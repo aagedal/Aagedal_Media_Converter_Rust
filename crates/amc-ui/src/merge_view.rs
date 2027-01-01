@@ -95,6 +95,19 @@ impl GroupBaseline {
 /// Answers whether the group open in the editor is encoding.
 pub type GroupLockProbe = Rc<dyn Fn(&App) -> bool>;
 
+/// A clip-edge trim drag in progress; the whole drag is one undo step.
+struct TrimDrag {
+    clip_id: QueueItemId,
+    start: bool,
+    /// The dragged edge's source time when the drag began.
+    origin_value: f64,
+    origin_x: Pixels,
+    /// Timeline scale at the start, kept fixed so the clip doesn't rescale under the mouse.
+    secs_per_px: f64,
+    before_clips: Vec<MergeClip>,
+    before_markers: Vec<TimelineMarker>,
+}
+
 #[derive(Clone)]
 struct DraggedTimelineClip {
     index: usize,
@@ -276,6 +289,7 @@ pub struct MergeView {
     pending_load: Option<PendingLoad>,
     /// Set when the prompt saves and then continues, so the app stays on the editor.
     save_continues: bool,
+    trim_drag: Option<TrimDrag>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -400,6 +414,7 @@ impl MergeView {
             leave_prompt: None,
             pending_load: None,
             save_continues: false,
+            trim_drag: None,
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -532,6 +547,7 @@ impl MergeView {
         self.group_baseline = None;
         self.leave_prompt = None;
         self.pending_load = None;
+        self.trim_drag = None;
         self.history.clear();
         self.markers.clear();
         self.range_in = None;
@@ -1338,6 +1354,117 @@ impl MergeView {
         }
     }
 
+    fn begin_trim_drag(&mut self, clip_id: QueueItemId, start: bool, x: Pixels, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let Some(clip) = self.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        if clip.source_duration.is_none() {
+            self.notice = Some("This clip's duration is still loading; trim it when it's ready.".into());
+            cx.notify();
+            return;
+        }
+        let origin_value = if start { clip.trim_start() } else { clip.trim_end() };
+        let width = f64::from(f32::from(self.timeline_bounds.get().size.width)).max(1.0);
+        let total = StitchingTimeline::total_duration(&self.clips).max(0.01);
+        self.pause_playback(cx);
+        self.selected_clip_ids.clear();
+        self.selected_clip_id = Some(clip_id);
+        self.trim_drag = Some(TrimDrag {
+            clip_id,
+            start,
+            origin_value,
+            origin_x: x,
+            secs_per_px: total / width,
+            before_clips: self.clips.clone(),
+            before_markers: self.markers.clone(),
+        });
+        cx.notify();
+    }
+
+    fn update_trim_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = &self.trim_drag else {
+            return;
+        };
+        let value = drag.origin_value + f64::from(f32::from(x - drag.origin_x)) * drag.secs_per_px;
+        let (clip_id, start) = (drag.clip_id, drag.start);
+        let Some(idx) = self.clips.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        if !StitchingTimeline::trim_edge(&mut self.clips[idx], start, value) {
+            return;
+        }
+        // Re-anchor markers from the pre-drag set so trimming back restores them.
+        if let Some(drag) = &self.trim_drag {
+            self.markers = drag.before_markers.clone();
+        }
+        self.resync_markers_to_clips();
+        // Show the frame at the dragged edge (the last kept frame for an out-point).
+        let clip = &self.clips[idx];
+        let offset = StitchingTimeline::clip_offset(&self.clips, idx);
+        let frame = StitchingTimeline::clip_frame_rate(clip).map_or(0.01, |r| 1.0 / r);
+        let seq = if start {
+            offset
+        } else {
+            (offset + clip.effective_duration() - frame).max(offset)
+        };
+        self.seek_sequence(seq, false, cx);
+    }
+
+    fn finish_trim_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.trim_drag.take() else {
+            return;
+        };
+        if self.clips != drag.before_clips || self.markers != drag.before_markers {
+            self.history
+                .push_snapshot_with_markers(&drag.before_clips, &drag.before_markers);
+        }
+        cx.notify();
+    }
+
+    /// A grip on a clip's left or right edge that trims it by dragging.
+    fn trim_handle(clip_id: QueueItemId, start: bool, active: bool, cx: &Context<Self>) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(format!(
+                "tl-trim-{}-{clip_id}",
+                if start { "in" } else { "out" }
+            )))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .when(start, |el| el.left_0())
+            .when(!start, |el| el.right_0())
+            .w(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_ew_resize()
+            .when(active, |el| el.bg(rgba(0xffffff33)))
+            .hover(|s| s.bg(rgba(0xffffff26)))
+            .child(
+                div()
+                    .w(px(2.0))
+                    .h(px(22.0))
+                    .rounded(px(1.0))
+                    .bg(rgba(0xffffffcc)),
+            )
+            .tooltip(design::tooltip(if start {
+                "Drag to trim the start"
+            } else {
+                "Drag to trim the end"
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window, cx);
+                    this.begin_trim_drag(clip_id, start, ev.position.x, cx);
+                }),
+            )
+    }
+
     fn reset_selected_trim(&mut self, cx: &mut Context<Self>) {
         if self.reject_locked_edit(cx) {
             return;
@@ -1401,7 +1528,7 @@ impl MergeView {
     }
 
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
-        if self.reject_locked_edit(cx) {
+        if self.trim_drag.is_some() || self.reject_locked_edit(cx) {
             return;
         }
         if self.history.undo_with_markers(&mut self.clips, &mut self.markers) {
@@ -1418,7 +1545,7 @@ impl MergeView {
     }
 
     fn redo_edit(&mut self, cx: &mut Context<Self>) {
-        if self.reject_locked_edit(cx) {
+        if self.trim_drag.is_some() || self.reject_locked_edit(cx) {
             return;
         }
         if self.history.redo_with_markers(&mut self.clips, &mut self.markers) {
@@ -2430,12 +2557,26 @@ impl Render for MergeView {
             });
         let bounds_cell = self.timeline_bounds.clone();
         let bounds_for_click = self.timeline_bounds.clone();
+        let can_trim_edges = !self.edits_locked();
         let timeline_min_width = (760.0 * self.timeline_zoom).max(760.0);
 
         div()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            // Clip-edge trim drags follow the mouse anywhere on the page.
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.trim_drag.is_none() {
+                    return;
+                }
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    this.update_trim_drag(ev.position.x, cx);
+                } else {
+                    this.finish_trim_drag(cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_trim_drag(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_trim_drag(cx)))
             .flex()
             .flex_col()
             .bg(design::surface::CANVAS)
@@ -3175,7 +3316,7 @@ impl Render for MergeView {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme_muted)
-                                                    .child("TIMELINE  (Click to scrub · Drag to reorder · Space/B/I/O/[/]/Del/M)"),
+                                                    .child("TIMELINE  (Click to scrub · Drag to reorder · Drag edges to trim · Space/B/I/O/[/]/Del/M)"),
                                             )
                                             .child(
                                                 div()
@@ -3781,6 +3922,25 @@ impl Render for MergeView {
                                                                             }),
                                                                     ),
                                                             )
+                                                            .when(can_trim_edges, |el| {
+                                                                let dragging = self
+                                                                    .trim_drag
+                                                                    .as_ref()
+                                                                    .filter(|d| d.clip_id == clip.id)
+                                                                    .map(|d| d.start);
+                                                                el.child(Self::trim_handle(
+                                                                    clip.id,
+                                                                    true,
+                                                                    dragging == Some(true),
+                                                                    cx,
+                                                                ))
+                                                                .child(Self::trim_handle(
+                                                                    clip.id,
+                                                                    false,
+                                                                    dragging == Some(false),
+                                                                    cx,
+                                                                ))
+                                                            })
                                                     }))
                                                     // Selected Range Overlay ([ .. ]) for Range Deletion / Loop
                                                     .when_some(active_range, |el, (r_start, r_end)| {
