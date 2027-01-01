@@ -13,7 +13,7 @@ use amc_core::{
     WaveformAmplitudeScale, WaveformEnvelope, analyze_conformance,
     check_stream_copy_compatibility, format_duration, format_timecode,
 };
-use amc_core::merge::{AudioMeterGroup, StreamCopyEdit};
+use amc_core::merge::{AudioMeterGroup, LoadedClipTrims, StreamCopyEdit};
 use amc_media::{
     CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
     extract_audio_meter_track_for_stream, extract_audio_meter_track_with_channels,
@@ -46,7 +46,7 @@ pub enum MergeEvent {
         master_name: String,
         /// The group's clips and trims as the editor last loaded or saved them, so the save
         /// can keep queue changes made since (see `reconcile_timeline_save_with_group`).
-        loaded_trims: Vec<(QueueItemId, TrimPlan)>,
+        loaded_trims: Vec<(QueueItemId, LoadedClipTrims)>,
     },
     Completed {
         output_path: PathBuf,
@@ -455,6 +455,9 @@ pub struct MergeView {
     merges_clips: bool,
     /// Group state at load or last save; edits since then are unsaved.
     group_baseline: Option<GroupBaseline>,
+    /// The queue's trims for the group's clips at load or last save. Stream Copy aligns
+    /// the baseline's trims to keyframes, so it can't tell a queue trim edit on its own.
+    group_queue_trims: HashMap<QueueItemId, TrimPlan>,
     /// Save / Discard / Cancel prompt shown when leaving with unsaved group edits.
     leave_prompt: Option<LeaveIntent>,
     /// The load behind `LeaveIntent::Replace`, run once the prompt is answered.
@@ -600,6 +603,7 @@ impl MergeView {
             group_locked: false,
             merges_clips: true,
             group_baseline: None,
+            group_queue_trims: HashMap::new(),
             leave_prompt: None,
             pending_load: None,
             save_continues: false,
@@ -835,6 +839,7 @@ impl MergeView {
         self.group_locked = false;
         self.merges_clips = true;
         self.group_baseline = None;
+        self.group_queue_trims.clear();
         self.leave_prompt = None;
         self.pending_load = None;
         self.trim_drag = None;
@@ -1418,9 +1423,11 @@ impl MergeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let queue_trims = clips.iter().map(|c| (c.id, c.trim.clone())).collect();
         self.load_clips(clips, group_name, preset, preferred_mode, window, cx);
         self.markers = markers;
         self.editing_group_id = Some(group_id);
+        self.group_queue_trims = queue_trims;
         self.mark_group_saved(cx);
     }
 
@@ -1432,6 +1439,8 @@ impl MergeView {
         markers: Vec<TimelineMarker>,
         cx: &mut Context<Self>,
     ) {
+        // The queue now holds exactly these trims, before any keyframe alignment below.
+        self.group_queue_trims = clips.iter().map(|c| (c.id, c.trim.clone())).collect();
         if clips != self.clips || markers != self.markers {
             self.pause_playback(cx);
             self.trim_drag = None;
@@ -1439,6 +1448,9 @@ impl MergeView {
             self.range_out = None;
             self.clips = clips;
             self.markers = markers;
+            // Undo steps describe the timeline before the queue's changes; restoring one
+            // could bring back a clip the queue took out of the group.
+            self.history.clear();
             let ids: HashSet<QueueItemId> = self.clips.iter().map(|c| c.id).collect();
             self.selected_clip_ids.retain(|id| ids.contains(id));
             if self.selected_clip_id.is_some_and(|id| !ids.contains(&id)) {
@@ -1450,6 +1462,11 @@ impl MergeView {
             self.seek_sequence(self.playhead, false, cx);
         }
         self.mark_group_saved(cx);
+        // Trims taken from the queue are unaligned; Stream Copy cuts at keyframes, so show
+        // them aligned (the baseline is aligned with them, so this isn't an edit).
+        if self.align_stream_copy_trims(None) {
+            self.seek_sequence(self.playhead, false, cx);
+        }
     }
 
     /// Records the current timeline as the group's saved state.
@@ -1524,7 +1541,15 @@ impl MergeView {
         let loaded_trims = self
             .group_baseline
             .as_ref()
-            .map(|b| b.clips.iter().map(|c| (c.id, c.trim.clone())).collect())
+            .map(|b| {
+                b.clips
+                    .iter()
+                    .map(|c| {
+                        let queue = self.group_queue_trims.get(&c.id).unwrap_or(&c.trim).clone();
+                        (c.id, LoadedClipTrims { editor: c.trim.clone(), queue })
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         cx.emit(MergeEvent::SaveGroupEdits {
             group_id,
@@ -1663,6 +1688,7 @@ impl MergeView {
         if let Some(base) = self.group_baseline.as_mut() {
             base.forget_clip(clip_id);
         }
+        self.group_queue_trims.remove(&clip_id);
         self.group_output_names.per_clip.remove(&clip_id);
         self.selected_clip_ids.remove(&clip_id);
         // Undo steps still hold the clip; restoring one would bring it back into the group.

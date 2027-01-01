@@ -666,7 +666,7 @@ impl ConverterAppView {
                     }
                     // The editor's copy may predate queue changes (files added to the group,
                     // clips dragged out of it) made while it was left open.
-                    let loaded: HashMap<QueueItemId, TrimPlan> =
+                    let loaded: HashMap<QueueItemId, amc_core::merge::LoadedClipTrims> =
                         loaded_trims.iter().cloned().collect();
                     let (clips, markers) = amc_core::merge::reconcile_timeline_save_with_group(
                         group, clips, markers, &loaded, &taken_ids,
