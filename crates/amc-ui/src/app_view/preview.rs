@@ -875,7 +875,19 @@ impl ConverterAppView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted)
-                                                    .child("J/K/L: scrub  |  I/O: trim  |  C: crop  |  S: snap"),
+                                                    .child({
+                                                        let keys = &self.settings.shortcuts;
+                                                        let k = |cmd: ShortcutCommand| {
+                                                            keys.binding_for(cmd).display_label()
+                                                        };
+                                                        format!(
+                                                            "J/K/L: scrub  |  {}/{}: trim  |  {}: crop  |  {}: still",
+                                                            k(ShortcutCommand::PreviewSetIn),
+                                                            k(ShortcutCommand::PreviewSetOut),
+                                                            k(ShortcutCommand::PreviewToggleCropMode),
+                                                            k(ShortcutCommand::PreviewScreenshot),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     .child(

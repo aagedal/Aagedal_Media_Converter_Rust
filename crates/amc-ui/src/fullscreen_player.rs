@@ -1613,18 +1613,58 @@ impl FullscreenPlayerView {
             return;
         }
 
-        if let Some(cmd) = self.shortcuts.resolve(
-            ShortcutScope::Fullscreen,
-            &event.keystroke.key,
-            primary,
-            alt,
-            shift,
-        ) {
+        let key = event.keystroke.key.as_str();
+        let resolved = self
+            .shortcuts
+            .resolve(ShortcutScope::Fullscreen, key, primary, alt, shift);
+        // Rust additions kept from earlier releases: Shift+←/→ step 10 frames and Shift+K snaps
+        // the trim range to keyframes. They run before the bare-key fallback would claim them.
+        if resolved.is_none() && shift && !primary && !alt {
+            let nk = amc_core::normalize_key(key);
+            let handled = match nk.as_str() {
+                "left" => {
+                    let step = 10.0 / self.source_fps.max(1.0);
+                    self.seek_absolute((self.state.position - step).max(0.0), cx);
+                    true
+                }
+                "right" => {
+                    let step = 10.0 / self.source_fps.max(1.0);
+                    let dur = self.state.duration.max(0.0);
+                    self.seek_absolute((self.state.position + step).min(dur), cx);
+                    true
+                }
+                "k" => {
+                    self.snap_trim_to_keyframes(cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // Arrows, Space and J/K/L with modifiers that do nothing here run what the bare key runs
+        // (Swift `FullscreenPlayerView` key monitor).
+        let resolved = resolved.or_else(|| {
+            self.shortcuts
+                .resolve_bare_key_fallback(ShortcutScope::Fullscreen, key, primary, alt, shift)
+        });
+        if let Some(cmd) = resolved {
             match cmd {
                 ShortcutCommand::FullscreenExit => window.remove_window(),
                 ShortcutCommand::FullscreenPlayPause => self.toggle_pause(cx),
                 ShortcutCommand::FullscreenStepBack => self.step_frame(false, cx),
                 ShortcutCommand::FullscreenStepForward => self.step_frame(true, cx),
+                ShortcutCommand::FullscreenStepBack10 => {
+                    let step = 10.0 / self.source_fps.max(1.0);
+                    self.seek_absolute((self.state.position - step).max(0.0), cx);
+                }
+                ShortcutCommand::FullscreenStepForward10 => {
+                    let step = 10.0 / self.source_fps.max(1.0);
+                    let dur = self.state.duration.max(0.0);
+                    self.seek_absolute((self.state.position + step).min(dur), cx);
+                }
                 ShortcutCommand::FullscreenSetIn => self.set_trim_in(cx),
                 ShortcutCommand::FullscreenSetOut => self.set_trim_out(cx),
                 ShortcutCommand::FullscreenClearIn => self.clear_trim_in(cx),
@@ -1638,7 +1678,10 @@ impl FullscreenPlayerView {
                     self.seek_absolute(target, cx);
                 }
                 ShortcutCommand::FullscreenShuttleReverse => self.shuttle_jkl(-1, cx),
-                ShortcutCommand::FullscreenShuttlePause => self.shuttle_jkl(0, cx),
+                // K toggles play/pause like Swift's player (pauses a shuttle, resumes at 1×).
+                ShortcutCommand::FullscreenShuttlePause => {
+                    self.shuttle_jkl(if self.state.paused { 1 } else { 0 }, cx)
+                }
                 ShortcutCommand::FullscreenShuttleForward => self.shuttle_jkl(1, cx),
                 ShortcutCommand::FullscreenSlowReverse => self.set_slow_shuttle(true, cx),
                 ShortcutCommand::FullscreenSlowForward => self.set_slow_shuttle(false, cx),
@@ -1672,6 +1715,38 @@ impl FullscreenPlayerView {
                 ShortcutCommand::FullscreenVolumeUp => self.adjust_volume(10.0, cx),
                 ShortcutCommand::FullscreenVolumeDown => self.adjust_volume(-10.0, cx),
                 ShortcutCommand::FullscreenScreenshot => self.take_screenshot(cx),
+                ShortcutCommand::FullscreenPrevItem => self.step_playlist(-1, cx),
+                ShortcutCommand::FullscreenNextItem => self.step_playlist(1, cx),
+                ShortcutCommand::FullscreenToggleAutoNext => {
+                    self.auto_next = !self.auto_next;
+                    self.notice = Some(if self.auto_next {
+                        "Auto-Next: On".into()
+                    } else {
+                        "Auto-Next: Off".into()
+                    });
+                    self.sync_trim(cx);
+                }
+                ShortcutCommand::FullscreenToggleLoopQueue => {
+                    if !self.auto_next {
+                        let key = self
+                            .shortcuts
+                            .binding_for(ShortcutCommand::FullscreenToggleAutoNext)
+                            .display_label();
+                        self.notice = Some(format!("Enable Auto-Next [{key}] to Loop Queue"));
+                    } else {
+                        self.loop_queue = !self.loop_queue;
+                        self.notice = Some(if self.loop_queue {
+                            "Loop Queue: On".into()
+                        } else {
+                            "Loop Queue: Off".into()
+                        });
+                    }
+                    cx.notify();
+                }
+                ShortcutCommand::FullscreenToggleAudioMeter => {
+                    self.show_audio_meter = !self.show_audio_meter;
+                    cx.notify();
+                }
                 _ => return,
             }
             cx.stop_propagation();
@@ -1693,76 +1768,13 @@ impl FullscreenPlayerView {
             return;
         }
 
-        if primary && !alt && !shift {
-            match amc_core::normalize_key(&event.keystroke.key).as_str() {
-                "a" => {
-                    self.show_audio_meter = !self.show_audio_meter;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "b" => {
-                    self.step_playlist(-1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "n" => {
-                    self.step_playlist(1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "l" => {
-                    if !self.auto_next {
-                        self.notice = Some("Enable Auto-Next [A] to Loop Queue".into());
-                    } else {
-                        self.loop_queue = !self.loop_queue;
-                        self.notice = Some(if self.loop_queue {
-                            "Loop Queue: On".into()
-                        } else {
-                            "Loop Queue: Off".into()
-                        });
-                    }
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
         if primary || alt {
             return;
         }
-        let norm_key = amc_core::normalize_key(&event.keystroke.key);
+        let norm_key = amc_core::normalize_key(key);
         match norm_key.as_str() {
             "f" if !shift => {
                 window.toggle_fullscreen();
-            }
-            "a" if !shift => {
-                self.auto_next = !self.auto_next;
-                self.notice = Some(if self.auto_next {
-                    "Auto-Next: On".into()
-                } else {
-                    "Auto-Next: Off".into()
-                });
-                self.sync_trim(cx);
-            }
-            "up" if shift => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                let dur = self.state.duration.max(0.0);
-                self.seek_absolute((self.state.position + step).min(dur), cx);
-            }
-            "down" if shift => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                self.seek_absolute((self.state.position - step).max(0.0), cx);
-            }
-            "left" if shift => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                self.seek_absolute((self.state.position - step).max(0.0), cx);
-            }
-            "right" if shift => {
-                let step = 10.0 / self.source_fps.max(1.0);
-                let dur = self.state.duration.max(0.0);
-                self.seek_absolute((self.state.position + step).min(dur), cx);
             }
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
             "end" => {
@@ -1782,21 +1794,20 @@ impl FullscreenPlayerView {
                     self.seek_absolute(ts, cx);
                 }
             }
-            "k" if shift => {
-                if !self.keyframes.is_empty()
-                    && (self.trim.start.is_some() || self.trim.end.is_some())
-                {
-                    let dur_opt = (self.state.duration > 0.0).then_some(self.state.duration);
-                    let snapped = self.keyframes.snap_trim_lossless(&self.trim, dur_opt);
-                    self.trim = snapped;
-                    self.sync_trim(cx);
-                    self.notice = Some("Snapped trim range to nearest keyframes.".into());
-                    cx.notify();
-                }
-            }
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    fn snap_trim_to_keyframes(&mut self, cx: &mut Context<Self>) {
+        if !self.keyframes.is_empty() && (self.trim.start.is_some() || self.trim.end.is_some()) {
+            let dur_opt = (self.state.duration > 0.0).then_some(self.state.duration);
+            let snapped = self.keyframes.snap_trim_lossless(&self.trim, dur_opt);
+            self.trim = snapped;
+            self.sync_trim(cx);
+            self.notice = Some("Snapped trim range to nearest keyframes.".into());
+            cx.notify();
+        }
     }
 }
 
