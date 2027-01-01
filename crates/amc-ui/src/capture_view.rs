@@ -2,7 +2,7 @@ use crate::mpv_preview::png_bytes_to_render_image;
 use crate::design;
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
-    CaptureAudioCodec, CaptureAudioDevice, CaptureBackend, CaptureColorSpace, CaptureDisplay,
+    CaptureAspectLock, CaptureAudioCodec, CaptureAudioDevice, CaptureBackend, CaptureColorSpace, CaptureDisplay,
     CaptureFrameRate, CapturePreset, CaptureQuality, CaptureRegion, CaptureRequest,
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, default_capture_dir, format_bytes,
     format_duration, format_wall_clock_hhmm, format_wall_clock_with_day,
@@ -466,11 +466,18 @@ impl CaptureView {
         let h = self.region_h_input.read(cx).value().trim().parse::<u32>();
         match (x, y, w, h) {
             (Ok(x), Ok(y), Ok(width), Ok(height)) => {
-                let reg = CaptureRegion { x, y, width, height }.normalized();
+                let lock = self.settings.region_aspect_lock;
+                let reg = CaptureRegion { x, y, width, height }
+                    .normalized()
+                    .fitted_to_aspect(lock);
                 if reg.is_valid() {
                     self.settings.region_mode = true;
                     self.settings.region = Some(reg);
-                    self.notice = Some(format!("Manual region set: {}", reg.display()));
+                    self.notice = Some(if lock == CaptureAspectLock::Free {
+                        format!("Manual region set: {}", reg.display())
+                    } else {
+                        format!("Manual region set to {}: {}", lock.label(), reg.display())
+                    });
                     self.emit_settings(cx);
                     self.refresh_preview(cx);
                 } else {
@@ -583,12 +590,16 @@ impl CaptureView {
         self.is_picking_region = true;
         self.notice = Some("Drag on your desktop to select a capture region (Esc to cancel)…".into());
         let caps = self.caps.clone();
+        let lock = self.settings.region_aspect_lock;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { pick_region_interactive(&caps) })
+                .spawn(async move {
+                    pick_region_interactive(&caps, lock.ratio())
+                        .map(|region| region.fitted_to_aspect(lock))
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
@@ -625,11 +636,32 @@ impl CaptureView {
             y: y.max(0),
             width: clamped_w,
             height: clamped_h,
-        };
+        }
+        .fitted_to_aspect(self.settings.region_aspect_lock);
         self.settings.region_mode = true;
         self.settings.region = Some(region);
         self.emit_settings(cx);
         self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// Locks the region to an aspect ratio (Swift region overlay menu) and fits the current
+    /// region to it.
+    fn set_region_aspect_lock(&mut self, lock: CaptureAspectLock, cx: &mut Context<Self>) {
+        self.settings.region_aspect_lock = lock;
+        if let Some(region) = self.settings.region.filter(|_| self.settings.region_mode) {
+            let fitted = region.fitted_to_aspect(lock);
+            if fitted != region {
+                self.settings.region = Some(fitted);
+                self.notice = Some(format!(
+                    "Region fitted to {}: {}",
+                    lock.label(),
+                    fitted.display()
+                ));
+                self.refresh_preview(cx);
+            }
+        }
+        self.emit_settings(cx);
         cx.notify();
     }
 
@@ -1675,6 +1707,39 @@ impl Render for CaptureView {
                                             )
                                         },
                                     ),
+                            )
+                            // Region aspect-ratio lock (Swift region overlay aspect-ratio menu)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Aspect Lock:"),
+                                    )
+                                    .children(CaptureAspectLock::ALL.iter().copied().map(|lock| {
+                                        let active = self.settings.region_aspect_lock == lock;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "creg-aspect-{lock:?}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(lock.label())
+                                        .tooltip(if lock == CaptureAspectLock::Free {
+                                            "Select regions of any shape"
+                                        } else {
+                                            "Lock the region to this aspect ratio (selection, presets and manual region)"
+                                        });
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_region_aspect_lock(lock, cx);
+                                        }))
+                                    })),
                             )
                             // Manual Region Coordinates (X / Y / W / H — works on macOS, X11, and Wayland)
                             .child(

@@ -782,12 +782,22 @@ fn parse_avfoundation_device_line(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Launches the interactive Wayland crosshair region picker (`slurp`).
-pub fn pick_region_interactive(caps: &CaptureCapabilities) -> Result<CaptureRegion, CaptureError> {
+/// Lets the user drag out a region with `slurp`; `aspect` (width, height) forces the
+/// selection to that aspect ratio (`slurp -a w:h`).
+pub fn pick_region_interactive(
+    caps: &CaptureCapabilities,
+    aspect: Option<(u32, u32)>,
+) -> Result<CaptureRegion, CaptureError> {
     let slurp = caps
         .slurp
         .as_deref()
         .ok_or(CaptureError::RegionPickerUnavailable)?;
-    let out = Command::new(slurp).args(["-f", "%x %y %w %h"]).output()?;
+    let mut cmd = Command::new(slurp);
+    cmd.args(["-f", "%x %y %w %h"]);
+    if let Some((w, h)) = aspect {
+        cmd.arg("-a").arg(format!("{w}:{h}"));
+    }
+    let out = cmd.output()?;
     if !out.status.success() {
         return Err(CaptureError::Cancelled);
     }

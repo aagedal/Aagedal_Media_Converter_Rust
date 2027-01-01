@@ -340,6 +340,83 @@ impl CaptureRegion {
     pub fn display(&self) -> String {
         format!("{}×{} at ({}, {})", self.width, self.height, self.x, self.y)
     }
+
+    /// The largest region with `lock`'s aspect ratio inside this one, centred in it, with
+    /// even dimensions. Unchanged for [`CaptureAspectLock::Free`].
+    pub fn fitted_to_aspect(&self, lock: CaptureAspectLock) -> Self {
+        let Some((rw, rh)) = lock.ratio() else {
+            return *self;
+        };
+        let (w, h) = (u64::from(self.width), u64::from(self.height));
+        let (rw, rh) = (u64::from(rw), u64::from(rh));
+        let (fit_w, fit_h) = if w * rh > h * rw {
+            (h * rw / rh, h)
+        } else {
+            (w, w * rh / rw)
+        };
+        let fit_w = (fit_w as u32 & !1).max(16);
+        let fit_h = (fit_h as u32 & !1).max(16);
+        Self {
+            x: self.x + (self.width.saturating_sub(fit_w) / 2) as i32,
+            y: self.y + (self.height.saturating_sub(fit_h) / 2) as i32,
+            width: fit_w,
+            height: fit_h,
+        }
+    }
+}
+
+/// Aspect ratio the capture region is locked to (Swift region overlay aspect-ratio menu).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureAspectLock {
+    #[default]
+    Free,
+    Ratio16x9,
+    Ratio9x16,
+    Ratio1x1,
+    Ratio3x2,
+    Ratio2x3,
+    Ratio4x3,
+    Ratio3x4,
+}
+
+impl CaptureAspectLock {
+    pub const ALL: [Self; 8] = [
+        Self::Free,
+        Self::Ratio16x9,
+        Self::Ratio9x16,
+        Self::Ratio1x1,
+        Self::Ratio3x2,
+        Self::Ratio2x3,
+        Self::Ratio4x3,
+        Self::Ratio3x4,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio9x16 => "9:16",
+            Self::Ratio1x1 => "1:1",
+            Self::Ratio3x2 => "3:2",
+            Self::Ratio2x3 => "2:3",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio3x4 => "3:4",
+        }
+    }
+
+    /// Width and height parts of the ratio; `None` when free.
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Free => None,
+            Self::Ratio16x9 => Some((16, 9)),
+            Self::Ratio9x16 => Some((9, 16)),
+            Self::Ratio1x1 => Some((1, 1)),
+            Self::Ratio3x2 => Some((3, 2)),
+            Self::Ratio2x3 => Some((2, 3)),
+            Self::Ratio4x3 => Some((4, 3)),
+            Self::Ratio3x4 => Some((3, 4)),
+        }
+    }
 }
 
 /// Persisted Screen Capture configuration inside `AppSettings`.
@@ -375,6 +452,9 @@ pub struct CaptureSettings {
     pub auto_enqueue: bool,
     #[serde(default)]
     pub auto_stop_seconds: Option<u64>,
+    /// Aspect ratio the region is locked to while picking and applying it.
+    #[serde(default)]
+    pub region_aspect_lock: CaptureAspectLock,
 }
 
 impl Default for CaptureSettings {
@@ -395,6 +475,7 @@ impl Default for CaptureSettings {
             region: None,
             auto_enqueue: true,
             auto_stop_seconds: None,
+            region_aspect_lock: CaptureAspectLock::Free,
         }
     }
 }
@@ -1383,6 +1464,24 @@ mod tests {
         let mut open = ScheduledCaptureQueue::default();
         assert!(open.save(ScheduledCapture::new(now + 60, None, "b")));
         assert_eq!(open.suggested_start(now), 1_700_000_340);
+    }
+
+    #[test]
+    fn region_fits_locked_aspect_ratio_centred() {
+        let region = CaptureRegion { x: 100, y: 50, width: 1000, height: 1000 };
+        assert_eq!(region.fitted_to_aspect(CaptureAspectLock::Free), region);
+        // Too tall for 16:9: full width, centred vertically, even height.
+        let wide = region.fitted_to_aspect(CaptureAspectLock::Ratio16x9);
+        assert_eq!((wide.width, wide.height), (1000, 562));
+        assert_eq!((wide.x, wide.y), (100, 50 + 219));
+        // Too wide for 9:16: full height, centred horizontally.
+        let tall = region.fitted_to_aspect(CaptureAspectLock::Ratio9x16);
+        assert_eq!((tall.width, tall.height), (562, 1000));
+        assert_eq!((tall.x, tall.y), (100 + 219, 50));
+        let square = CaptureRegion { x: 0, y: 0, width: 1920, height: 1080 }
+            .fitted_to_aspect(CaptureAspectLock::Ratio1x1);
+        assert_eq!((square.x, square.width, square.height), (420, 1080, 1080));
+        assert_eq!(CaptureAspectLock::Ratio3x4.ratio(), Some((3, 4)));
     }
 
     #[test]
