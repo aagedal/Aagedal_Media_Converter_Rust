@@ -97,29 +97,69 @@ pub fn run_merge_with_options<F>(
     options: &PresetOptions,
     run_opts: &MergeRunOptions,
     cancel: CancelFlag,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(), MergeError>
 where
     F: FnMut(FfmpegProgress),
 {
+    run_merge_reporting(
+        ffmpeg_path,
+        bmxtranswrap_path,
+        plan,
+        options,
+        run_opts,
+        cancel,
+        on_progress,
+    )
+    .map(|_| ())
+}
+
+/// Tail shared by notices for MXF merges that fell back to FFmpeg.
+const MXF_FALLBACK_SUFFIX: &str = "Merged with FFmpeg instead, without camera metadata.";
+
+/// [`run_merge_with_options`] that also returns a notice when an MXF merge that could
+/// have kept camera metadata through `bmxtranswrap` was merged with FFmpeg instead
+/// (Swift's group `mergeNotice`): trims with the native trimmed merge turned off, or a
+/// native merge that couldn't run.
+pub fn run_merge_reporting<F>(
+    ffmpeg_path: &Path,
+    bmxtranswrap_path: Option<&Path>,
+    plan: &MergePlan,
+    options: &PresetOptions,
+    run_opts: &MergeRunOptions,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<Option<String>, MergeError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    let mut notice = None;
     match plan.mode {
         MergeMode::StreamCopy => {
-            let allow_bmx = plan.can_use_native_mxf_merge()
-                && (!plan.has_any_trims() || run_opts.native_mxf_trimmed_merge);
-            if allow_bmx
-                && let Some(bmx) = bmxtranswrap_path
-                && try_bmx_native_mxf_merge(
+            let native_possible = plan.can_use_native_mxf_merge() && bmxtranswrap_path.is_some();
+            let allow_bmx = native_possible && (!plan.has_any_trims() || run_opts.native_mxf_trimmed_merge);
+            if native_possible && !allow_bmx {
+                notice = Some(
+                    "Camera metadata was not kept because clips are trimmed. Turn on \u{201c}Native MXF Trimmed Merge\u{201d} in Settings to keep it."
+                        .to_string(),
+                );
+            }
+            if allow_bmx && let Some(bmx) = bmxtranswrap_path {
+                match try_bmx_native_mxf_merge(
                     bmx,
                     plan,
                     run_opts.ignore_stitch_timecode_trim_offset,
                     cancel.clone(),
                     &mut on_progress,
-                )?
-            {
-                if run_opts.export_stitch_markers {
-                    let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
+                )? {
+                    Ok(()) => {
+                        if run_opts.export_stitch_markers {
+                            let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
+                        }
+                        return Ok(None);
+                    }
+                    Err(reason) => notice = Some(reason),
                 }
-                return Ok(());
             }
 
             let mut list_file = tempfile::Builder::new()
@@ -142,7 +182,7 @@ where
     if run_opts.export_stitch_markers {
         let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
     }
-    Ok(())
+    Ok(notice)
 }
 
 /// Writes a DaVinci Resolve marker `.edl` sidecar next to the merged output and embeds FFmpeg
@@ -542,13 +582,15 @@ pub fn update_sony_nrt_xml_for_merge(xml: &str, total_frames: u64) -> String {
     result
 }
 
+/// Runs the native `bmxtranswrap` MXF merge. `Ok(Err(reason))` means it couldn't, and
+/// the caller falls back to FFmpeg; `reason` explains that to the user.
 fn try_bmx_native_mxf_merge<F>(
     bmxtranswrap_path: &Path,
     plan: &MergePlan,
     ignore_trim_tc_offset: bool,
     cancel: CancelFlag,
     on_progress: &mut F,
-) -> Result<bool, MergeError>
+) -> Result<Result<(), String>, MergeError>
 where
     F: FnMut(FfmpegProgress),
 {
@@ -568,7 +610,10 @@ where
         );
         for clip in &plan.clips {
             if !is_mxf_intra_coded_for_trim(mxf2raw.as_deref(), &clip.path) {
-                return Ok(false);
+                return Ok(Err(format!(
+                    "{} uses Long GOP video, which can only be cut on keyframes. {MXF_FALLBACK_SUFFIX}",
+                    clip.file_name()
+                )));
             }
         }
         let dir = tempfile::Builder::new()
@@ -621,7 +666,10 @@ where
                 },
             )?;
             if !ok || !seg_path.is_file() {
-                return Ok(false);
+                return Ok(Err(format!(
+                    "bmx could not rewrap {}. {MXF_FALLBACK_SUFFIX}",
+                    clip.file_name()
+                )));
             }
             paths.push(seg_path);
         }
@@ -752,12 +800,15 @@ where
             finished: true,
             ..Default::default()
         });
-        Ok(true)
+        Ok(Ok(()))
     } else {
         if !existed_before {
             let _ = std::fs::remove_file(&plan.output_path);
         }
-        Ok(false)
+        Ok(Err(
+            "bmx couldn't merge the MXF clips, so they were merged with FFmpeg and camera metadata was not kept."
+                .to_string(),
+        ))
     }
 }
 

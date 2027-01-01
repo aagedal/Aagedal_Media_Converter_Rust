@@ -74,7 +74,7 @@ pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
 pub use merge::{
     MergeError, MergeRunOptions, run_conformance_merge, run_conformance_merge_with_options,
-    run_merge, run_merge_with_bmx, run_merge_with_options,
+    run_merge, run_merge_reporting, run_merge_with_bmx, run_merge_with_options,
 };
 pub use mpv::{
     MpvError, MpvFrame, MpvPlayer, MpvState, init_c_numeric_locale, probe_libmpv_library_path,

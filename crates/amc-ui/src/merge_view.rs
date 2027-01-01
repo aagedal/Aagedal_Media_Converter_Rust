@@ -15,7 +15,7 @@ use amc_media::{
     CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
     extract_audio_meter_track_with_channels, extract_filmstrip_png,
     extract_waveform_png_with_scale, probe_file, probe_keyframes,
-    run_conformance_merge_with_options, run_merge_with_options,
+    run_conformance_merge_with_options, run_merge_reporting,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -2262,7 +2262,7 @@ impl MergeView {
             let worker_cancel = cancel.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_merge_with_options(
+                run_merge_reporting(
                     &ffmpeg,
                     bmx.as_deref(),
                     &plan,
@@ -2306,11 +2306,12 @@ impl MergeView {
                 view.is_merging = false;
                 view.cancel_flag = None;
                 match result {
-                    Ok(()) => {
+                    Ok(merge_notice) => {
                         view.progress = 1.0;
                         view.eta_label = None;
                         view.last_output = Some(output_path.clone());
-                        view.notice = None;
+                        // e.g. an MXF merge that fell back to FFmpeg without camera metadata.
+                        view.notice = merge_notice;
                         cx.emit(MergeEvent::Completed {
                             output_path,
                             source_paths,

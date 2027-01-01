@@ -58,7 +58,7 @@ use amc_media::{
     execute_conversion_job_with_phase, extract_thumbnail_png,
     measure_path_bytes, measure_video_quality_with_selection, play_completion_sound, probe_file,
     probe_file_native, probe_file_with_bmx, run_bitmap_subtitle_ocr,
-    run_conformance_merge_with_options, run_conversion, run_merge_with_options, run_transcription,
+    run_conformance_merge_with_options, run_conversion, run_merge_reporting, run_transcription,
     send_desktop_notification, write_metadata_sidecar_if_enabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
