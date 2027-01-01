@@ -819,6 +819,11 @@ impl ConverterAppView {
                     item.trim = trim.clone();
                     item.reset();
                 }
+                // Swift `clearGroupOutputNameIndex`: the group's `_2` name no longer applies,
+                // unless the clip has (or is writing) its output under that name.
+                if !matches!(item.status, ConversionStatus::Converting | ConversionStatus::Done) {
+                    item.output_name_index = None;
+                }
                 let group_name = g.name.clone();
                 let names = crate::merge_view::GroupOutputNames::for_group(
                     g,
