@@ -130,6 +130,64 @@ impl TimelineLayer {
     }
 }
 
+/// Trim timeline section heights (Swift `TrimTimelineView`).
+const TIMELINE_FILMSTRIP_H: f32 = 72.0;
+const TIMELINE_WAVEFORM_H: f32 = 66.0;
+const TIMELINE_COMBINED_H: f32 = TIMELINE_FILMSTRIP_H + TIMELINE_WAVEFORM_H;
+const TIMELINE_COMPACT_H: f32 = 24.0;
+/// Timeline height the fixed viewport heights were sized around; a taller timeline takes
+/// its extra height from the viewport so the preview sheet keeps its overall height.
+const TIMELINE_LEGACY_H: f32 = 52.0;
+
+/// `(filmstrip, waveform)` heights of the trim timeline (Swift `TrimTimelineView.body`): a
+/// 72 px filmstrip stacked above a 66 px waveform, with the waveform spanning the combined
+/// height for audio-only clips. Compact mode (also used while the crop panel is open, as
+/// Swift's `PreviewTrimControls` does) shows only the scrub bar. The "Strip" layer (a Rust
+/// extra) shows the filmstrip alone.
+fn timeline_sections(has_video: bool, layer: TimelineLayer, compact: bool) -> (f32, f32) {
+    if compact {
+        return (0.0, 0.0);
+    }
+    let filmstrip = has_video && layer != TimelineLayer::Waveform;
+    match (filmstrip, layer) {
+        (true, TimelineLayer::Filmstrip) => (TIMELINE_FILMSTRIP_H, 0.0),
+        (true, _) => (TIMELINE_FILMSTRIP_H, TIMELINE_WAVEFORM_H),
+        (false, _) => (0.0, TIMELINE_COMBINED_H),
+    }
+}
+
+/// Waveform PNG height: its usual display height, or taller when many channel lanes
+/// need the room.
+fn waveform_image_height(channels: u32, has_video: bool) -> u32 {
+    let display = if has_video {
+        TIMELINE_WAVEFORM_H
+    } else {
+        TIMELINE_COMBINED_H
+    } as u32;
+    let lanes = if channels <= 2 {
+        48
+    } else if channels <= 4 {
+        64
+    } else {
+        84
+    };
+    display.max(lanes)
+}
+
+/// Centered caption for a timeline section whose asset is missing (Swift
+/// `TrimTimelineView.placeholderSection`).
+fn timeline_placeholder(text: &'static str, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(text)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TimelineDragMode {
     None,
@@ -806,6 +864,8 @@ pub struct MpvPreviewView {
     crop: Option<CropRect>,
     /// Tracks the latest painted bounds of the filmstrip timeline for accurate click/drag.
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Waveform section of the timeline, for mapping volume-line drags.
+    waveform_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Tracks the latest painted bounds of the video viewport for interactive crop dragging.
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     _poll_task: Option<Task<()>>,
@@ -952,6 +1012,7 @@ impl MpvPreviewView {
             trim: TrimPlan::default(),
             crop: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
+            waveform_bounds: Rc::new(Cell::new(Bounds::default())),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             _poll_task: None,
         }
@@ -1196,13 +1257,7 @@ impl MpvPreviewView {
         self.waveform_generation = self.waveform_generation.wrapping_add(1);
         let expected_wave_gen = self.waveform_generation;
         self.waveform_pending = true;
-        let wave_h = if channels <= 2 {
-            48
-        } else if channels <= 4 {
-            64
-        } else {
-            84
-        };
+        let wave_h = waveform_image_height(channels, self.has_video);
         cx.spawn(async move |this, cx| {
             let wave = cx
                 .background_executor()
@@ -1681,13 +1736,7 @@ impl MpvPreviewView {
                 .copied()
                 .unwrap_or(2)
                 .clamp(1, MAX_METER_CHANNELS as u32);
-            let wave_h = if initial_channels <= 2 {
-                48
-            } else if initial_channels <= 4 {
-                64
-            } else {
-                84
-            };
+            let wave_h = waveform_image_height(initial_channels, has_video);
             cx.spawn(async move |this, cx| {
                 let wave = cx
                     .background_executor()
@@ -3248,19 +3297,20 @@ impl Render for MpvPreviewView {
         if show_crop_panel {
             self.sync_crop_inputs(window, cx);
         }
-        let meter_channels = if self.show_audio_meter {
-            self.audio_meter
-                .as_ref()
-                .map(|m| m.channel_count())
-                .unwrap_or(0)
+        // Swift minimizes the trim timeline while the crop controls are open.
+        let compact_timeline = self.compact_timeline || show_crop_panel;
+        let (filmstrip_h, waveform_h) =
+            timeline_sections(self.has_video, self.timeline_layer, compact_timeline);
+        let timeline_h = if compact_timeline {
+            TIMELINE_COMPACT_H
         } else {
-            0
+            filmstrip_h + waveform_h
         };
         let viewport_h = if show_crop_panel || self.show_more_controls {
             348.0_f32
         } else {
             408.0_f32
-        };
+        } - (timeline_h - TIMELINE_LEGACY_H).max(0.0);
         let viewport_w = (viewport_h * (16.0 / 9.0)).round();
         let recorded_vp = self.viewport_bounds.get();
         let actual_vp_w = f32::from(recorded_vp.size.width);
@@ -3276,6 +3326,8 @@ impl Render for MpvPreviewView {
         let viewport_bounds_drag = self.viewport_bounds.clone();
         let timeline_bounds_paint = self.timeline_bounds.clone();
         let timeline_bounds_click = self.timeline_bounds.clone();
+        let waveform_bounds_paint = self.waveform_bounds.clone();
+        let waveform_bounds_drag = self.waveform_bounds.clone();
 
         // In / Out jump buttons show the trim points in the current timecode mode (Swift
         // `PreviewTrimControls.controlButtons`).
@@ -4217,13 +4269,7 @@ impl Render for MpvPreviewView {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(if self.compact_timeline {
-                        24.0
-                    } else if meter_channels > 4 {
-                        62.0
-                    } else {
-                        52.0
-                    }))
+                    .h(px(timeline_h))
                     .rounded(design::radius::SM)
                     .overflow_hidden()
                     .bg(design::surface::WELL)
@@ -4276,7 +4322,7 @@ impl Render for MpvPreviewView {
                                 this.finish_volume_line_drag(cx);
                                 return;
                             }
-                            let bounds = timeline_bounds_click.get();
+                            let bounds = waveform_bounds_drag.get();
                             let h = f32::from(bounds.size.height).max(1.0);
                             let rel_y =
                                 (f32::from(ev.position.y) - f32::from(bounds.origin.y)).clamp(0.0, h);
@@ -4311,150 +4357,150 @@ impl Render for MpvPreviewView {
                             this.finish_timeline_drag(cx);
                         }),
                     )
-                    // Background filmstrip image
-                    .when(
-                        matches!(
-                            self.timeline_layer,
-                            TimelineLayer::Both | TimelineLayer::Filmstrip
-                        ),
-                        |el| {
-                            el.when_some(self.filmstrip.clone(), |el, strip| {
-                                el.child(img(strip).size_full().object_fit(ObjectFit::Fill))
-                            })
-                        },
-                    )
-                    // Audio waveform overlay
-                    .when(
-                        matches!(
-                            self.timeline_layer,
-                            TimelineLayer::Both | TimelineLayer::Waveform
-                        ),
-                        |el| {
-                            el.when_some(self.waveform.clone(), |el, wave| {
-                                let alpha = if self.timeline_layer == TimelineLayer::Both {
-                                    0.65
-                                } else {
-                                    0.95
-                                };
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .opacity(alpha)
-                                        .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
-                                )
-                                // Volume line (Swift `VolumeLineLayer`): solid while it sets the export
-                                // volume, dashed while it only enlarges the waveform, dimmed while
-                                // loudness normalization applies. Drag in 0.5 dB steps; double-click
-                                // resets it.
-                                .child({
-                                    let line = self.volume_line();
-                                    let top_frac = VolumeLine::fraction(line.decibels) as f32;
-                                    let color = if line.applies_to_export && line.enabled {
-                                        rgba(0xffffffff)
-                                    } else {
-                                        rgba(0xffffff8c)
-                                    };
-                                    let stroke = div()
-                                        .w_full()
-                                        .h_0()
-                                        .border_t(px(if self.gain_dragging { 2.0 } else { 1.0 }))
-                                        .border_color(color);
-                                    let stroke = if line.applies_to_export {
-                                        stroke
-                                    } else {
-                                        stroke.border_dashed()
-                                    };
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .child(
-                                            div()
-                                                .id("mpv-gain-line-drag")
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .top(relative(top_frac))
-                                                .mt(px(-5.0))
-                                                .h(px(10.0))
-                                                .flex()
-                                                .items_center()
-                                                .when(line.enabled, |band| {
-                                                    band.cursor_ns_resize().on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                            cx.stop_propagation();
-                                                            if ev.click_count >= 2 {
-                                                                let line = this.volume_line();
-                                                                this.gain_dragging = false;
-                                                                this.drag_volume_line(
-                                                                    VolumeLine::fraction(line.reset_decibels()),
-                                                                    cx,
-                                                                );
-                                                                this.commit_volume_line(cx);
-                                                            } else {
-                                                                this.gain_dragging = true;
-                                                            }
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                })
-                                                .child(stroke),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .right(px(10.0))
-                                                .top(relative(top_frac.clamp(0.0, 1.0)))
-                                                .mt(px(-7.0))
-                                                .px(px(4.0))
-                                                .rounded(px(7.0))
-                                                .bg(color)
-                                                .text_size(px(9.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x000000))
-                                                .child(line.label()),
-                                        )
-                                })
-                            })
-                        },
-                    )
-                    // Placeholders while the timeline assets are missing (Swift
-                    // `TrimTimelineView.placeholderSection`).
-                    .child({
-                        let wave_layer = matches!(
-                            self.timeline_layer,
-                            TimelineLayer::Both | TimelineLayer::Waveform
-                        );
-                        let strip_layer = matches!(
-                            self.timeline_layer,
-                            TimelineLayer::Both | TimelineLayer::Filmstrip
-                        );
-                        let audio_on =
-                            self.audio_track_count > 0 && self.selected_audio_track != Some(0);
-                        let wave_text = (wave_layer && audio_on && self.waveform.is_none())
-                            .then_some(if self.waveform_pending {
-                                "Generating waveform…"
-                            } else {
-                                "Waveform unavailable"
-                            });
-                        let strip_text = (strip_layer
-                            && self.has_video
-                            && self.filmstrip.is_none()
-                            && !self.filmstrip_pending)
-                            .then_some("No thumbnails");
+                    // Filmstrip stacked above the waveform (Swift `TrimTimelineView`); the
+                    // waveform spans the whole height for audio-only clips and while cropping.
+                    .child(
                         div()
                             .absolute()
                             .inset_0()
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.0))
-                            .text_color(theme_muted)
-                            .when_some(strip_text, |d, text| d.child(text))
-                            .when_some(wave_text, |d, text| d.child(text))
-                    })
+                            .when(filmstrip_h > 0.0, |col| {
+                                col.child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(filmstrip_h))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .when(waveform_h > 0.0, |strip| {
+                                            strip
+                                                .border_b(design::HAIRLINE)
+                                                .border_color(design::ring::SUBTLE)
+                                        })
+                                        // Swift tints thumbnail slots orange while they generate.
+                                        .when(self.filmstrip.is_none() && self.filmstrip_pending, |strip| {
+                                            strip.bg(rgba(0xf59e0b26))
+                                        })
+                                        .when_some(self.filmstrip.clone(), |strip, image| {
+                                            strip.child(img(image).size_full().object_fit(ObjectFit::Fill))
+                                        })
+                                        .when(self.filmstrip.is_none() && !self.filmstrip_pending, |strip| {
+                                            strip.child(timeline_placeholder("No thumbnails", theme_muted))
+                                        }),
+                                )
+                            })
+                            .when(waveform_h > 0.0, |col| {
+                                let wave_text = self.waveform.is_none().then_some(if self.waveform_pending {
+                                    "Generating waveform…"
+                                } else {
+                                    "Waveform unavailable"
+                                });
+                                col.child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(waveform_h))
+                                        .flex_shrink_0()
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    waveform_bounds_paint.set(bounds);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                        .when_some(self.waveform.clone(), |wave_el, wave| {
+                                            wave_el
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .opacity(0.95)
+                                                        .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
+                                                )
+                                                // Volume line (Swift `VolumeLineLayer`): solid while it sets the export
+                                                // volume, dashed while it only enlarges the waveform, dimmed while
+                                                // loudness normalization applies. Drag in 0.5 dB steps; double-click
+                                                // resets it.
+                                            .child({
+                                                let line = self.volume_line();
+                                                let top_frac = VolumeLine::fraction(line.decibels) as f32;
+                                                let color = if line.applies_to_export && line.enabled {
+                                                    rgba(0xffffffff)
+                                                } else {
+                                                    rgba(0xffffff8c)
+                                                };
+                                                let stroke = div()
+                                                    .w_full()
+                                                    .h_0()
+                                                    .border_t(px(if self.gain_dragging { 2.0 } else { 1.0 }))
+                                                    .border_color(color);
+                                                let stroke = if line.applies_to_export {
+                                                    stroke
+                                                } else {
+                                                    stroke.border_dashed()
+                                                };
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .child(
+                                                        div()
+                                                            .id("mpv-gain-line-drag")
+                                                            .absolute()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .top(relative(top_frac))
+                                                            .mt(px(-5.0))
+                                                            .h(px(10.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .when(line.enabled, |band| {
+                                                                band.cursor_ns_resize().on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if ev.click_count >= 2 {
+                                                                            let line = this.volume_line();
+                                                                            this.gain_dragging = false;
+                                                                            this.drag_volume_line(
+                                                                                VolumeLine::fraction(line.reset_decibels()),
+                                                                                cx,
+                                                                            );
+                                                                            this.commit_volume_line(cx);
+                                                                        } else {
+                                                                            this.gain_dragging = true;
+                                                                        }
+                                                                        cx.notify();
+                                                                    }),
+                                                                )
+                                                            })
+                                                            .child(stroke),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .right(px(10.0))
+                                                            .top(relative(top_frac.clamp(0.0, 1.0)))
+                                                            .mt(px(-7.0))
+                                                            .px(px(4.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(color)
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0x000000))
+                                                            .child(line.label()),
+                                                    )
+                                            })
+                                        })
+                                        .when_some(wave_text, |wave_el, text| {
+                                            wave_el.child(timeline_placeholder(text, theme_muted))
+                                        }),
+                                )
+                            }),
+                    )
                     // Bounds recorder canvas (transparent)
                     .child(
                         canvas(
@@ -5948,5 +5994,29 @@ mod tests {
         assert_eq!(meter_reading(0.0), "0.0");
         assert_eq!(meter_reading(METER_FLOOR_DB), "−∞");
         assert_eq!(meter_reading(f32::NEG_INFINITY), "−∞");
+    }
+
+    #[::core::prelude::v1::test]
+    fn timeline_stacks_filmstrip_above_waveform_like_swift() {
+        use TimelineLayer::*;
+        // Video: 72 px filmstrip above a 66 px waveform.
+        assert_eq!(timeline_sections(true, Both, false), (72.0, 66.0));
+        // Audio-only: the waveform spans the combined 138 px.
+        assert_eq!(timeline_sections(false, Both, false), (0.0, 138.0));
+        // Rust layer toggle: waveform alone spans the height; the filmstrip alone keeps 72 px,
+        // and audio-only clips fall back to the waveform.
+        assert_eq!(timeline_sections(true, Waveform, false), (0.0, 138.0));
+        assert_eq!(timeline_sections(true, Filmstrip, false), (72.0, 0.0));
+        assert_eq!(timeline_sections(false, Filmstrip, false), (0.0, 138.0));
+        // Compact mode (and the open crop panel) is only the scrub bar.
+        assert_eq!(timeline_sections(true, Both, true), (0.0, 0.0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn waveform_images_match_their_display_height() {
+        assert_eq!(waveform_image_height(2, true), 66);
+        assert_eq!(waveform_image_height(8, true), 84);
+        assert_eq!(waveform_image_height(2, false), 138);
+        assert_eq!(waveform_image_height(8, false), 138);
     }
 }
