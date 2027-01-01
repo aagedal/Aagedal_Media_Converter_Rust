@@ -732,6 +732,62 @@ impl ConverterAppView {
                 this.settings.replace_existing_stitch_chapters = *replace;
                 this.save_settings_safely();
             }
+            MergeEvent::ShowClipMetadata(id) => {
+                if this.find_item(*id).is_some() {
+                    this.open_metadata_popover(*id, window, cx);
+                }
+            }
+            MergeEvent::PlayClipFullscreen(id) => {
+                this.open_fullscreen_player(*id, cx);
+            }
+            MergeEvent::MoveClipOutOfGroup {
+                group_id,
+                clip_id,
+                trim,
+            } => {
+                // Swift GroupEditorWindow.extractItem: the clip leaves the group and stays in
+                // the queue on its own, with the trim it has in the editor.
+                let Some(g) = this.groups.iter_mut().find(|g| g.id == *group_id) else {
+                    return;
+                };
+                if amc_core::merge::group_timeline_locked(g) || g.items.len() <= 1 {
+                    return;
+                }
+                let Some(pos) = g.items.iter().position(|i| i.id == *clip_id) else {
+                    return;
+                };
+                let was_seq = g.sequential_naming_enabled;
+                let mut item = g.items.remove(pos);
+                if was_seq {
+                    item.custom_output_stem = None;
+                }
+                if g.sequential_naming_enabled {
+                    g.normalize_sequential_naming();
+                }
+                let remaining = g.to_merge_clips();
+                g.markers.retain_mut(|m| m.resync_to_clips(&remaining));
+                if item.trim != *trim {
+                    item.trim = trim.clone();
+                    item.reset();
+                }
+                let group_name = g.name.clone();
+                let names = crate::merge_view::GroupOutputNames::for_group(
+                    g,
+                    &this.settings,
+                    this.selected_preset,
+                );
+                this.status_notice = Some(format!(
+                    "Moved {} out of \"{group_name}\".",
+                    item.file_name()
+                ));
+                this.items.push(item);
+                this.merge_view.update(cx, |mv, cx| {
+                    mv.forget_group_clip(*clip_id, cx);
+                    mv.set_group_output_names(names, cx);
+                });
+                this.persist_last_session();
+                cx.notify();
+            }
         });
 
         let camera_card_sub = cx.subscribe_in(

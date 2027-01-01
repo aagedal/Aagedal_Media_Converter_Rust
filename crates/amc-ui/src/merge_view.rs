@@ -1,4 +1,5 @@
 use crate::design;
+use crate::icons::{AmcIcon, icon};
 use crate::mpv_preview::{
     TimecodeDisplayMode, mpv_bgra_frame_to_render_image, png_bytes_to_render_image,
     render_stereo_audio_meter,
@@ -55,6 +56,105 @@ pub enum MergeEvent {
     ReopenGroup(EncodingGroupId),
     /// The Keep / Replace choice for clips that already contain chapters changed.
     ReplaceExistingChaptersChanged(bool),
+    /// Show a group clip's metadata (the clip row's info button).
+    ShowClipMetadata(QueueItemId),
+    /// Play a group clip in the fullscreen player.
+    PlayClipFullscreen(QueueItemId),
+    /// Move a clip out of the open group; it stays in the queue on its own with the
+    /// editor's current trim. The app calls `forget_group_clip` once it has moved.
+    MoveClipOutOfGroup {
+        group_id: EncodingGroupId,
+        clip_id: QueueItemId,
+        trim: TrimPlan,
+    },
+}
+
+/// What the open group's files will be called, for the clip list's "→ name" line.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupOutputNames {
+    /// The merged file's name when the group merges its clips.
+    pub merged: Option<String>,
+    /// Whether the merged name comes from the group name (the group has no output name
+    /// of its own), so renaming the group in the editor renames the file.
+    pub merged_follows_name: bool,
+    /// The group name the names were resolved for.
+    pub resolved_name: String,
+    /// Each clip's own output file name when the group doesn't merge.
+    pub per_clip: HashMap<QueueItemId, String>,
+}
+
+impl GroupOutputNames {
+    /// Resolves the names the way the queue's group and clip cards show them.
+    pub fn for_group(
+        group: &amc_core::EncodingGroup,
+        settings: &amc_core::AppSettings,
+        global_preset: ExportPreset,
+    ) -> Self {
+        let preset = group.effective_preset(global_preset);
+        let out_dir = |source: &Path| settings.resolved_output_dir_for(source, preset);
+        let file_name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+        if group.concat_enabled {
+            let dir = group
+                .items
+                .first()
+                .map(|i| out_dir(&i.source_path))
+                .unwrap_or_else(|| settings.output_dir.clone());
+            let path = group.output_path.clone().unwrap_or_else(|| {
+                group.resolved_concat_output_path(
+                    &dir,
+                    global_preset,
+                    &settings.preset_options,
+                    settings.overwrite_existing,
+                )
+            });
+            let follows = group.output_name.as_deref().is_none_or(|n| n.trim().is_empty());
+            return Self {
+                merged: file_name(&path),
+                merged_follows_name: follows,
+                resolved_name: group.name.clone(),
+                per_clip: HashMap::new(),
+            };
+        }
+        let processing = settings.effective_filename_processing();
+        let per_clip = group
+            .items
+            .iter()
+            .filter_map(|item| {
+                let path = item.output_path.clone().unwrap_or_else(|| {
+                    item.expected_output_path_with_processing(
+                        &out_dir(&item.source_path),
+                        preset,
+                        &settings.preset_options,
+                        settings.effective_filename_template(),
+                        &processing,
+                        None,
+                        settings.overwrite_existing,
+                    )
+                });
+                Some((item.id, file_name(&path)?))
+            })
+            .collect();
+        Self {
+            merged: None,
+            merged_follows_name: false,
+            resolved_name: group.name.clone(),
+            per_clip,
+        }
+    }
+
+    /// The merged file name while the group is called `group_name` in the editor.
+    fn merged_name(&self, group_name: &str) -> Option<String> {
+        let merged = self.merged.as_ref()?;
+        if !self.merged_follows_name || group_name.trim() == self.resolved_name.trim() {
+            return Some(merged.clone());
+        }
+        let stem = amc_core::sanitize_output_stem(group_name.trim())
+            .unwrap_or_else(|| "Encoding_Group".to_string());
+        Some(match Path::new(merged).extension().and_then(|e| e.to_str()) {
+            Some(ext) => format!("{stem}.{ext}"),
+            None => stem,
+        })
+    }
 }
 
 /// Where the user was going when the editor held unsaved group edits.
@@ -92,6 +192,14 @@ impl GroupBaseline {
                 .zip(clips)
                 .all(|(a, b)| a.id == b.id && a.path == b.path && a.trim == b.trim);
         !same_clips || self.markers != markers || self.name != name
+    }
+
+    /// Drops a clip that was moved out of the group and re-anchors the saved markers, as
+    /// the app does for the group's own markers.
+    fn forget_clip(&mut self, clip_id: QueueItemId) {
+        self.clips.retain(|c| c.id != clip_id);
+        let clips = &self.clips;
+        self.markers.retain_mut(|m| m.resync_to_clips(clips));
     }
 }
 
@@ -334,6 +442,8 @@ pub struct MergeView {
     keyframe_scan_in_flight: Option<PathBuf>,
     /// Whether stored trims were aligned to keyframes since Stream Copy was chosen.
     stream_copy_trims_aligned: bool,
+    /// Output names for the open group's clip rows.
+    group_output_names: GroupOutputNames,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -463,6 +573,7 @@ impl MergeView {
             clip_drop_target: None,
             keyframe_scan_in_flight: None,
             stream_copy_trims_aligned: false,
+            group_output_names: GroupOutputNames::default(),
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -697,6 +808,7 @@ impl MergeView {
         self.pending_load = None;
         self.trim_drag = None;
         self.stream_copy_trims_aligned = false;
+        self.group_output_names = GroupOutputNames::default();
         self.history.clear();
         self.markers.clear();
         self.range_in = None;
@@ -1140,6 +1252,126 @@ impl MergeView {
     pub fn set_merges_clips(&mut self, merges: bool, cx: &mut Context<Self>) {
         self.merges_clips = merges;
         cx.notify();
+    }
+
+    /// Sets the "→ name" lines of the open group's clip rows.
+    pub fn set_group_output_names(&mut self, names: GroupOutputNames, cx: &mut Context<Self>) {
+        self.group_output_names = names;
+        cx.notify();
+    }
+
+    /// Whether `clip_id` is one of the open group's saved clips, so queue actions (metadata,
+    /// fullscreen, move out of group) can find it. Clips added in the editor aren't yet.
+    fn is_saved_group_clip(&self, clip_id: QueueItemId) -> bool {
+        self.editing_group_id.is_some()
+            && self
+                .group_baseline
+                .as_ref()
+                .is_some_and(|b| b.clips.iter().any(|c| c.id == clip_id))
+    }
+
+    /// Drops a clip the app moved out of the open group. It leaves the timeline and the saved
+    /// baseline together, so other unsaved edits stay unsaved and the move itself isn't one.
+    pub fn forget_group_clip(&mut self, clip_id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(idx) = self.clips.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        self.clips.remove(idx);
+        if let Some(base) = self.group_baseline.as_mut() {
+            base.forget_clip(clip_id);
+        }
+        self.group_output_names.per_clip.remove(&clip_id);
+        self.selected_clip_ids.remove(&clip_id);
+        // Undo steps still hold the clip; restoring one would bring it back into the group.
+        self.history.clear();
+        self.resync_markers_to_clips();
+        self.loaded_clip_index = None;
+        self.loaded_clip_path = None;
+        let total = StitchingTimeline::total_duration(&self.clips);
+        self.playhead = self.playhead.min(total);
+        self.selected_clip_id = self
+            .clips
+            .get(idx.min(self.clips.len().saturating_sub(1)))
+            .map(|c| c.id);
+        if self.clips.is_empty() {
+            self.pause_playback(cx);
+            self.current_frame = None;
+        } else {
+            self.seek_sequence(self.playhead, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Clip row "Trim": parks the playhead on the clip's first frame and says how to trim it
+    /// here. Swift opens the Preview trim sheet; here that sheet would change the group
+    /// behind the editor's unsaved copy, so trimming stays in the timeline.
+    fn focus_clip_for_trim(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let Some(clip) = self.clips.get(idx) else {
+            return;
+        };
+        let name = clip.file_name();
+        self.selected_clip_id = Some(clip.id);
+        let offset = StitchingTimeline::clip_offset(&self.clips, idx);
+        self.notice = Some(format!(
+            "Trim \u{201c}{name}\u{201d}: drag its edges in the timeline, or move the playhead and press I (in) or O (out)."
+        ));
+        self.seek_sequence(offset + 0.001, false, cx);
+    }
+
+    /// Clip row "Move out of group": the app moves the clip and then calls `forget_group_clip`.
+    fn move_clip_out_of_group(&mut self, clip_id: QueueItemId, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let Some(group_id) = self.editing_group_id else {
+            return;
+        };
+        let Some(clip) = self.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        let trim = clip.trim.clone();
+        cx.emit(MergeEvent::MoveClipOutOfGroup {
+            group_id,
+            clip_id,
+            trim,
+        });
+    }
+
+    /// A clip row's icon button; clicks don't reach the row, which seeks to the clip.
+    fn clip_row_icon_button(
+        id: String,
+        which: AmcIcon,
+        tip: &'static str,
+        color: Rgba,
+        enabled: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(id))
+            .size(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(design::radius::PILL)
+            .tooltip(design::tooltip(tip))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!enabled, |el| el.opacity(0.35))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        on_click(this, window, cx);
+                    }))
+            })
+            .when(!enabled, |el| {
+                el.on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .child(icon(which, 13.0, color))
     }
 
     fn edits_locked(&self) -> bool {
@@ -5127,9 +5359,29 @@ impl Render for MergeView {
                                     .text_color(theme_muted)
                                     .child("TIMELINE CLIPS  (Click a clip to jump to it)"),
                             )
-                            .children(self.clips.iter().enumerate().map(|(idx, clip)| {
+                            .children({
+                                // Swift's group editor rows show where each clip ends up: the
+                                // merged file (blue) or the clip's own output file.
+                                let merged_output_name = self
+                                    .editing_group_id
+                                    .and_then(|_| self.group_output_names.merged_name(&self.resolved_stem(cx)));
+                                let row_edits_locked = self.edits_locked() || self.is_merging;
+                                // The group itself must keep a clip; count what it holds, not the timeline.
+                                let can_leave_group = self.group_baseline.as_ref().is_some_and(|b| b.clips.len() > 1);
+                                self.clips.iter().enumerate().map(|(idx, clip)| {
                                 let is_sel = self.selected_clip_id == Some(clip.id);
                                 let total = self.clips.len();
+                                let clip_id = clip.id;
+                                let saved_in_group = self.is_saved_group_clip(clip_id);
+                                let output_line = match &merged_output_name {
+                                    Some(name) => Some((name.clone(), true)),
+                                    None => self
+                                        .group_output_names
+                                        .per_clip
+                                        .get(&clip_id)
+                                        .map(|name| (name.clone(), false)),
+                                };
+                                let accent = rgb(0x93c5fd);
                                 let color = SEGMENT_COLORS[idx % SEGMENT_COLORS.len()];
                                 let offset = StitchingTimeline::clip_offset(&self.clips, idx);
                                 let mut detail = vec![format_duration(clip.effective_duration())];
@@ -5217,7 +5469,17 @@ impl Render for MergeView {
                                                             .text_color(theme_muted)
                                                             .truncate()
                                                             .child(detail.join("  ·  ")),
-                                                    ),
+                                                    )
+                                                    .when_some(output_line, |el, (name, merged)| {
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .truncate()
+                                                                .text_color(if merged { Hsla::from(accent) } else { theme_muted })
+                                                                .when(merged, |el| el.font_weight(FontWeight::MEDIUM))
+                                                                .child(format!("→ {name}")),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -5225,6 +5487,57 @@ impl Render for MergeView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
+                                            .when(saved_in_group, |el| {
+                                                el.child(Self::clip_row_icon_button(
+                                                    format!("mclip-info-{clip_id}"),
+                                                    AmcIcon::Info,
+                                                    "Show metadata",
+                                                    accent,
+                                                    true,
+                                                    move |_, _, cx| cx.emit(MergeEvent::ShowClipMetadata(clip_id)),
+                                                    cx,
+                                                ))
+                                                .child(Self::clip_row_icon_button(
+                                                    format!("mclip-play-{clip_id}"),
+                                                    AmcIcon::PlayCircle,
+                                                    "Preview fullscreen",
+                                                    accent,
+                                                    true,
+                                                    move |this, _, cx| {
+                                                        this.pause_playback(cx);
+                                                        cx.emit(MergeEvent::PlayClipFullscreen(clip_id));
+                                                    },
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(Self::clip_row_icon_button(
+                                                format!("mclip-trim-{clip_id}"),
+                                                AmcIcon::Scissors,
+                                                "Trim clip in the timeline",
+                                                accent,
+                                                !row_edits_locked,
+                                                move |this, _, cx| {
+                                                    if let Some(i) = this.clips.iter().position(|c| c.id == clip_id) {
+                                                        this.focus_clip_for_trim(i, cx);
+                                                    }
+                                                },
+                                                cx,
+                                            ))
+                                            .when(saved_in_group, |el| {
+                                                el.child(Self::clip_row_icon_button(
+                                                    format!("mclip-out-{clip_id}"),
+                                                    AmcIcon::FolderOutput,
+                                                    if can_leave_group {
+                                                        "Move out of group (keep in queue)"
+                                                    } else {
+                                                        "A group keeps at least one clip"
+                                                    },
+                                                    accent,
+                                                    can_leave_group && !row_edits_locked,
+                                                    move |this, _, cx| this.move_clip_out_of_group(clip_id, cx),
+                                                    cx,
+                                                ))
+                                            })
                                             .child(
                                                 Button::new(SharedString::from(format!(
                                                     "mclip-up-{}",
@@ -5266,13 +5579,16 @@ impl Render for MergeView {
                                                 .xsmall()
                                                 .disabled(self.is_merging)
                                                 .label("✕")
+                                                .tooltip("Remove from the timeline")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.remove_clip(idx, cx);
                                                 })),
                                             ),
                                     )
-                            })),
+                            })
+                            .collect::<Vec<_>>()
+                            }),
                     ),
             )
             // Two-step Conformance ("Force") Merge modal dialog (Swift ConformanceMergeDialog)
@@ -5714,6 +6030,68 @@ mod tests {
         assert!(base.differs_from(&clips[..1], &markers, "Show"));
         assert!(base.differs_from(&clips, &[], "Show"));
         assert!(base.differs_from(&clips, &markers, "Show 2"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn baseline_forgets_a_moved_out_clip_and_reanchors_markers() {
+        let clip = |name: &str| {
+            let mut c = MergeClip::from_metadata(
+                uuid::Uuid::new_v4(),
+                PathBuf::from(format!("/card/{name}.mxf")),
+                TrimPlan::default(),
+                None,
+            );
+            c.source_duration = Some(10.0);
+            c
+        };
+        let clips = vec![clip("A"), clip("B"), clip("C")];
+        let anchored = |clip: &MergeClip, seq: f64, src: f64| {
+            let mut m = TimelineMarker::new(seq, "Mark");
+            m.clip_id = Some(clip.id);
+            m.source_time = Some(src);
+            m
+        };
+        let mut base = GroupBaseline {
+            markers: vec![anchored(&clips[1], 12.0, 2.0), anchored(&clips[2], 23.0, 3.0)],
+            clips: clips.clone(),
+            name: "Show".into(),
+        };
+        base.forget_clip(clips[0].id);
+
+        assert_eq!(base.clips.len(), 2);
+        // Markers on the remaining clips move up with them.
+        let times: Vec<f64> = base.markers.iter().map(|m| m.sequence_time).collect();
+        assert_eq!(times, vec![2.0, 13.0]);
+
+        // A marker on the clip that left goes with it.
+        base.forget_clip(clips[1].id);
+        assert_eq!(base.markers.len(), 1);
+        assert_eq!(base.markers[0].sequence_time, 3.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn merged_output_name_follows_group_renames_unless_the_group_has_its_own() {
+        let names = GroupOutputNames {
+            merged: Some("Show_2.mov".into()),
+            merged_follows_name: true,
+            resolved_name: "Show".into(),
+            per_clip: HashMap::new(),
+        };
+        // Unchanged name keeps the resolved file name, collision suffix and all.
+        assert_eq!(names.merged_name(" Show ").as_deref(), Some("Show_2.mov"));
+        assert_eq!(names.merged_name("Finale").as_deref(), Some("Finale.mov"));
+
+        let fixed = GroupOutputNames {
+            merged_follows_name: false,
+            ..names.clone()
+        };
+        assert_eq!(fixed.merged_name("Finale").as_deref(), Some("Show_2.mov"));
+
+        let per_clip = GroupOutputNames {
+            merged: None,
+            ..names
+        };
+        assert_eq!(per_clip.merged_name("Finale"), None);
     }
 
     #[::core::prelude::v1::test]
