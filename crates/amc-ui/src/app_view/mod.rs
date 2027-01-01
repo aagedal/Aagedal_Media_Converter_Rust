@@ -57,7 +57,7 @@ use amc_media::{
     apply_preview_cache_policy, build_dcp_config, build_imf_config, capture_frame_screenshot,
     check_conversion_preflight, embed_subtitle_into_video, embed_subtitles_into_video,
     execute_conversion_job_with_phase, extract_thumbnail_png,
-    measure_path_bytes, measure_video_quality_with_selection, play_completion_sound, probe_file,
+    measure_path_bytes, measure_video_quality_with_selection, play_completion_sound,
     probe_file_native, probe_file_with_bmx, run_bitmap_subtitle_ocr,
     run_conformance_merge_with_options, run_conversion, run_merge_reporting, run_transcription,
     send_desktop_notification, write_metadata_sidecar_if_enabled,
@@ -430,6 +430,10 @@ pub struct ConverterAppView {
     p2_import_progress: Option<(f32, String)>,
     p2_import_failure_message: Option<String>,
     p2_import_cancel: Option<CancelFlag>,
+    /// Bumped when a P2 preparation starts, so a task only clears its own overlay state.
+    p2_import_generation: u64,
+    /// P2 drops waiting for the preparation in progress to end.
+    p2_pending_drops: std::collections::VecDeque<queue::PendingP2Drop>,
     group_created_toast: Option<(EncodingGroupId, String)>,
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,

@@ -171,7 +171,20 @@ where
                 .prefix("amc_concat_")
                 .suffix(".txt")
                 .tempfile()?;
-            let content = plan.build_concat_list_content();
+            // Concat in/out points are file timestamps while trims count from the file's
+            // start, so offset them for clips (MTS, broadcast TS) that don't start at zero.
+            let start_times: Vec<f64> = plan
+                .clips
+                .iter()
+                .map(|clip| {
+                    if clip.trim.start.is_some() || clip.trim.end.is_some() {
+                        container_start_time(ffmpeg_path, &clip.path)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let content = plan.build_concat_list_content_with_start_times(&start_times);
             list_file.write_all(content.as_bytes())?;
             list_file.flush()?;
 
@@ -188,6 +201,31 @@ where
         let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
     }
     Ok(notice)
+}
+
+/// A file's container start time, read from the `start:` FFmpeg prints for its input;
+/// 0 when unknown.
+fn container_start_time(ffmpeg_path: &Path, path: &Path) -> f64 {
+    Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_or(0.0, |out| parse_ffmpeg_input_start(&String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Parses `start: 1.480000` from FFmpeg's `Duration: …, start: …, bitrate: …` input line.
+fn parse_ffmpeg_input_start(stderr: &str) -> f64 {
+    stderr
+        .lines()
+        .filter(|line| line.trim_start().starts_with("Duration:"))
+        .find_map(|line| {
+            let rest = line.split("start:").nth(1)?;
+            rest.split(',').next()?.trim().parse::<f64>().ok()
+        })
+        .filter(|t| t.is_finite())
+        .unwrap_or(0.0)
 }
 
 /// Writes a DaVinci Resolve marker `.edl` sidecar next to the merged output and embeds FFmpeg
@@ -975,6 +1013,85 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn reads_the_container_start_from_ffmpeg_input_info() {
+        let stderr = "Input #0, mpegts, from 'a.mts':\n  Duration: 00:00:06.00, start: 1.480000, bitrate: 84 kb/s\n";
+        assert_eq!(parse_ffmpeg_input_start(stderr), 1.48);
+        assert_eq!(parse_ffmpeg_input_start("  Duration: N/A, bitrate: N/A\n"), 0.0);
+        assert_eq!(parse_ffmpeg_input_start(""), 0.0);
+    }
+
+    #[test]
+    fn stream_copy_trims_count_from_the_start_of_offset_files() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // Matroska keeps the 1.48 s start offset (like camera MTS) and seeks exactly.
+        let clip_path = dir.path().join("offset.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=6:size=160x90:rate=25",
+                "-c:v",
+                "libx264",
+                "-g",
+                "25",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-output_ts_offset",
+                "1.48",
+            ])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!((container_start_time(&ffmpeg, &clip_path) - 1.48).abs() < 0.01);
+
+        let meta = probe_file(&ffprobe, &clip_path).unwrap();
+        let mut clip = MergeClip::from_metadata(Uuid::new_v4(), clip_path.clone(), TrimPlan::default(), Some(&meta));
+        // Keyframes every second from the start: 1.0 and 3.0 are keyframe cuts.
+        clip.trim = TrimPlan { start: Some(1.0), end: Some(3.0) };
+        let out = dir.path().join("out.mkv");
+        let plan = MergePlan {
+            clips: vec![clip],
+            mode: MergeMode::StreamCopy,
+            resolution: MergeResolution::MatchFirst,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: out.clone(),
+            preset: ExportPreset::StreamCopy,
+        };
+        run_merge(&ffmpeg, &plan, &PresetOptions::default(), Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let counted = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-count_packets",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let frames: u32 = String::from_utf8_lossy(&counted.stdout).trim().parse().unwrap();
+        // 2 s at 25 fps. Cutting at file time 1.0 instead would keep only 1.5 s.
+        assert!((49..=52).contains(&frames), "kept {frames} frames of a 50-frame trim");
     }
 
     #[test]

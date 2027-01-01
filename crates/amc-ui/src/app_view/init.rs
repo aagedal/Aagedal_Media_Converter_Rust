@@ -628,10 +628,19 @@ impl ConverterAppView {
                 clips,
                 markers,
                 master_name,
+                loaded_item_ids,
             } => {
                 // A save from the unsaved-edits prompt that goes on to another timeline
                 // keeps the editor open.
                 let continues = this.merge_view.update(cx, |mv, _| mv.take_save_continues());
+                // Ids used outside this group: a save must never bring a clip the queue has
+                // moved elsewhere back into the group under the same id.
+                let taken_ids: HashSet<QueueItemId> = this
+                    .items
+                    .iter()
+                    .chain(this.groups.iter().filter(|g| g.id != *group_id).flat_map(|g| g.items.iter()))
+                    .map(|i| i.id)
+                    .collect();
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
                     if amc_core::merge::group_timeline_locked(group) {
                         // Swift disables the editor while the group encodes; never rewrite
@@ -643,10 +652,16 @@ impl ConverterAppView {
                         cx.notify();
                         return;
                     }
+                    // The editor's copy may predate queue changes (files added to the group,
+                    // clips dragged out of it) made while it was left open.
+                    let loaded: HashSet<QueueItemId> = loaded_item_ids.iter().copied().collect();
+                    let (clips, markers) = amc_core::merge::reconcile_timeline_save_with_group(
+                        group, clips, markers, &loaded, &taken_ids,
+                    );
                     amc_core::merge::apply_timeline_edits_to_group(
                         group,
-                        clips,
-                        markers,
+                        &clips,
+                        &markers,
                         master_name,
                     );
                     let new_ids: Vec<QueueItemId> = group
@@ -810,6 +825,11 @@ impl ConverterAppView {
                 if item.trim != *trim {
                     item.trim = trim.clone();
                     item.reset();
+                }
+                // Swift `clearGroupOutputNameIndex`: the group's `_2` name no longer applies,
+                // unless the clip has (or is writing) its output under that name.
+                if !matches!(item.status, ConversionStatus::Converting | ConversionStatus::Done) {
+                    item.output_name_index = None;
                 }
                 let group_name = g.name.clone();
                 let names = crate::merge_view::GroupOutputNames::for_group(
@@ -1021,21 +1041,29 @@ impl ConverterAppView {
                         this.settings.preset_options.stream_copy_container = *container;
                         this.save_settings_safely();
                     }
-                    let existing_len = this.items.len();
-                    this.enqueue_paths(paths.clone(), cx);
-                    let mut wait_ids = Vec::new();
-                    for item in this.items.iter_mut().skip(existing_len) {
-                        item.preset_override = Some(*preset);
-                        if *upload_enabled {
-                            item.auto_upload = true;
-                        }
-                        wait_ids.push(item.id);
-                    }
-                    this.persist_last_session();
+                    // P2 card files are added once rewrapped, so the import's preset,
+                    // upload and encode choices go to the added items then.
+                    let (preset, upload_enabled, auto_encode) = (*preset, *upload_enabled, *auto_encode);
+                    this.enqueue_paths_then(
+                        paths.clone(),
+                        move |this, added, cx| {
+                            for &id in &added {
+                                if let Some(item) = this.find_item_mut(id) {
+                                    item.preset_override = Some(preset);
+                                    if upload_enabled {
+                                        item.auto_upload = true;
+                                    }
+                                }
+                            }
+                            this.persist_last_session();
+                            if auto_encode {
+                                this.schedule_auto_encode_after_probe(added, None, cx);
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    );
                     this.active_page = ActivePage::Queue;
-                    if *auto_encode {
-                        this.schedule_auto_encode_after_probe(wait_ids, None, cx);
-                    }
                     cx.notify();
                 }
                 CameraCardEvent::Close => {
@@ -1066,8 +1094,6 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 CaptureEvent::OpenInTimeline(path) => {
-                    let path_bg = path.clone();
-                    let ffprobe_bg = this.binaries.ffprobe.clone();
                     let bins = this.binaries.clone();
                     let out_dir = this.settings.output_dir.clone();
                     let opts = this.settings.preset_options.clone();
@@ -1076,17 +1102,18 @@ impl ConverterAppView {
                         .and_then(|s| s.to_str())
                         .unwrap_or("ScreenCapture")
                         .to_string();
-                    let clip_initial = MergeClip::from_metadata(
+                    // Unprobed: the editor probes clips without a duration when it loads
+                    // them, which may wait behind its unsaved-edits prompt.
+                    let clip = MergeClip::from_metadata(
                         uuid::Uuid::new_v4(),
                         path.clone(),
                         TrimPlan::default(),
                         None,
                     );
-                    let clip_id = clip_initial.id;
                     this.merge_view.update(cx, |mv, cx| {
                         mv.sync_config(bins, out_dir, opts, cx);
                         mv.load_from_camera_card(
-                            vec![clip_initial],
+                            vec![clip],
                             stem,
                             ExportPreset::H264,
                             amc_core::MergeMode::StreamCopy,
@@ -1096,35 +1123,6 @@ impl ConverterAppView {
                     });
                     this.active_page = ActivePage::Merge;
                     cx.notify();
-
-                    if let Some(ffprobe) = ffprobe_bg {
-                        let path_for_clip = path_bg.clone();
-                        cx.spawn(async move |this, cx| {
-                            let meta = cx
-                                .background_executor()
-                                .spawn(async move { probe_file(&ffprobe, &path_bg).ok() })
-                                .await;
-                            if let Some(meta) = meta {
-                                let probed_clip = MergeClip::from_metadata(
-                                    clip_id,
-                                    path_for_clip.clone(),
-                                    TrimPlan::default(),
-                                    Some(&meta),
-                                );
-                                let _ = this.update(cx, |view, cx| {
-                                    view.merge_view.update(cx, |mv, cx| {
-                                        mv.update_clip_metadata_by_path(
-                                            &path_for_clip,
-                                            &probed_clip,
-                                            cx,
-                                        );
-                                    });
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                    }
                 }
                 CaptureEvent::SettingsChanged(cap_settings) => {
                     this.settings.capture = cap_settings.clone();
@@ -2148,6 +2146,8 @@ impl ConverterAppView {
             p2_import_progress: None,
             p2_import_failure_message: None,
             p2_import_cancel: None,
+            p2_import_generation: 0,
+            p2_pending_drops: Default::default(),
             group_created_toast: None,
             meta_timecode_input,
             metadata_search_input,
@@ -2283,29 +2283,7 @@ impl ConverterAppView {
         }
 
         if !launch_opts.initial_files.is_empty() {
-            view.enqueue_paths(launch_opts.initial_files, cx);
-            if launch_opts.auto_start && !view.items.is_empty() {
-                // Allow initial async ffprobe tasks a brief head-start before launching conversion.
-                cx.spawn(async move |this, cx| {
-                    for _ in 0..25 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                        let ready = this
-                            .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
-                            .unwrap_or(true);
-                        if ready {
-                            break;
-                        }
-                    }
-                    let _ = this.update(cx, |v, cx| {
-                        if !v.is_converting && !v.items.is_empty() {
-                            v.start_conversion(cx);
-                        }
-                    });
-                })
-                .detach();
-            }
+            view.enqueue_cli_files(launch_opts.initial_files, launch_opts.auto_start, cx);
         }
 
         view

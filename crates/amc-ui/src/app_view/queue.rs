@@ -863,40 +863,7 @@ impl ConverterAppView {
         if opts.quit_on_complete {
             self.quit_on_complete = true;
         }
-        let had_new_files = !opts.initial_files.is_empty();
-        if had_new_files {
-            self.enqueue_paths(opts.initial_files, cx);
-        }
-        if opts.auto_start {
-            if self.is_converting {
-                self.pending_auto_encode_all = true;
-            } else if !self.items.is_empty() {
-                if had_new_files {
-                    // Allow async ffprobe tasks on newly enqueued files to complete before encoding.
-                    cx.spawn(async move |this, cx| {
-                        for _ in 0..25 {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(60))
-                                .await;
-                            let ready = this
-                                .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
-                                .unwrap_or(true);
-                            if ready {
-                                break;
-                            }
-                        }
-                        let _ = this.update(cx, |v, cx| {
-                            if !v.is_converting && !v.items.is_empty() {
-                                v.start_conversion(cx);
-                            }
-                        });
-                    })
-                    .detach();
-                } else {
-                    self.start_conversion(cx);
-                }
-            }
-        }
+        self.enqueue_cli_files(opts.initial_files, opts.auto_start, cx);
         cx.activate(true);
         cx.notify();
     }
@@ -1644,6 +1611,18 @@ impl ConverterAppView {
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.enqueue_paths_then(paths, |_, _, _| {}, cx);
+    }
+
+    /// [`Self::enqueue_paths`], then `on_added` with the ids of the items it added once
+    /// they're in the queue: right away, or after P2 card files are rewrapped, which
+    /// happens in the background. Follow-up work on the new items belongs in `on_added`.
+    pub(super) fn enqueue_paths_then(
+        &mut self,
+        paths: Vec<PathBuf>,
+        on_added: impl FnOnce(&mut Self, Vec<QueueItemId>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         // Expand dropped folders into supported media files (Swift FolderImportScanner parity):
         // natural import order, image sequences beside other media, IMF packages with CPL
         // virtual track display stems. See `amc_media::camera_card::expand_dropped_paths`.
@@ -1681,22 +1660,49 @@ impl ConverterAppView {
                             (p, seq, stem)
                         })
                         .collect();
-                    this.enqueue_expanded_paths(entries, imf_notes, cx);
+                    let added = this.enqueue_expanded_paths(entries, imf_notes, cx);
+                    on_added(this, added, cx);
                 },
                 cx,
             );
             return;
         }
-        self.enqueue_expanded_paths(expanded, imf_notes, cx);
+        let added = self.enqueue_expanded_paths(expanded, imf_notes, cx);
+        on_added(self, added, cx);
     }
 
-    /// Adds expanded drop entries (path, image sequence, display stem) to the queue.
+    /// Adds files given on the command line (or forwarded from a second launch) and, with
+    /// `auto_start`, encodes once they're in the queue and probed.
+    pub(super) fn enqueue_cli_files(&mut self, files: Vec<PathBuf>, auto_start: bool, cx: &mut Context<Self>) {
+        if files.is_empty() {
+            if auto_start {
+                if self.is_converting {
+                    self.pending_auto_encode_all = true;
+                } else if !self.items.is_empty() {
+                    self.start_conversion(cx);
+                }
+            }
+            return;
+        }
+        self.enqueue_paths_then(
+            files,
+            move |view, added, cx| {
+                if auto_start && !view.items.is_empty() {
+                    view.schedule_auto_encode_after_probe(added, None, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Adds expanded drop entries (path, image sequence, display stem) to the queue and
+    /// returns the ids of the items added (paths already queued are skipped).
     fn enqueue_expanded_paths(
         &mut self,
         expanded: Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
         imf_notes: Vec<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Vec<QueueItemId> {
         let mut added_ids = Vec::new();
         for (path, detected_seq, custom_stem) in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
@@ -1720,48 +1726,76 @@ impl ConverterAppView {
             self.selected_item_id = added_ids.first().copied();
         }
 
-        for id in added_ids {
+        for &id in &added_ids {
             self.spawn_probe_and_thumbnail(id, cx);
         }
 
         self.persist_last_session();
         self.status_notice = (!imf_notes.is_empty()).then(|| imf_notes.join(" · "));
         cx.notify();
+        added_ids
     }
 
     /// Rewraps the P2 shots of a drop one by one, with progress and Cancel in the P2 overlay
     /// (Swift `P2CardImporter.resolveCards`), then hands the drop's paths, with rewrapped
     /// shots in place of their card files, to `finish`. Problems show in the failure capsule.
+    /// One drop is prepared at a time; a drop made meanwhile (ordinary files and all) waits
+    /// for its turn, so nothing is lost, not even watch-folder files the scanner has marked.
     fn resolve_p2_drop(
         &mut self,
         plan: amc_media::camera_card::P2DropPlan,
         finish: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.p2_import_progress.is_some() {
-            self.status_notice = Some("Wait until the P2 clips being prepared are done, then add more.".into());
-            cx.notify();
-            return;
-        }
-        let mut notes = Vec::new();
-        if plan.has_unread_files() {
-            notes.push("Some P2 clip metadata couldn't be read. Those files were added as they are.".to_string());
-        }
-        match plan.incomplete.as_slice() {
-            [] => {}
-            [one] => notes.push(format!(
-                "P2 clip {one} is missing part of its recording. Import all of its cards together to join it."
-            )),
-            many => notes.push(format!(
-                "P2 clips {} are missing parts of their recordings. Import all of their cards together to join them.",
-                many.join(", ")
-            )),
-        }
         if plan.shots.is_empty() {
+            let notes = p2_plan_notes(&plan);
             self.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
             finish(self, plan.resolve(&[]), cx);
             return;
         }
+        if self.p2_import_cancel.is_some() {
+            self.p2_pending_drops.push_back(PendingP2Drop {
+                plan,
+                finish: Box::new(finish),
+            });
+            self.status_notice =
+                Some("These P2 clips will be prepared when the ones in progress are done.".into());
+            cx.notify();
+            return;
+        }
+        self.start_p2_preparation(plan, Box::new(finish), cx);
+    }
+
+    /// The P2 overlay's Cancel: stops the preparation in progress (shots it finished and the
+    /// drop's other files are still added) and starts the next waiting drop.
+    pub(super) fn cancel_p2_preparation(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.p2_import_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.p2_import_progress = None;
+        self.start_next_p2_drop(cx);
+        cx.notify();
+    }
+
+    fn start_next_p2_drop(&mut self, cx: &mut Context<Self>) {
+        if self.p2_import_cancel.is_none()
+            && let Some(next) = self.p2_pending_drops.pop_front()
+        {
+            self.start_p2_preparation(next.plan, next.finish, cx);
+        }
+    }
+
+    fn start_p2_preparation(
+        &mut self,
+        plan: amc_media::camera_card::P2DropPlan,
+        finish: P2DropFinish,
+        cx: &mut Context<Self>,
+    ) {
+        // A cancelled task can still be winding down when the next one starts; the
+        // generation keeps it from clearing the new task's overlay when it ends.
+        self.p2_import_generation += 1;
+        let generation = self.p2_import_generation;
+        let mut notes = p2_plan_notes(&plan);
         let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
         self.p2_import_cancel = Some(cancel.clone());
         self.p2_import_progress = Some((0.0, "Preparing P2 clips…".into()));
@@ -1806,7 +1840,7 @@ impl ConverterAppView {
                         let count = shots.len();
                         let frac = done as f32 / total;
                         let _ = this.update(cx, |view, cx| {
-                            if view.p2_import_progress.is_some() {
+                            if view.p2_import_generation == generation && view.p2_import_progress.is_some() {
                                 view.p2_import_progress =
                                     Some((frac, format!("Preparing P2 clip {} of {count} ({name})…", idx + 1)));
                                 cx.notify();
@@ -1831,10 +1865,18 @@ impl ConverterAppView {
                 notes.push(format!("Couldn't prepare P2 clip(s): {}.", failures.join(", ")));
             }
             let _ = this.update(cx, |view, cx| {
-                view.p2_import_progress = None;
-                view.p2_import_cancel = None;
-                view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+                let current = view.p2_import_generation == generation;
+                if current {
+                    view.p2_import_progress = None;
+                    view.p2_import_cancel = None;
+                }
+                if current || !notes.is_empty() {
+                    view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+                }
                 finish(view, plan.resolve(&results), cx);
+                if current {
+                    view.start_next_p2_drop(cx);
+                }
             });
         })
         .detach();
@@ -2773,6 +2815,34 @@ impl ConverterAppView {
 
 }
 
+/// Adds a P2 drop's resolved paths to the queue or a group.
+type P2DropFinish = Box<dyn FnOnce(&mut ConverterAppView, Vec<PathBuf>, &mut Context<ConverterAppView>)>;
+
+/// A P2 drop waiting for the preparation in progress to end (see `resolve_p2_drop`).
+pub(super) struct PendingP2Drop {
+    plan: amc_media::camera_card::P2DropPlan,
+    finish: P2DropFinish,
+}
+
+/// Notes for the P2 failure capsule about a drop's unreadable and incomplete shots.
+fn p2_plan_notes(plan: &amc_media::camera_card::P2DropPlan) -> Vec<String> {
+    let mut notes = Vec::new();
+    if plan.has_unread_files() {
+        notes.push("Some P2 clip metadata couldn't be read. Those files were added as they are.".to_string());
+    }
+    match plan.incomplete.as_slice() {
+        [] => {}
+        [one] => notes.push(format!(
+            "P2 clip {one} is missing part of its recording. Import all of its cards together to join it."
+        )),
+        many => notes.push(format!(
+            "P2 clips {} are missing parts of their recordings. Import all of their cards together to join them.",
+            many.join(", ")
+        )),
+    }
+    notes
+}
+
 /// Takes the dragged clips out of the ungrouped queue and their groups, in
 /// order. Clips that are encoding or downloading stay put unless they only
 /// move within the ungrouped queue; clips already in `target_group` and clips
@@ -2805,12 +2875,15 @@ pub(super) fn take_dragged_queue_items(
             continue;
         };
         let mut item = g.items.remove(pos);
-        // Swift `clearGroupOutputNameIndex`: group naming no longer applies.
+        // Swift `clearGroupOutputNameIndex`: group naming no longer applies, though a
+        // finished clip keeps the `_2` name its output already has.
         if g.sequential_naming_enabled {
             item.custom_output_stem = None;
             g.normalize_sequential_naming();
         }
-        item.output_name_index = None;
+        if item.status != ConversionStatus::Done {
+            item.output_name_index = None;
+        }
         moved.push(item);
     }
     moved

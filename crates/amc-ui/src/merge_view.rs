@@ -43,6 +43,9 @@ pub enum MergeEvent {
         clips: Vec<MergeClip>,
         markers: Vec<TimelineMarker>,
         master_name: String,
+        /// The group's clips as the editor last loaded or saved them, so the save can keep
+        /// queue changes made since (see `reconcile_timeline_save_with_group`).
+        loaded_item_ids: Vec<QueueItemId>,
     },
     Completed {
         output_path: PathBuf,
@@ -193,6 +196,24 @@ impl GroupBaseline {
                 .zip(clips)
                 .all(|(a, b)| a.id == b.id && a.path == b.path && a.trim == b.trim);
         !same_clips || self.markers != markers || self.name != name
+    }
+
+    /// Aligns the saved trims to keyframes like the timeline's (Stream Copy) and re-anchors
+    /// the saved markers the same way, so an untouched editor stays clean.
+    fn align_to_keyframes(&mut self, path: Option<&Path>, keyframes: &HashMap<PathBuf, KeyframeIndex>) {
+        let mut changed = false;
+        for clip in self.clips.iter_mut() {
+            if path.is_some_and(|p| p != clip.path) {
+                continue;
+            }
+            if let Some(index) = keyframes.get(&clip.path) {
+                changed |= StitchingTimeline::align_trims_to_keyframes(clip, index);
+            }
+        }
+        if changed {
+            let clips = &self.clips;
+            self.markers.retain_mut(|m| m.resync_to_clips(clips));
+        }
     }
 
     /// Drops a clip that was moved out of the group and re-anchors the saved markers, as
@@ -762,14 +783,7 @@ impl MergeView {
             }
         }
         if let Some(base) = self.group_baseline.as_mut() {
-            for clip in base.clips.iter_mut() {
-                if path.is_some_and(|p| p != clip.path) {
-                    continue;
-                }
-                if let Some(index) = self.clip_keyframes.get(&clip.path) {
-                    StitchingTimeline::align_trims_to_keyframes(clip, index);
-                }
-            }
+            base.align_to_keyframes(path, &self.clip_keyframes);
         }
         if changed {
             self.resync_markers_to_clips();
@@ -832,6 +846,8 @@ impl MergeView {
         self.clip_waveforms.retain(|p, _| active_paths.contains(p));
         self.clip_audio_meters.retain(|p, _| active_paths.contains(p));
         self.clip_keyframes.retain(|p, _| active_paths.contains(p));
+        // Forget requests with the indices, or a clip seen before is never scanned again.
+        self.keyframes_requested.retain(|p| active_paths.contains(p));
         self.visuals_requested.retain(|p| active_paths.contains(p));
         self.clip_audio_layouts.retain(|p, _| active_paths.contains(p));
         self.clip_stream_meters.retain(|(p, _), _| active_paths.contains(p));
@@ -853,10 +869,46 @@ impl MergeView {
             self.mode = MergeMode::Reencode;
         }
         self.schedule_clip_visuals(cx);
+        self.probe_clips_without_duration(cx);
         if !self.clips.is_empty() {
             self.seek_sequence(0.0, false, cx);
         }
         cx.notify();
+    }
+
+    /// Probes clips loaded before their metadata was known (a capture or queue item still
+    /// being probed, or a load that waited behind the unsaved-edits prompt), so they don't
+    /// show as one-second clips.
+    fn probe_clips_without_duration(&mut self, cx: &mut Context<Self>) {
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let paths: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .filter(|c| c.source_duration.is_none_or(|d| !d.is_finite() || d <= 0.0))
+            .filter(|c| seen.insert(c.path.clone()))
+            .map(|c| c.path.clone())
+            .collect();
+        for path in paths {
+            let ffprobe = ffprobe.clone();
+            cx.spawn(async move |this, cx| {
+                let probe_path = path.clone();
+                let meta = cx
+                    .background_executor()
+                    .spawn(async move { probe_file(&ffprobe, &probe_path).ok() })
+                    .await;
+                let Some(meta) = meta else {
+                    return;
+                };
+                let probed = MergeClip::from_metadata(Uuid::new_v4(), path.clone(), TrimPlan::default(), Some(&meta));
+                let _ = this.update(cx, |view, cx| {
+                    view.update_clip_metadata_by_path(&path, &probed, cx);
+                });
+            })
+            .detach();
+        }
     }
 
     fn schedule_clip_visuals(&mut self, cx: &mut Context<Self>) {
@@ -1276,28 +1328,36 @@ impl MergeView {
         probed: &MergeClip,
         cx: &mut Context<Self>,
     ) {
+        let copy_metadata = |clip: &mut MergeClip| {
+            clip.source_duration = probed.source_duration;
+            clip.has_video = probed.has_video;
+            clip.has_audio = probed.has_audio;
+            clip.video_codec = probed.video_codec.clone();
+            clip.dimensions = probed.dimensions;
+            clip.fps = probed.fps;
+            clip.pixel_format = probed.pixel_format.clone();
+            clip.audio_codec = probed.audio_codec.clone();
+            clip.audio_sample_rate = probed.audio_sample_rate;
+            clip.audio_channels = probed.audio_channels;
+            clip.start_timecode = probed.start_timecode.clone();
+            clip.pixel_aspect_ratio = probed.pixel_aspect_ratio.clone();
+        };
         let mut updated = false;
-        for clip in &mut self.clips {
-            if clip.path == path {
-                clip.source_duration = probed.source_duration;
-                clip.has_video = probed.has_video;
-                clip.has_audio = probed.has_audio;
-                clip.video_codec = probed.video_codec.clone();
-                clip.dimensions = probed.dimensions;
-                clip.fps = probed.fps;
-                clip.pixel_format = probed.pixel_format.clone();
-                clip.audio_codec = probed.audio_codec.clone();
-                clip.audio_sample_rate = probed.audio_sample_rate;
-                clip.audio_channels = probed.audio_channels;
-                clip.start_timecode = probed.start_timecode.clone();
-                clip.pixel_aspect_ratio = probed.pixel_aspect_ratio.clone();
-                updated = true;
-            }
+        for clip in self.clips.iter_mut().filter(|c| c.path == path) {
+            copy_metadata(clip);
+            updated = true;
+        }
+        // The saved copy needs the duration too, or Stream Copy keyframe alignment would
+        // move only the timeline's trims and count as an edit.
+        if let Some(base) = self.group_baseline.as_mut() {
+            base.clips.iter_mut().filter(|c| c.path == path).for_each(copy_metadata);
         }
         if updated {
             if let Some(first_fps) = self.clips.iter().find_map(|c| c.fps) {
                 self.fps = nearest_merge_fps(first_fps);
             }
+            // Trims align to keyframes only once the clip's duration is known.
+            self.stream_copy_trims_aligned = false;
             cx.notify();
         }
     }
@@ -1447,11 +1507,17 @@ impl MergeView {
             return;
         };
         self.pause_playback(cx);
+        let loaded_item_ids = self
+            .group_baseline
+            .as_ref()
+            .map(|b| b.clips.iter().map(|c| c.id).collect())
+            .unwrap_or_default();
         cx.emit(MergeEvent::SaveGroupEdits {
             group_id,
             clips: self.clips.clone(),
             markers: self.markers.clone(),
             master_name: self.resolved_stem(cx),
+            loaded_item_ids,
         });
     }
 
@@ -6338,6 +6404,47 @@ mod tests {
         assert!(base.differs_from(&clips[..1], &markers, "Show"));
         assert!(base.differs_from(&clips, &[], "Show"));
         assert!(base.differs_from(&clips, &markers, "Show 2"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn keyframe_alignment_keeps_an_untouched_group_clean() {
+        let clip = |name: &str| {
+            let mut c = MergeClip::from_metadata(
+                uuid::Uuid::new_v4(),
+                PathBuf::from(format!("/card/{name}.mts")),
+                TrimPlan::default(),
+                None,
+            );
+            c.source_duration = Some(10.0);
+            c
+        };
+        let mut clips = vec![clip("A"), clip("B")];
+        clips[0].trim.start = Some(1.2);
+        let mut marker = TimelineMarker::new(10.8, "On B");
+        marker.clip_id = Some(clips[1].id);
+        marker.source_time = Some(2.0);
+        let mut base = GroupBaseline {
+            clips: clips.clone(),
+            markers: vec![marker.clone()],
+            name: "Show".into(),
+        };
+        let keyframes: HashMap<PathBuf, KeyframeIndex> = clips
+            .iter()
+            .map(|c| (c.path.clone(), KeyframeIndex::from_unsorted((0..10).map(f64::from).collect())))
+            .collect();
+
+        // The editor aligns its copy the way `align_stream_copy_trims` does.
+        let mut editor_clips = clips.clone();
+        for c in editor_clips.iter_mut() {
+            StitchingTimeline::align_trims_to_keyframes(c, &keyframes[&c.path]);
+        }
+        let mut editor_markers = vec![marker];
+        editor_markers.retain_mut(|m| m.resync_to_clips(&editor_clips));
+        assert_eq!(editor_clips[0].trim.start, Some(1.0));
+        assert!((editor_markers[0].sequence_time - 11.0).abs() < 1e-9);
+
+        base.align_to_keyframes(None, &keyframes);
+        assert!(!base.differs_from(&editor_clips, &editor_markers, "Show"));
     }
 
     #[::core::prelude::v1::test]

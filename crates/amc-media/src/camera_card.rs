@@ -746,16 +746,24 @@ pub fn check_p2_rewrap_space(
 /// Removes P2 rewraps not imported for `retention` (Swift `P2ClipRewrapper.removeStale`,
 /// run at launch): every file of a shot whose newest file is that old, abandoned partial
 /// rewraps and segment folders, and Matroska rewraps an MXF rewrap has superseded.
-/// Returns how many entries were removed.
+/// Shots with a file in `in_use` (the queue, its groups or the saved session) are kept
+/// whole, since the card they came from may be gone. Returns how many entries were removed.
 pub fn prune_p2_rewrap_cache(
     cache_dir: &Path,
     now: std::time::SystemTime,
     retention: std::time::Duration,
+    in_use: &std::collections::HashSet<PathBuf>,
 ) -> usize {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return 0;
     };
+    let shot_key = |name: &str| name.split('.').next().unwrap_or(name).to_string();
+    let used_keys: HashSet<String> = in_use
+        .iter()
+        .filter(|p| p.parent() == Some(cache_dir))
+        .filter_map(|p| p.file_name()?.to_str().map(shot_key))
+        .collect();
     let is_stale = |modified: Option<std::time::SystemTime>| {
         modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= retention))
     };
@@ -784,7 +792,10 @@ pub fn prune_p2_rewrap_cache(
             }
             continue;
         }
-        let key = name.split('.').next().unwrap_or(name).to_string();
+        let key = shot_key(name);
+        if used_keys.contains(&key) {
+            continue;
+        }
         shots.entry(key).or_default().push((path, modified));
     }
     for (key, files) in shots {
@@ -1518,7 +1529,14 @@ mod tests {
         write("P2-MKV-1.mkv.amc-fallback", now);
         write("P2-MKV-1.tmp.1234.mkv", old);
 
-        let removed = prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION);
+        // An old shot the queue or saved session still uses, whose card may be gone.
+        write("P2-USED-1.mxf", old);
+        write("P2-USED-1.mxf.amc-p2-card-root", old);
+        write("P2-USED-1.mkv", old);
+        let in_use: std::collections::HashSet<PathBuf> =
+            [dir.path().join("P2-USED-1.mxf"), PathBuf::from("/elsewhere/P2-OLD-1.mxf")].into();
+
+        let removed = prune_p2_rewrap_cache(dir.path(), now, P2_REWRAP_RETENTION, &in_use);
         assert_eq!(removed, 5);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -1526,8 +1544,19 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["P2-MKV-1.mkv", "P2-MKV-1.mkv.amc-fallback", "P2-NEW-2.mxf"]);
-        assert_eq!(prune_p2_rewrap_cache(&dir.path().join("missing"), now, P2_REWRAP_RETENTION), 0);
+        assert_eq!(
+            left,
+            [
+                "P2-MKV-1.mkv",
+                "P2-MKV-1.mkv.amc-fallback",
+                "P2-NEW-2.mxf",
+                "P2-USED-1.mkv",
+                "P2-USED-1.mxf",
+                "P2-USED-1.mxf.amc-p2-card-root",
+            ]
+        );
+        let missing = dir.path().join("missing");
+        assert_eq!(prune_p2_rewrap_cache(&missing, now, P2_REWRAP_RETENTION, &Default::default()), 0);
     }
 
     #[test]

@@ -574,6 +574,44 @@ fn format_conformance_fps_expr(fps: f64) -> String {
     }
 }
 
+/// The scale/pad chain that gives `clip` the reference's stored size and pixel aspect
+/// ratio without distorting it. The clip is made square-pixel first, fitted and padded
+/// into the reference's display size (stored width × SAR), then squeezed to the stored
+/// size and tagged with the reference SAR, so the display aspect matches the reference.
+/// A clip that already has the reference geometry is only tagged.
+fn conformance_geometry_filter(clip: &MergeClip, target: &ConformanceTarget) -> String {
+    let (w, h) = (target.width, target.height);
+    let target_par = target
+        .pixel_aspect_ratio
+        .as_ref()
+        .filter(|par| par.numerator > 0 && par.denominator > 0);
+    let sar = target_par
+        .map(|par| format!("{}/{}", par.numerator, par.denominator))
+        .unwrap_or_else(|| "1".to_string());
+    if clip.dimensions == Some((w, h))
+        && merge_pixel_aspect_ratios_match(clip.pixel_aspect_ratio.as_ref(), target_par)
+    {
+        return format!("setsar={sar}");
+    }
+    let display_w = match target_par {
+        Some(par) => {
+            let exact = f64::from(w) * par.numerator as f64 / par.denominator as f64;
+            (((exact / 2.0).round() as u32) * 2).max(2)
+        }
+        None => w,
+    };
+    let mut vf = format!(
+        "scale='trunc(iw*sar/2)*2':ih,setsar=1,\
+         scale={display_w}:{h}:force_original_aspect_ratio=decrease,\
+         pad={display_w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+    );
+    if display_w != w {
+        vf.push_str(&format!(",scale={w}:{h}"));
+    }
+    vf.push_str(&format!(",setsar={sar}"));
+    vf
+}
+
 pub fn build_clip_conformance_command_with_hw(
     clip: &MergeClip,
     target: &ConformanceTarget,
@@ -697,18 +735,9 @@ pub fn build_clip_conformance_command_with_hw(
     }
 
     if target.has_video {
-        let w = target.width;
-        let h = target.height;
         let fps_expr = format_conformance_fps_expr(target.fps);
-        let sar = target
-            .pixel_aspect_ratio
-            .as_ref()
-            .filter(|par| par.numerator > 0 && par.denominator > 0)
-            .map(|par| format!("{}/{}", par.numerator, par.denominator))
-            .unwrap_or_else(|| "1".to_string());
-        let mut vf = format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar={sar},fps={fps_expr}"
-        );
+        let geometry = conformance_geometry_filter(clip, target);
+        let mut vf = format!("{geometry},fps={fps_expr}");
 
         // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder, honoring hardware_accel when applicable
         let prores_profile = match codec_lc.as_str() {
@@ -1588,6 +1617,60 @@ pub struct GroupTimelineSave {
     pub reset_item_ids: Vec<QueueItemId>,
 }
 
+/// Fits a Timeline Editor save to queue changes made since the editor loaded the group.
+///
+/// `loaded_ids` are the group's clip ids the editor started from and `taken_ids` the ids
+/// used outside the group. Editor clips the queue has since moved out of the group (or
+/// removed), pieces split from them, and clips whose id is now used elsewhere are left
+/// out, so a save never brings a moved clip back or duplicates an id. Group items the
+/// editor never saw (added in the queue meanwhile) are kept after the editor's clips.
+/// Markers are re-anchored to the clips that remain.
+pub fn reconcile_timeline_save_with_group(
+    group: &crate::group::EncodingGroup,
+    clips: &[MergeClip],
+    markers: &[TimelineMarker],
+    loaded_ids: &std::collections::HashSet<QueueItemId>,
+    taken_ids: &std::collections::HashSet<QueueItemId>,
+) -> (Vec<MergeClip>, Vec<TimelineMarker>) {
+    use std::collections::HashSet;
+    let group_ids: HashSet<QueueItemId> = group.items.iter().map(|i| i.id).collect();
+    let group_paths: HashSet<&Path> = group.items.iter().map(|i| i.source_path.as_path()).collect();
+    let removed_paths: HashSet<&Path> = clips
+        .iter()
+        .filter(|c| loaded_ids.contains(&c.id) && !group_ids.contains(&c.id))
+        .map(|c| c.path.as_path())
+        .filter(|p| !group_paths.contains(p))
+        .collect();
+    let mut kept: Vec<MergeClip> = clips
+        .iter()
+        .filter(|c| {
+            if group_ids.contains(&c.id) {
+                return true;
+            }
+            let left_group = loaded_ids.contains(&c.id);
+            let split_from_left = removed_paths.contains(c.path.as_path());
+            !left_group && !split_from_left && !taken_ids.contains(&c.id)
+        })
+        .cloned()
+        .collect();
+    let editor_ids: HashSet<QueueItemId> = clips.iter().map(|c| c.id).collect();
+    kept.extend(
+        group
+            .items
+            .iter()
+            .filter(|i| !loaded_ids.contains(&i.id) && !editor_ids.contains(&i.id))
+            .map(|i| {
+                MergeClip::from_metadata(i.id, i.source_path.clone(), i.trim.clone(), i.metadata.as_ref())
+            }),
+    );
+    let mut markers = markers.to_vec();
+    let unchanged = kept.len() == clips.len() && kept.iter().zip(clips).all(|(a, b)| a.id == b.id);
+    if !unchanged {
+        markers.retain_mut(|m| m.resync_to_clips(&kept));
+    }
+    (kept, markers)
+}
+
 /// Writes Timeline Editor clips, markers and name back into `group`.
 ///
 /// A merged output depends on every clip, the order, the markers and the group name, so any
@@ -1678,22 +1761,35 @@ impl MergePlan {
 
     /// Generates an FFmpeg concat demuxer manifest (`ffconcat version 1.0`).
     pub fn build_concat_list_content(&self) -> String {
+        self.build_concat_list_content_with_start_times(&[])
+    }
+
+    /// [`Self::build_concat_list_content`] for clips whose container timestamps don't start
+    /// at zero. Trims count from the start of the file, like `-ss` before `-i`, but concat
+    /// `inpoint`/`outpoint` are file timestamps, so `start_times[i]` (clip `i`'s container
+    /// start time; missing entries count as zero) is added to them.
+    pub fn build_concat_list_content_with_start_times(&self, start_times: &[f64]) -> String {
         let mut out = String::from("ffconcat version 1.0\n");
-        for clip in &self.clips {
+        for (idx, clip) in self.clips.iter().enumerate() {
             let escaped = clip
                 .path
                 .to_string_lossy()
                 .replace('\'', "'\\''");
+            let offset = start_times
+                .get(idx)
+                .copied()
+                .filter(|t| t.is_finite())
+                .unwrap_or(0.0);
             out.push_str(&format!("file '{escaped}'\n"));
             if let Some(start) = clip.trim.start
                 && start > 0.0005
             {
-                out.push_str(&format!("inpoint {start:.3}\n"));
+                out.push_str(&format!("inpoint {:.3}\n", (start + offset).max(0.0)));
             }
             if let Some(end) = clip.trim.end
                 && end > 0.0005
             {
-                out.push_str(&format!("outpoint {end:.3}\n"));
+                out.push_str(&format!("outpoint {:.3}\n", (end + offset).max(0.0)));
             }
         }
         out
@@ -2767,6 +2863,52 @@ mod tests {
     }
 
     #[test]
+    fn stale_timeline_save_keeps_queue_changes_and_never_duplicates_ids() {
+        use std::collections::HashSet;
+        let mut group = done_group(false);
+        // The editor loaded a, b, c and split b.
+        let loaded = group_clips(&group);
+        let loaded_ids: HashSet<QueueItemId> = loaded.iter().map(|c| c.id).collect();
+        let mut clips = loaded.clone();
+        let mut b_tail = clips[1].clone();
+        b_tail.id = Uuid::new_v4();
+        b_tail.trim = TrimPlan { start: Some(2.0), end: None };
+        clips[1].trim = TrimPlan { start: None, end: Some(2.0) };
+        clips.insert(2, b_tail);
+        let added = Uuid::new_v4();
+        let mut from_disk = sample_clip("/tmp/new.mp4", 4.0);
+        from_disk.id = added;
+        clips.push(from_disk);
+
+        // Meanwhile the queue moved b out of the group and added d to it.
+        let b = group.items.remove(1);
+        let taken: HashSet<QueueItemId> = [b.id].into_iter().collect();
+        let d = crate::queue::QueueItem::new(PathBuf::from("/tmp/d.mp4"));
+        let d_id = d.id;
+        group.items.push(d);
+
+        let (saved, _) = reconcile_timeline_save_with_group(&group, &clips, &[], &loaded_ids, &taken);
+        let ids: Vec<QueueItemId> = saved.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![loaded[0].id, loaded[2].id, added, d_id]);
+
+        apply_timeline_edits_to_group(&mut group, &saved, &[], "");
+        let group_ids: HashSet<QueueItemId> = group.items.iter().map(|i| i.id).collect();
+        assert_eq!(group_ids.len(), group.items.len());
+        assert!(!group_ids.contains(&b.id), "the moved clip stays out of the group");
+        assert!(group_ids.contains(&d_id), "the clip added in the queue stays in the group");
+
+        // Nothing changed in the queue: the save is the editor's timeline as it is.
+        let group = done_group(true);
+        let clips = group_clips(&group);
+        let ids: HashSet<QueueItemId> = clips.iter().map(|c| c.id).collect();
+        let markers = vec![TimelineMarker::new(1.0, "Note")];
+        let (saved, saved_markers) =
+            reconcile_timeline_save_with_group(&group, &clips, &markers, &ids, &HashSet::new());
+        assert_eq!(saved, clips);
+        assert_eq!(saved_markers, markers);
+    }
+
+    #[test]
     fn saving_timeline_edits_resets_only_changed_clips_without_a_merge() {
         use crate::queue::ConversionStatus;
         let mut group = done_group(false);
@@ -2878,6 +3020,62 @@ mod tests {
         assert!(!merge_pixel_aspect_ratios_match(None, Ratio::new(4, 3).as_ref()));
     }
 
+    fn conformance_vf(clip: &MergeClip, target: &ConformanceTarget) -> String {
+        let cmd = build_clip_conformance_command(clip, target, Path::new("/tmp/out.mp4"));
+        let idx = cmd.args.iter().position(|a| a == "-vf").expect("video filter");
+        cmd.args[idx + 1].clone()
+    }
+
+    #[test]
+    fn conformance_keeps_display_aspect_with_anamorphic_reference() {
+        // 1440x1080 with 4:3 pixels (HDV) displays as 16:9.
+        let mut reference = sample_clip("/tmp/hdv.mxf", 5.0);
+        reference.dimensions = Some((1440, 1080));
+        reference.pixel_aspect_ratio = Ratio::new(4, 3);
+        reference.video_codec = Some("mpeg2video".into());
+        let square = sample_clip("/tmp/square.mp4", 5.0);
+        let target = analyze_conformance(&[reference.clone(), square.clone()], 0)
+            .target
+            .unwrap();
+
+        // Square pixels first, fit and pad into the 1920x1080 display size, then squeeze to
+        // the stored 1440x1080 and tag 4:3, so a 16:9 clip stays 16:9.
+        assert_eq!(
+            conformance_vf(&square, &target),
+            "scale='trunc(iw*sar/2)*2':ih,setsar=1,\
+             scale=1920:1080:force_original_aspect_ratio=decrease,\
+             pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,\
+             scale=1440:1080,setsar=4/3,fps=25"
+        );
+
+        // Same stored size but square pixels (4:3 display): pillarboxed, not stretched.
+        let mut same_size = square.clone();
+        same_size.dimensions = Some((1440, 1080));
+        assert!(conformance_vf(&same_size, &target).starts_with("scale='trunc(iw*sar/2)*2':ih,setsar=1,"));
+
+        // A clip that already has the reference geometry is only tagged.
+        let mut matching = reference.clone();
+        matching.video_codec = Some("h264".into());
+        assert_eq!(conformance_vf(&matching, &target), "setsar=4/3,fps=25");
+    }
+
+    #[test]
+    fn conformance_to_square_reference_desqueezes_anamorphic_clips() {
+        let reference = sample_clip("/tmp/square.mp4", 5.0);
+        let mut anamorphic = sample_clip("/tmp/hdv.mxf", 5.0);
+        anamorphic.dimensions = Some((1440, 1080));
+        anamorphic.pixel_aspect_ratio = Ratio::new(4, 3);
+        let target = analyze_conformance(&[reference, anamorphic.clone()], 0)
+            .target
+            .unwrap();
+        assert_eq!(
+            conformance_vf(&anamorphic, &target),
+            "scale='trunc(iw*sar/2)*2':ih,setsar=1,\
+             scale=1920:1080:force_original_aspect_ratio=decrease,\
+             pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=25"
+        );
+    }
+
     #[test]
     fn builds_concat_manifest_with_trims() {
         let mut c1 = sample_clip("/tmp/clip's 1.mp4", 5.0);
@@ -2900,6 +3098,12 @@ mod tests {
         assert!(manifest.contains("inpoint 1.000"));
         assert!(manifest.contains("outpoint 4.000"));
         assert!((plan.total_duration() - 6.0).abs() < 1e-6);
+
+        // Concat in/out points are file timestamps: a clip whose container starts at 1.48 s
+        // (MTS) is cut 1.48 s later in file time, so the cut matches the 0-based trim.
+        let offset = plan.build_concat_list_content_with_start_times(&[1.48, 0.0]);
+        assert!(offset.contains("inpoint 2.480\noutpoint 5.480\n"), "{offset}");
+        assert_eq!(plan.build_concat_list_content_with_start_times(&[]), manifest);
     }
 
     #[test]
