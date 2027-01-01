@@ -679,6 +679,7 @@ impl ConverterAppView {
                     for id in new_ids {
                         this.spawn_probe_and_thumbnail(id, cx);
                     }
+                    this.persist_last_session();
                 }
                 // The editor now matches the group (or the group is gone); stop guarding.
                 this.merge_view.update(cx, |mv, cx| {

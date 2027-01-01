@@ -516,42 +516,9 @@ fn collect_recursive_depth(
 }
 
 /// Local offset east of UTC, in seconds, at the UTC instant `epoch_secs` (daylight saving
-/// included). Falls back to UTC where the platform offers no zone database.
+/// included), from the shared core helper, which also covers Windows.
 pub fn local_utc_offset_at(epoch_secs: i64) -> i64 {
-    #[cfg(unix)]
-    {
-        #[repr(C)]
-        struct Tm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            tm_gmtoff: isize,
-            tm_zone: *const std::ffi::c_char,
-        }
-        unsafe extern "C" {
-            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
-        }
-        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
-        // SAFETY: `localtime_r` only writes the caller-owned `tm` and reads `epoch_secs`.
-        let ptr = unsafe { localtime_r(&epoch_secs, tm.as_mut_ptr()) };
-        if !ptr.is_null() {
-            // SAFETY: a non-null result means `tm` was fully written.
-            let tm = unsafe { tm.assume_init() };
-            return tm.tm_gmtoff as i64;
-        }
-        0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = epoch_secs;
-        0
-    }
+    amc_core::local_utc_offset_at(epoch_secs)
 }
 
 /// Name of the time zone recording days are grouped in (`Europe/Oslo`), or `UTC+02:00`
