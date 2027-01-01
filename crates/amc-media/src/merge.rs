@@ -1,8 +1,8 @@
 use crate::bmx::parse_bmx_progress_line;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
-    FfmpegProgress, MarkerExportFormat, MergeClip, MergeMode, MergePlan, MergePlanError,
-    PresetOptions, TimelineMarker, TrimPlan, analyze_conformance,
+    ExportPreset, FfmpegProgress, HardwareAccel, MarkerExportFormat, MergeClip, MergeMode,
+    MergePlan, MergePlanError, PresetOptions, TimelineMarker, TrimPlan, analyze_conformance,
     build_clip_conformance_command_with_hw,
     export_timeline_markers, offset_timecode_by_seconds,
 };
@@ -51,6 +51,10 @@ pub struct MergeRunOptions {
     pub ignore_stitch_timecode_trim_offset: bool,
     /// Optional user timeline markers placed in the Stitching Editor.
     pub markers: Vec<TimelineMarker>,
+    /// When sources already contain chapters, replace them with clip-boundary chapters
+    /// instead of keeping them (Swift asks each time). Defaults to keeping them; headless
+    /// and unattended runs must never replace existing chapters.
+    pub replace_existing_chapters: bool,
 }
 
 impl Default for MergeRunOptions {
@@ -60,6 +64,7 @@ impl Default for MergeRunOptions {
             export_stitch_markers: false,
             ignore_stitch_timecode_trim_offset: false,
             markers: Vec::new(),
+            replace_existing_chapters: false,
         }
     }
 }
@@ -97,36 +102,89 @@ pub fn run_merge_with_options<F>(
     options: &PresetOptions,
     run_opts: &MergeRunOptions,
     cancel: CancelFlag,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(), MergeError>
 where
     F: FnMut(FfmpegProgress),
 {
+    run_merge_reporting(
+        ffmpeg_path,
+        bmxtranswrap_path,
+        plan,
+        options,
+        run_opts,
+        cancel,
+        on_progress,
+    )
+    .map(|_| ())
+}
+
+/// Tail shared by notices for MXF merges that fell back to FFmpeg.
+const MXF_FALLBACK_SUFFIX: &str = "Merged with FFmpeg instead, without camera metadata.";
+
+/// [`run_merge_with_options`] that also returns a notice when an MXF merge that could
+/// have kept camera metadata through `bmxtranswrap` was merged with FFmpeg instead
+/// (Swift's group `mergeNotice`): trims with the native trimmed merge turned off, or a
+/// native merge that couldn't run.
+pub fn run_merge_reporting<F>(
+    ffmpeg_path: &Path,
+    bmxtranswrap_path: Option<&Path>,
+    plan: &MergePlan,
+    options: &PresetOptions,
+    run_opts: &MergeRunOptions,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<Option<String>, MergeError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    let mut notice = None;
     match plan.mode {
         MergeMode::StreamCopy => {
-            let allow_bmx = plan.can_use_native_mxf_merge()
-                && (!plan.has_any_trims() || run_opts.native_mxf_trimmed_merge);
-            if allow_bmx
-                && let Some(bmx) = bmxtranswrap_path
-                && try_bmx_native_mxf_merge(
+            let native_possible = plan.can_use_native_mxf_merge() && bmxtranswrap_path.is_some();
+            let allow_bmx = native_possible && (!plan.has_any_trims() || run_opts.native_mxf_trimmed_merge);
+            if native_possible && !allow_bmx {
+                notice = Some(
+                    "Camera metadata was not kept because clips are trimmed. Turn on \u{201c}Native MXF Trimmed Merge\u{201d} in Settings to keep it."
+                        .to_string(),
+                );
+            }
+            if allow_bmx && let Some(bmx) = bmxtranswrap_path {
+                match try_bmx_native_mxf_merge(
                     bmx,
                     plan,
                     run_opts.ignore_stitch_timecode_trim_offset,
                     cancel.clone(),
                     &mut on_progress,
-                )?
-            {
-                if run_opts.export_stitch_markers {
-                    let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
+                )? {
+                    Ok(()) => {
+                        if run_opts.export_stitch_markers {
+                            let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
+                        }
+                        return Ok(None);
+                    }
+                    Err(reason) => notice = Some(reason),
                 }
-                return Ok(());
             }
 
             let mut list_file = tempfile::Builder::new()
                 .prefix("amc_concat_")
                 .suffix(".txt")
                 .tempfile()?;
-            let content = plan.build_concat_list_content();
+            // Concat in/out points are file timestamps while trims count from the file's
+            // start, so offset them for clips (MTS, broadcast TS) that don't start at zero.
+            let start_times: Vec<f64> = plan
+                .clips
+                .iter()
+                .map(|clip| {
+                    if clip.trim.start.is_some() || clip.trim.end.is_some() {
+                        container_start_time(ffmpeg_path, &clip.path)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let content = plan.build_concat_list_content_with_start_times(&start_times);
             list_file.write_all(content.as_bytes())?;
             list_file.flush()?;
 
@@ -142,7 +200,32 @@ where
     if run_opts.export_stitch_markers {
         let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
     }
-    Ok(())
+    Ok(notice)
+}
+
+/// A file's container start time, read from the `start:` FFmpeg prints for its input;
+/// 0 when unknown.
+fn container_start_time(ffmpeg_path: &Path, path: &Path) -> f64 {
+    Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_or(0.0, |out| parse_ffmpeg_input_start(&String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Parses `start: 1.480000` from FFmpeg's `Duration: …, start: …, bitrate: …` input line.
+fn parse_ffmpeg_input_start(stderr: &str) -> f64 {
+    stderr
+        .lines()
+        .filter(|line| line.trim_start().starts_with("Duration:"))
+        .find_map(|line| {
+            let rest = line.split("start:").nth(1)?;
+            rest.split(',').next()?.trim().parse::<f64>().ok()
+        })
+        .filter(|t| t.is_finite())
+        .unwrap_or(0.0)
 }
 
 /// Writes a DaVinci Resolve marker `.edl` sidecar next to the merged output and embeds FFmpeg
@@ -206,14 +289,37 @@ fn export_stitch_markers_after_merge(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "mkv") {
-        let ffmeta_body = export_timeline_markers(
-            &adjusted_clips,
-            &run_opts.markers,
-            plan.transition,
-            title,
-            fps,
-            MarkerExportFormat::FfmpegChapters,
-        );
+        // Sources with chapters keep them unless the user chose to replace them.
+        let source_chapters = if run_opts.replace_existing_chapters {
+            Vec::new()
+        } else {
+            read_source_chapters(ffmpeg_path, &plan.clips)
+        };
+        let ffmeta_body = if source_chapters.iter().any(|c| !c.is_empty()) {
+            let records = amc_core::merge::chapters_keeping_source_chapters(
+                &plan.clips,
+                &source_chapters,
+                &run_opts.markers,
+                plan.transition,
+            );
+            if records.iter().all(|r| r.is_manual) {
+                // The trims removed every existing chapter; leave the file's chapters alone
+                // rather than replacing them (Swift skips replacement here too).
+                return Ok(());
+            }
+            let overlap = plan.transition.duration_secs() * plan.clips.len().saturating_sub(1) as f64;
+            let total = (amc_core::StitchingTimeline::total_duration(&plan.clips) - overlap).max(0.0);
+            amc_core::marker_export::render_ffmetadata(&records, title, total)
+        } else {
+            export_timeline_markers(
+                &adjusted_clips,
+                &run_opts.markers,
+                plan.transition,
+                title,
+                fps,
+                MarkerExportFormat::FfmpegChapters,
+            )
+        };
         if let Ok(mut meta_file) = tempfile::Builder::new()
             .prefix("amc_chapters_")
             .suffix(".txt")
@@ -264,6 +370,34 @@ fn export_stitch_markers_after_merge(
         }
     }
     Ok(())
+}
+
+/// Reads each clip's chapters with the `ffprobe` next to `ffmpeg_path` (empty when unknown).
+fn read_source_chapters(ffmpeg_path: &Path, clips: &[MergeClip]) -> Vec<Vec<amc_core::Chapter>> {
+    let Some(ffprobe) =
+        crate::binaries::resolve_tool_alongside(ffmpeg_path.parent(), "ffprobe", "AMC_FFPROBE_PATH")
+    else {
+        return Vec::new();
+    };
+    clips
+        .iter()
+        .map(|clip| {
+            crate::probe::probe_file(&ffprobe, &clip.path)
+                .map(|meta| meta.chapters)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Encoder used to conform clips to the reference `codec`: H.264 and HEVC use their own
+/// per-codec settings, anything else (ProRes on VideoToolbox) the shared field the ProRes
+/// and Proxy settings edit.
+fn conformance_hardware_accel(options: &PresetOptions, codec: &str) -> HardwareAccel {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" | "avc3" => options.web_codec(ExportPreset::H264).hardware_accel,
+        "hevc" | "h265" | "hvc1" | "hev1" => options.web_codec(ExportPreset::H265).hardware_accel,
+        _ => options.hardware_accel,
+    }
 }
 
 /// Executes a smart conformance merge: keeps clips already matching `reference_index`
@@ -375,7 +509,7 @@ where
             clip,
             &target,
             &out_seg,
-            options.hardware_accel,
+            conformance_hardware_accel(options, &target.video_codec),
         );
         let base_frac = (step_idx as f64 / total_steps) * 0.85;
         let span = 0.85 / total_steps;
@@ -542,13 +676,15 @@ pub fn update_sony_nrt_xml_for_merge(xml: &str, total_frames: u64) -> String {
     result
 }
 
+/// Runs the native `bmxtranswrap` MXF merge. `Ok(Err(reason))` means it couldn't, and
+/// the caller falls back to FFmpeg; `reason` explains that to the user.
 fn try_bmx_native_mxf_merge<F>(
     bmxtranswrap_path: &Path,
     plan: &MergePlan,
     ignore_trim_tc_offset: bool,
     cancel: CancelFlag,
     on_progress: &mut F,
-) -> Result<bool, MergeError>
+) -> Result<Result<(), String>, MergeError>
 where
     F: FnMut(FfmpegProgress),
 {
@@ -568,7 +704,10 @@ where
         );
         for clip in &plan.clips {
             if !is_mxf_intra_coded_for_trim(mxf2raw.as_deref(), &clip.path) {
-                return Ok(false);
+                return Ok(Err(format!(
+                    "{} uses Long GOP video, which can only be cut on keyframes. {MXF_FALLBACK_SUFFIX}",
+                    clip.file_name()
+                )));
             }
         }
         let dir = tempfile::Builder::new()
@@ -621,7 +760,10 @@ where
                 },
             )?;
             if !ok || !seg_path.is_file() {
-                return Ok(false);
+                return Ok(Err(format!(
+                    "bmx could not rewrap {}. {MXF_FALLBACK_SUFFIX}",
+                    clip.file_name()
+                )));
             }
             paths.push(seg_path);
         }
@@ -752,12 +894,15 @@ where
             finished: true,
             ..Default::default()
         });
-        Ok(true)
+        Ok(Ok(()))
     } else {
         if !existed_before {
             let _ = std::fs::remove_file(&plan.output_path);
         }
-        Ok(false)
+        Ok(Err(
+            "bmx couldn't merge the MXF clips, so they were merged with FFmpeg and camera metadata was not kept."
+                .to_string(),
+        ))
     }
 }
 
@@ -853,6 +998,63 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use uuid::Uuid;
 
+    #[test]
+    fn conformance_encoder_follows_the_reference_codec_settings() {
+        let mut opts = PresetOptions {
+            // The ProRes / Proxy settings edit the shared encoder.
+            hardware_accel: HardwareAccel::VideoToolbox,
+            ..Default::default()
+        };
+        opts.web_codec_mut(ExportPreset::H264).unwrap().hardware_accel = HardwareAccel::Nvenc;
+        opts.web_codec_mut(ExportPreset::H265).unwrap().hardware_accel = HardwareAccel::Qsv;
+        assert_eq!(conformance_hardware_accel(&opts, "avc1"), HardwareAccel::Nvenc);
+        assert_eq!(conformance_hardware_accel(&opts, "HEVC"), HardwareAccel::Qsv);
+        assert_eq!(conformance_hardware_accel(&opts, "prores"), HardwareAccel::VideoToolbox);
+    }
+
+    #[test]
+    fn tv_hevc_merge_encodes_with_h265_settings() {
+        let clip = |name: &str| MergeClip {
+            id: Uuid::new_v4(),
+            path: PathBuf::from(name),
+            trim: TrimPlan::default(),
+            source_duration: Some(4.0),
+            has_video: true,
+            has_audio: true,
+            dimensions: Some((1920, 1080)),
+            video_codec: Some("h264".into()),
+            pixel_format: Some("yuv420p".into()),
+            fps: Some(25.0),
+            audio_codec: Some("aac".into()),
+            audio_sample_rate: Some(48000),
+            audio_channels: Some(2),
+            start_timecode: None,
+            pixel_aspect_ratio: None,
+        };
+        let plan = MergePlan {
+            clips: vec![clip("a.mp4"), clip("b.mp4")],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: PathBuf::from("/tmp/merged.mov"),
+            preset: ExportPreset::TvHevc,
+        };
+        let crf_after = |opts: &PresetOptions| {
+            let args = plan.build_reencode_command(opts).unwrap().args;
+            let pos = args.iter().position(|a| a == "-crf").expect("libx265 CRF");
+            args[pos + 1].clone()
+        };
+        let mut opts = PresetOptions::default();
+        let before = crf_after(&opts);
+        // VP9's settings edit the shared quality; they must not reach TV HEVC.
+        opts.quality = amc_core::CodecQualityLevel::Compact;
+        assert_eq!(crf_after(&opts), before);
+        let h265 = opts.web_codec_mut(ExportPreset::H265).unwrap();
+        h265.quality = amc_core::CodecQualityLevel::High;
+        assert_eq!(crf_after(&opts), amc_core::CodecQualityLevel::High.h265_crf().to_string());
+    }
+
     fn generate_clip(ffmpeg: &Path, path: &Path, color_expr: &str, freq: u32, dur: u32) {
         let status = Command::new(ffmpeg)
             .args([
@@ -879,6 +1081,85 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn reads_the_container_start_from_ffmpeg_input_info() {
+        let stderr = "Input #0, mpegts, from 'a.mts':\n  Duration: 00:00:06.00, start: 1.480000, bitrate: 84 kb/s\n";
+        assert_eq!(parse_ffmpeg_input_start(stderr), 1.48);
+        assert_eq!(parse_ffmpeg_input_start("  Duration: N/A, bitrate: N/A\n"), 0.0);
+        assert_eq!(parse_ffmpeg_input_start(""), 0.0);
+    }
+
+    #[test]
+    fn stream_copy_trims_count_from_the_start_of_offset_files() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // Matroska keeps the 1.48 s start offset (like camera MTS) and seeks exactly.
+        let clip_path = dir.path().join("offset.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=6:size=160x90:rate=25",
+                "-c:v",
+                "libx264",
+                "-g",
+                "25",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-output_ts_offset",
+                "1.48",
+            ])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!((container_start_time(&ffmpeg, &clip_path) - 1.48).abs() < 0.01);
+
+        let meta = probe_file(&ffprobe, &clip_path).unwrap();
+        let mut clip = MergeClip::from_metadata(Uuid::new_v4(), clip_path.clone(), TrimPlan::default(), Some(&meta));
+        // Keyframes every second from the start: 1.0 and 3.0 are keyframe cuts.
+        clip.trim = TrimPlan { start: Some(1.0), end: Some(3.0) };
+        let out = dir.path().join("out.mkv");
+        let plan = MergePlan {
+            clips: vec![clip],
+            mode: MergeMode::StreamCopy,
+            resolution: MergeResolution::MatchFirst,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: out.clone(),
+            preset: ExportPreset::StreamCopy,
+        };
+        run_merge(&ffmpeg, &plan, &PresetOptions::default(), Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let counted = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-count_packets",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let frames: u32 = String::from_utf8_lossy(&counted.stdout).trim().parse().unwrap();
+        // 2 s at 25 fps. Cutting at file time 1.0 instead would keep only 1.5 s.
+        assert!((49..=52).contains(&frames), "kept {frames} frames of a 50-frame trim");
     }
 
     #[test]
@@ -1066,6 +1347,7 @@ mod tests {
             export_stitch_markers: true,
             ignore_stitch_timecode_trim_offset: false,
             markers: vec![TimelineMarker::new(0.5, "Hero Moment")],
+            replace_existing_chapters: false,
         };
         run_merge_with_options(
             &ffmpeg,

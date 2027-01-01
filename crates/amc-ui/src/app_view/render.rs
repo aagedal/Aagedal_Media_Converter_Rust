@@ -1,3 +1,5 @@
+use super::merge_clips::{MERGE_CLIPS_HELP, MergeClipsState, is_merge_eligible};
+use crate::queue_card::DraggedQueueCard;
 use super::*;
 
 impl Render for ConverterAppView {
@@ -33,6 +35,13 @@ impl Render for ConverterAppView {
         let can_start = (QueueState::has_waiting(&self.items) || has_waiting_groups)
             && !self.is_converting;
         let has_resettable = QueueState::has_resettable(&self.items) || has_resettable_groups;
+        // Swift `evaluateMergeClipsState` turns the Merge Clips toggle off when the
+        // clips can no longer be merged (or a conversion runs).
+        let merge_clips_state = self.merge_clips_state();
+        if matches!(merge_clips_state, MergeClipsState::Unavailable(_)) {
+            self.merge_clips_enabled = false;
+        }
+        let merge_clips_active = self.merge_clips_enabled && merge_clips_state.is_available();
 
         let overall =
             (QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0) as f32;
@@ -233,8 +242,49 @@ impl Render for ConverterAppView {
                             }
                         });
                     }),
-                    on_toggle_upload: Box::new(move |gid, _, cx| {
+                    on_toggle_upload: Box::new(move |gid, window, cx| {
+                        let retry_failed = window.modifiers().alt;
                         e_gup.update(cx, |this, cx| {
+                            if retry_failed {
+                                // Alt-click retries the group's failed uploads (Swift
+                                // `toggleGroupUpload(optionPressed: true)`).
+                                let Some(g) = this.groups.iter().find(|g| g.id == gid) else {
+                                    return;
+                                };
+                                let mut candidates: Vec<PathBuf> = g.output_path.iter().cloned().collect();
+                                let mut failed: Vec<PathBuf> = Vec::new();
+                                for i in &g.items {
+                                    let target = if i.upload_source_file {
+                                        Some(i.source_path.clone())
+                                    } else {
+                                        i.output_path.clone()
+                                    };
+                                    let Some(target) = target else { continue };
+                                    if matches!(i.upload_status, FollowUpStatus::Failed(_)) {
+                                        failed.push(target);
+                                    } else {
+                                        candidates.push(target);
+                                    }
+                                }
+                                for p in this.upload_view.read(cx).failed_upload_paths(&candidates) {
+                                    if !failed.contains(&p) {
+                                        failed.push(p);
+                                    }
+                                }
+                                if failed.is_empty() {
+                                    this.status_notice = Some("No failed uploads in this group.".into());
+                                } else {
+                                    this.status_notice =
+                                        Some(format!("Retrying {} failed upload(s).", failed.len()));
+                                    this.upload_view.update(cx, |uv, cx| {
+                                        for p in failed {
+                                            uv.enqueue_upload(p, cx);
+                                        }
+                                    });
+                                }
+                                cx.notify();
+                                return;
+                            }
                             if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
                                 g.upload_enabled = !g.upload_enabled;
                                 this.persist_last_session();
@@ -391,33 +441,7 @@ impl Render for ConverterAppView {
                     }),
                     on_drop_queue_card: Box::new(move |gid, item_id, window, cx| {
                         e_drop_card.update(cx, |this, cx| {
-                            if this
-                                .groups
-                                .iter()
-                                .any(|g| g.id == gid && g.effective_status() == ConversionStatus::Converting)
-                            {
-                                return;
-                            }
-                            if let Some(pos) = this.items.iter().position(|i| i.id == item_id) {
-                                if this.items[pos].status == ConversionStatus::Converting
-                                    || this.items[pos].is_downloading()
-                                {
-                                    return;
-                                }
-                                let moved = this.items.remove(pos);
-                                if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
-                                    g.items.push(moved);
-                                    if g.sequential_naming_enabled {
-                                        g.normalize_sequential_naming();
-                                    }
-                                    if this.selected_item_id == Some(item_id) {
-                                        this.selected_item_id = None;
-                                        this.clear_inspector_inputs(window, cx);
-                                    }
-                                    this.persist_last_session();
-                                    cx.notify();
-                                }
-                            }
+                            this.drop_queue_items_into_group(gid, item_id, window, cx);
                         });
                     }),
                     on_drop_external_paths: Box::new(move |gid, paths, _, cx| {
@@ -605,6 +629,11 @@ impl Render for ConverterAppView {
 
         let multi_select_active = self.selected_item_ids.len() >= 2;
         let eff_proc = self.settings.effective_filename_processing();
+        let date_tag_shortcut = self
+            .settings
+            .shortcuts
+            .binding_for(ShortcutCommand::ToggleDateTag)
+            .display_label();
         let cards: Vec<AnyElement> = if on_queue_page {
             self.items
                 .iter()
@@ -643,7 +672,10 @@ impl Render for ConverterAppView {
                 let e_reencode = entity.clone();
                 let e_date = entity.clone();
                 let e_remove = entity.clone();
+                let e_download = entity.clone();
 
+                let e_cancel_analytics = entity.clone();
+                let e_recursive = entity.clone();
                 let callbacks = QueueCardCallbacks {
                     on_select: Box::new(move |id, modifiers, window, cx| {
                         e_select.update(cx, |this, cx| {
@@ -659,13 +691,22 @@ impl Render for ConverterAppView {
                     }),
                     on_encode_item: Box::new(move |id, _, cx| {
                         e_encode_item.update(cx, |this, cx| {
-                            this.start_single_item_conversion(id, cx);
+                            this.start_conversion_interactive(ConversionTarget::SingleItem(id), cx);
                         });
                     }),
                     on_preset_override: Box::new(move |id, _, cx| {
                         e_preset_ovr.update(cx, |this, cx| {
                             this.show_tools_menu = false;
                             this.show_preset_drawer = false;
+                            // Swift `canOverridePreset`: merging needs one shared preset.
+                            if this.is_merging_ungrouped_items()
+                                && this.items.iter().any(|i| i.id == id && is_merge_eligible(i))
+                            {
+                                this.status_notice =
+                                    Some("Merged clips all use the queue preset.".to_string());
+                                cx.notify();
+                                return;
+                            }
                             this.preset_override_target = Some(PresetOverrideTarget::Item(id));
                             cx.notify();
                         });
@@ -807,23 +848,46 @@ impl Render for ConverterAppView {
                         e_upload.update(cx, |this, cx| {
                             if mods.shift && (mods.platform || mods.control) {
                                 this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
+                            } else if !(this.settings.rclone.is_ready() && this.binaries.rclone.is_some()) {
+                                // Swift disables the button until upload is configured.
+                                this.status_notice =
+                                    Some("Configure an upload destination first.".into());
+                                this.active_page = ActivePage::Upload;
+                                cx.notify();
                             } else if mods.alt {
+                                // Alt-click: upload the source file, starting right away.
+                                let mut upload_now = None;
                                 if let Some(it) = this.find_item_mut(id) {
                                     it.upload_source_file = !it.upload_source_file;
                                     if it.upload_source_file {
                                         it.auto_upload = true;
+                                        upload_now = Some(it.source_path.clone());
                                     }
                                     let on = it.upload_source_file;
                                     this.status_notice = Some(if on {
-                                        "Upload switched to original source file.".into()
+                                        "Uploading the original source file.".into()
                                     } else {
                                         "Upload switched to encoded output file.".into()
                                     });
                                 }
+                                if let Some(path) = upload_now {
+                                    this.upload_view.update(cx, |uv, cx| uv.enqueue_upload(path, cx));
+                                }
                                 this.persist_last_session();
                                 cx.notify();
-                            } else {
-                                this.active_page = ActivePage::Upload;
+                            } else if let Some(it) = this.find_item_mut(id) {
+                                // Plain click toggles upload after encoding (Swift `uploadEnabled`).
+                                it.auto_upload = !it.auto_upload;
+                                if !it.auto_upload {
+                                    it.upload_source_file = false;
+                                }
+                                let on = it.auto_upload;
+                                this.status_notice = Some(if on {
+                                    "Upload after encoding enabled.".into()
+                                } else {
+                                    "Upload after encoding disabled.".into()
+                                });
+                                this.persist_last_session();
                                 cx.notify();
                             }
                         });
@@ -861,15 +925,7 @@ impl Render for ConverterAppView {
                     }),
                     on_reorder: Box::new(move |dragged_id, target_id, _, cx| {
                         e_reorder.update(cx, |this, cx| {
-                            let from = this.items.iter().position(|i| i.id == dragged_id);
-                            let to = this.items.iter().position(|i| i.id == target_id);
-                            if let (Some(from_idx), Some(to_idx)) = (from, to)
-                                && from_idx != to_idx
-                            {
-                                let moved = this.items.remove(from_idx);
-                                this.items.insert(to_idx, moved);
-                                cx.notify();
-                            }
+                            this.drop_queue_items_on_item(dragged_id, Some(target_id), cx);
                         });
                     }),
                     on_toggle_date_tag: Box::new(move |id, _, cx| {
@@ -971,6 +1027,21 @@ impl Render for ConverterAppView {
                             cx.notify();
                         });
                     }),
+                    on_download_action: Box::new(move |id, action, _, cx| {
+                        e_download.update(cx, |this, cx| {
+                            this.handle_download_row_action(id, action, cx);
+                        });
+                    }),
+                    on_cancel_analytics: Box::new(move |id, _, cx| {
+                        e_cancel_analytics.update(cx, |this, cx| {
+                            this.cancel_item_analytics(id, cx);
+                        });
+                    }),
+                    on_recursive_encoding: Box::new(move |id, window, cx| {
+                        e_recursive.update(cx, |this, cx| {
+                            this.open_recursive_encoding_prompt(id, window, cx);
+                        });
+                    }),
                 };
 
                 let item_preset = item.effective_preset(self.selected_preset);
@@ -998,7 +1069,10 @@ impl Render for ConverterAppView {
                     self.settings.overwrite_existing,
                     self.settings.compact_queue_view,
                     self.settings.show_date_tag_button,
+                    &date_tag_shortcut,
                     self.settings.show_comment_field,
+                    (merge_clips_state.is_available() && is_merge_eligible(item))
+                        .then_some(merge_clips_active),
                     callbacks,
                     cx,
                 )
@@ -1035,6 +1109,7 @@ impl Render for ConverterAppView {
                 &self.metadata_view,
                 &self.metadata_search_input,
                 &all_meta_items,
+                &self.thumbnails,
                 MetadataViewerCallbacks {
                     on_close: Box::new(move |_, cx| {
                         e_close.update(cx, |this, cx| {
@@ -1240,6 +1315,12 @@ impl Render for ConverterAppView {
         } else {
             px(12.0)
         };
+        let shortcut_label =
+            |cmd: ShortcutCommand| self.settings.shortcuts.binding_for(cmd).display_label();
+        let start_sc = shortcut_label(ShortcutCommand::StartOrCancelConversion);
+        let reset_all_sc = shortcut_label(ShortcutCommand::ResetAll);
+        let alt_key = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+        let has_queue_entries = !self.items.is_empty() || !self.groups.is_empty();
         let capsule_btn = |id: &'static str, active: bool| {
             div()
                 .id(id)
@@ -1323,7 +1404,7 @@ impl Render for ConverterAppView {
                 if this.is_converting {
                     this.cancel_conversion(cx);
                 } else {
-                    this.start_conversion(cx);
+                    this.start_conversion_interactive(ConversionTarget::All, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::ToggleInspector, _, cx| {
@@ -1354,6 +1435,33 @@ impl Render for ConverterAppView {
                     this.active_page = ActivePage::Merge;
                 }
                 cx.notify();
+            }))
+            // Swift `MainAppCommands` menu items.
+            .on_action(cx.listener(|this, _: &crate::NewEncodingGroup, window, cx| {
+                this.create_empty_group(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ValidateDcp, _, cx| {
+                this.close_active_sheet_if_open(cx);
+                this.show_tools_menu = false;
+                this.sync_history_view(cx);
+                this.history_view.update(cx, |hv, cx| hv.open_dcp_validator(cx));
+                this.active_page = ActivePage::History;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::ExportSettings, window, cx| {
+                this.close_active_sheet_if_open(cx);
+                this.open_settings_tab(crate::settings_view::SettingsTab::ToolDiagnostics, window, cx);
+                this.settings_view
+                    .update(cx, |sv, cx| sv.export_settings_snapshot_dialog(cx));
+            }))
+            .on_action(cx.listener(|this, _: &crate::ImportSettings, window, cx| {
+                this.close_active_sheet_if_open(cx);
+                this.open_settings_tab(crate::settings_view::SettingsTab::ToolDiagnostics, window, cx);
+                this.settings_view
+                    .update(cx, |sv, cx| sv.import_settings_snapshot_dialog(cx));
+            }))
+            .on_action(cx.listener(|this, _: &crate::ShowMetadata, _, cx| {
+                this.open_metadata_for_selection(cx);
             }))
             .on_action(cx.listener(|this, _: &crate::UndoQueue, window, cx| {
                 if this.active_page == ActivePage::Queue && this.active_sheet.is_none() {
@@ -1403,10 +1511,27 @@ impl Render for ConverterAppView {
                     });
                     cx.notify();
                 } else {
-                    this.enqueue_paths(list.to_vec(), cx);
-                    if this.active_page == ActivePage::Merge {
-                        this.sync_merge_clips_from_queue(cx);
-                    } else if this.active_page != ActivePage::Queue {
+                    // P2 card files are added once rewrapped, so sync the timeline then, but
+                    // only for a drop on the Merge page whose timeline is still untouched:
+                    // edits made during a long rewrap must not be replaced.
+                    let merge_before = (this.active_page == ActivePage::Merge)
+                        .then(|| this.merge_view.read(cx).timeline_fingerprint());
+                    this.enqueue_paths_then(
+                        list.to_vec(),
+                        move |this, added, cx| {
+                            let Some(before) = merge_before else {
+                                return;
+                            };
+                            if !added.is_empty()
+                                && this.active_page == ActivePage::Merge
+                                && this.merge_view.read(cx).timeline_fingerprint() == before
+                            {
+                                this.sync_merge_clips_from_queue(cx);
+                            }
+                        },
+                        cx,
+                    );
+                    if !matches!(this.active_page, ActivePage::Merge | ActivePage::Queue) {
                         this.active_page = ActivePage::Queue;
                     }
                     cx.notify();
@@ -1518,6 +1643,13 @@ impl Render for ConverterAppView {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
+                            // Screen recording status with Stop / Extend (Swift menu-bar item).
+                            .when(cap_is_recording, |el| {
+                                el.child(
+                                    self.capture_view
+                                        .update(cx, |cv, cx| cv.render_status_pill(cx)),
+                                )
+                            })
                             // Capsule 1: Convert / Stop + Merge / Stitch Timeline (matching SwiftUI SCR-20261214-pamr)
                             .child(
                                 div()
@@ -1533,22 +1665,34 @@ impl Render for ConverterAppView {
                                     .gap(px(2.0))
                                     .child(if self.is_converting {
                                         capsule_btn("cancel-encode", true)
-                                            .tooltip(design::tooltip("Stop conversion (Ctrl/Cmd+Enter)"))
+                                            .tooltip(design::tooltip(format!(
+                                                "Cancel all conversions ({start_sc})"
+                                            )))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_conversion(cx);
                                             }))
                                             .child(icon(AmcIcon::StopCircle, 16.0, rgb(0xf87171)))
                                     } else {
                                         capsule_btn("start-encode", false)
-                                            .tooltip(design::tooltip(
-                                                "Start batch conversion (Ctrl/Cmd+Enter · Alt+Click to pick output folder first)",
-                                            ))
+                                            // Swift `ConversionPlayButton` tooltips follow the queue state.
+                                            .tooltip(design::tooltip(if !has_queue_entries {
+                                                "Add files to begin conversion".to_string()
+                                            } else if can_start {
+                                                format!(
+                                                    "Start converting all files ({start_sc}). Hold {alt_key} to select output folder first."
+                                                )
+                                            } else {
+                                                "No files ready to convert".to_string()
+                                            }))
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                 if can_start {
                                                     if ev.modifiers().alt {
                                                         this.pick_output_folder_and_start_conversion(cx);
                                                     } else {
-                                                        this.start_conversion(cx);
+                                                        this.start_conversion_interactive(
+                                                            ConversionTarget::All,
+                                                            cx,
+                                                        );
                                                     }
                                                 }
                                             }))
@@ -1562,37 +1706,53 @@ impl Render for ConverterAppView {
                                                 },
                                             ))
                                     })
-                                    .child(
-                                        capsule_btn("merge-quick", active_page == ActivePage::Merge)
-                                            .tooltip(design::tooltip(
-                                                "Merge / Stitch queue clips in timeline",
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show_tools_menu = false;
-                                                if this.active_page == ActivePage::Merge {
-                                                    this.active_page = ActivePage::Queue;
-                                                    this.focus_handle.focus(window, cx);
-                                                } else {
-                                                    this.sync_merge_clips_from_queue(cx);
-                                                    this.active_page = ActivePage::Merge;
-                                                    this.merge_view.update(cx, |mv, cx| {
-                                                        mv.focus_view(window, cx);
-                                                    });
-                                                }
-                                                cx.notify();
-                                            }))
+                                    // Swift `ConversionToolbarView` "Merge Clips" toggle
+                                    // (`play.square.stack.fill`, `.toggleStyle(.button)`).
+                                    .child({
+                                        let merge_sc = shortcut_label(ShortcutCommand::ToggleMerge);
+                                        let merge_available = merge_clips_state.is_available();
+                                        // While a clip's metadata loads, the toggle keeps its
+                                        // state and can still be turned off.
+                                        let merge_on = self.merge_clips_enabled;
+                                        let merge_clickable = merge_available || merge_on;
+                                        let tip = format!(
+                                            "Merge Clips ({merge_sc})\n{}\n{MERGE_CLIPS_HELP}",
+                                            merge_clips_state.status_line(self.merge_clips_enabled)
+                                        );
+                                        div()
+                                            .id("merge-clips-toggle")
+                                            .w(px(30.0))
+                                            .h(px(28.0))
+                                            .rounded(design::radius::PILL)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(merge_on, |el| {
+                                                el.bg(design::surface::CAPSULE_HOVER)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::c_rgba(0x4ade8066))
+                                            })
+                                            .when(merge_clickable, |el| {
+                                                el.hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_tools_menu = false;
+                                                        this.toggle_merge_clips(cx);
+                                                    }))
+                                            })
+                                            .tooltip(design::tooltip(tip))
                                             .child(icon(
                                                 AmcIcon::PlaySquareStack,
                                                 16.0,
-                                                if active_page == ActivePage::Merge {
+                                                if merge_on {
                                                     rgb(0x4ade80)
-                                                } else if self.items.len() >= 2 {
+                                                } else if merge_available {
                                                     rgb(0x86efac)
                                                 } else {
                                                     design::c_rgb(0x63636c)
                                                 },
-                                            )),
-                                    ),
+                                            ))
+                                    }),
                             )
                             // Capsule 2: Watch Folder (yellow) | Capture (red) | Add Files (blue) | Memory Card (sky) | Download URL (teal)
                             .child({
@@ -1622,22 +1782,59 @@ impl Render for ConverterAppView {
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
-                                    .child(
+                                    .child({
+                                        // Swift `ConversionToolbarView` Watch Mode toggle: click turns
+                                        // watching on/off (asking for a folder if none is set);
+                                        // right-click opens the watch folder drawer.
+                                        let watch_sc = self
+                                            .settings
+                                            .shortcuts
+                                            .binding_for(ShortcutCommand::ToggleWatchFolder)
+                                            .display_label();
+                                        let watch_tip = match self
+                                            .settings
+                                            .watch_folder_path
+                                            .as_ref()
+                                            .filter(|dir| dir.is_dir())
+                                        {
+                                            None if !watch_active => {
+                                                "Select a watch folder to enable Watch Mode".to_string()
+                                            }
+                                            Some(dir) if !watch_active => {
+                                                format!("Start watching {}", dir.display())
+                                            }
+                                            Some(dir) => format!("Stop watching {}", dir.display()),
+                                            None => "Stop watching".to_string(),
+                                        };
                                         capsule_btn(
                                             "watch-drawer-toggle",
                                             self.show_watch_drawer || watch_active,
                                         )
-                                        .tooltip(design::tooltip(tr(
-                                            self.settings.app_language,
-                                            UiKey::ActionWatchFolder,
+                                        .tooltip(design::tooltip(format!(
+                                            "{watch_tip} ({watch_sc}) · Right-click for watch folder options"
                                         )))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_tools_menu = false;
-                                            this.show_watch_drawer = !this.show_watch_drawer;
-                                            cx.notify();
+                                            this.toggle_watch_mode_or_pick_folder(cx);
                                         }))
-                                        .child(icon(AmcIcon::EyeFill, 16.0, rgb(0xfacc15))),
-                                    )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.show_tools_menu = false;
+                                                this.show_watch_drawer = !this.show_watch_drawer;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon(
+                                            if watch_active {
+                                                AmcIcon::EyeFill
+                                            } else {
+                                                AmcIcon::Eye
+                                            },
+                                            16.0,
+                                            rgb(0xfacc15),
+                                        ))
+                                    })
                                     .child(
                                         capsule_btn(
                                             "capture-toggle",
@@ -1739,11 +1936,19 @@ impl Render for ConverterAppView {
                                     .gap(px(2.0))
                                     .child(
                                         capsule_btn("reset-all", false)
-                                            .tooltip(design::tooltip(
-                                                "Reset all completed & failed items (Alt+Click to invert clear-edits policy)",
-                                            ))
+                                            // Swift `ResetButton`: the tooltip follows the Reset Clears
+                                            // Edits setting, and the button is off while encoding.
+                                            .tooltip(design::tooltip(if self.settings.reset_clears_edits {
+                                                format!(
+                                                    "Reset all items (clears trim, crop, audio routing). Hold {alt_key} to only reset status. ({reset_all_sc})"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Reset all items to waiting status. Hold {alt_key} to also clear trim, crop, and audio routing. ({reset_all_sc})"
+                                                )
+                                            }))
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                                if has_resettable {
+                                                if has_resettable && !this.is_converting {
                                                     let policy = if ev.modifiers().alt {
                                                         !this.settings.reset_clears_edits
                                                     } else {
@@ -1755,7 +1960,7 @@ impl Render for ConverterAppView {
                                             .child(icon(
                                                 AmcIcon::ResetCircle,
                                                 16.0,
-                                                if has_resettable {
+                                                if has_resettable && !self.is_converting {
                                                     rgb(0xe4e4e7)
                                                 } else {
                                                     design::c_rgb(0x63636c)
@@ -1815,26 +2020,45 @@ impl Render for ConverterAppView {
                                         design::ring::DEFAULT
                                     })
                                     .shadow(design::shadow::card())
-                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
-                                    .cursor_pointer()
+                                    // Swift `ConversionToolbarView`: the preset picker is disabled while encoding.
+                                    .when(!self.is_converting, |el| {
+                                        el.hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .tooltip(design::tooltip(format!(
-                                        "{} (Ctrl/Cmd+P)",
-                                        tr(self.settings.app_language, UiKey::ActionPresets)
-                                    )))
+                                    .tooltip(design::tooltip(if self.is_converting {
+                                        "The preset can't be changed while encoding".to_string()
+                                    } else {
+                                        format!(
+                                            "{} ({})",
+                                            tr(self.settings.app_language, UiKey::ActionPresets),
+                                            self.settings
+                                                .shortcuts
+                                                .binding_for(ShortcutCommand::TogglePresetQuickSelect)
+                                                .display_label()
+                                        )
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_tools_menu = false;
-                                        this.show_preset_drawer = !this.show_preset_drawer;
+                                        if this.is_converting {
+                                            this.show_preset_drawer = false;
+                                        } else {
+                                            this.show_preset_drawer = !this.show_preset_drawer;
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme_fg)
+                                            .text_color(if self.is_converting {
+                                                theme_muted
+                                            } else {
+                                                theme_fg
+                                            })
                                             .truncate()
                                             .child(preset_label.clone()),
                                     )
@@ -1869,8 +2093,12 @@ impl Render for ConverterAppView {
                                     .items_center()
                                     .justify_center()
                                     .tooltip(design::tooltip(format!(
-                                        "{} (Ctrl/Cmd+,)",
-                                        tr(self.settings.app_language, UiKey::NavSettings)
+                                        "{} ({})",
+                                        tr(self.settings.app_language, UiKey::NavSettings),
+                                        self.settings
+                                            .shortcuts
+                                            .binding_for(ShortcutCommand::ToggleSettings)
+                                            .display_label()
                                     )))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_tools_menu = false;
@@ -2045,7 +2273,13 @@ impl Render for ConverterAppView {
                                                             .primary()
                                                             .xsmall()
                                                             .disabled(self.is_converting)
-                                                            .label("Group Selected (Ctrl/Cmd+G)")
+                                                            .label(format!(
+                                                                "Group Selected ({})",
+                                                                self.settings
+                                                                    .shortcuts
+                                                                    .binding_for(ShortcutCommand::GroupSelected)
+                                                                    .display_label()
+                                                            ))
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.group_selected_items(
@@ -2221,8 +2455,11 @@ impl Render for ConverterAppView {
                                                         .text_xs()
                                                         .text_color(theme_muted)
                                                         .child(
-                                                            WORKFLOW_TIPS[self.tip_index
-                                                                % WORKFLOW_TIPS.len()],
+                                                            amc_core::shortcuts::expand_shortcut_placeholders(
+                                                                WORKFLOW_TIPS[self.tip_index
+                                                                    % WORKFLOW_TIPS.len()],
+                                                                &self.settings.shortcuts,
+                                                            ),
                                                         ),
                                                 )
                                                 .child(
@@ -2234,11 +2471,15 @@ impl Render for ConverterAppView {
                                                         .hover(|s| s.text_color(theme_muted))
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.tip_index = (this.tip_index + 1)
-                                                                % WORKFLOW_TIPS.len();
-                                                            cx.notify();
+                                                            this.show_random_tip(cx);
                                                         }))
-                                                        .child("Control + R to load a new random tip"),
+                                                        .child(format!(
+                                                            "{} to load a new random tip",
+                                                            self.settings
+                                                                .shortcuts
+                                                                .binding_for(ShortcutCommand::NextTip)
+                                                                .display_label()
+                                                        )),
                                                 )
                                                 .when_some(
                                                     self.last_session
@@ -2269,7 +2510,42 @@ impl Render for ConverterAppView {
                                         )
                                 })
                                 .children(group_cards)
-                                .children(cards),
+                                .children(cards)
+                                // Swift: dropping below the last row moves clips to the
+                                // end of the queue, taking grouped clips out of their group.
+                                .when(has_queue_entries, |el| {
+                                    let dragging = cx.has_active_drag();
+                                    el.child(
+                                        div()
+                                            .id("queue-end-drop-zone")
+                                            .w_full()
+                                            .h(px(44.0))
+                                            .rounded(design::radius::MD)
+                                            .border(design::HAIRLINE)
+                                            .border_color(rgba(0x00000000))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .drag_over::<DraggedQueueCard>(|style, _, _, _| {
+                                                style
+                                                    .border_color(design::ring::DRAG_OVER)
+                                                    .bg(design::surface::CARD_DRAG_OVER)
+                                            })
+                                            .on_drop(cx.listener(
+                                                |this, drag: &DraggedQueueCard, _, cx| {
+                                                    this.drop_queue_items_on_item(drag.id, None, cx);
+                                                },
+                                            ))
+                                            .when(dragging, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child("Drop here to move clips to the end of the queue"),
+                                                )
+                                            }),
+                                    )
+                                }),
                                 )
                                 // Compact active-filter pill (only shown when overlay is closed AND a filter/search is hiding clips)
                                 .when(!self.show_queue_filter_overlay && has_active_filter, |wrap| {
@@ -2491,9 +2767,15 @@ impl Render for ConverterAppView {
                                                                     .xsmall()
                                                                     .label(self.queue_sort.label())
                                                                     .tooltip(if cfg!(target_os = "macos") {
-                                                                        "Cycle queue sort mode (⌃S)"
+                                                                        "Cycle queue sort mode (⌃S)".to_string()
                                                                     } else {
-                                                                        "Cycle queue sort mode (Alt+S)"
+                                                                        format!(
+                                                                            "Cycle queue sort mode ({})",
+                                                                            self.settings
+                                                                                .shortcuts
+                                                                                .binding_for(ShortcutCommand::CycleQueueSort)
+                                                                                .display_label()
+                                                                        )
                                                                     })
                                                                     .on_click(cx.listener(
                                                                         |this, _, _, cx| {
@@ -2926,11 +3208,7 @@ impl Render for ConverterAppView {
                                         .xsmall()
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(flag) = &this.p2_import_cancel {
-                                                flag.store(true, Ordering::Relaxed);
-                                            }
-                                            this.p2_import_progress = None;
-                                            cx.notify();
+                                            this.cancel_p2_preparation(cx);
                                         })),
                                 ),
                         ),
@@ -3054,7 +3332,7 @@ impl Render for ConverterAppView {
                 )
             })
             // Floating Group Created Toast (Swift VideoFileListView GroupCreatedOverlay)
-            .when_some(self.group_created_toast.clone(), |el, (gid, gname)| {
+            .when_some(self.group_created_toast.clone(), |el, (gid, _gname)| {
                 el.child(
                     div()
                         .absolute()
@@ -3070,20 +3348,23 @@ impl Render for ConverterAppView {
                         .flex()
                         .items_center()
                         .gap_2()
+                        .child(icon(AmcIcon::Layers, 14.0, rgb(0x60a5fa)))
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(0x93c5fd))
-                                .child(format!("Group \"{gname}\" created")),
+                                .child("New group created"),
                         )
                         .child(
                             Button::new("grp-toast-show")
-                                .outline()
+                                .primary()
                                 .xsmall()
-                                .label("Select")
+                                .label("Scroll to group")
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.selected_item_ids.clear();
                                     this.select_group(gid, window, cx);
+                                    this.scroll_queue_to_group(gid);
                                     this.group_created_toast = None;
                                     cx.notify();
                                 })),
@@ -3108,6 +3389,9 @@ impl Render for ConverterAppView {
             })
             .when_some(self.confirm_action, |el, action| {
                 el.child(self.render_confirm_modal(action, cx))
+            })
+            .when(self.recursive_prompt.is_some(), |el| {
+                el.child(self.render_recursive_encoding_prompt(cx))
             })
             .when(self.show_watch_pending_popover, |el| {
                 el.child(self.render_watch_pending_popover(cx))

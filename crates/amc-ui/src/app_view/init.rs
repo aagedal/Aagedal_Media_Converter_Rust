@@ -94,6 +94,7 @@ impl ConverterAppView {
                 settings.ignore_stitch_timecode_trim_offset,
                 cx,
             );
+            mv.set_replace_existing_chapters(settings.replace_existing_stitch_chapters, cx);
             mv
         });
         let scene_encode_view = cx.new(|_| {
@@ -168,6 +169,7 @@ impl ConverterAppView {
             let mut hv = HistoryView::new(encode_history.clone(), last_session.clone(), window, cx);
             hv.set_preset_options(settings.preset_options.clone());
             hv.set_current_session_id(app_session_id);
+            hv.set_stats_period(settings.statistics_period);
             hv
         });
         settings_view.update(cx, |sv, _| sv.set_history_view(history_view.clone()));
@@ -187,8 +189,15 @@ impl ConverterAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Description…"));
         let meta_timecode_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("01:00:00:00"));
+        let metadata_search_placeholder = format!(
+            "Search fields & values ({})…",
+            settings
+                .shortcuts
+                .binding_for(amc_core::ShortcutCommand::FocusSearch)
+                .display_label()
+        );
         let metadata_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search fields & values (Ctrl+F)…")
+            InputState::new(window, cx).placeholder(metadata_search_placeholder)
         });
         let queue_search_placeholder = tr(settings.app_language, UiKey::QueueSearchPlaceholder);
         let queue_search_input = cx.new(|cx| {
@@ -211,6 +220,8 @@ impl ConverterAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Start (e.g. 1:30)"));
         let url_overlay_clip_end =
             cx.new(|cx| InputState::new(window, cx).placeholder("End (e.g. 4:10)"));
+        let url_overlay_schedule_time =
+            cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
         let pkg_title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Title shown on server / player"));
         let pkg_annotation_input =
@@ -254,6 +265,22 @@ impl ConverterAppView {
                     cx.notify();
                 }
             });
+        let url_schedule_time_sub = cx.subscribe_in(
+            &url_overlay_schedule_time,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    // A typed start time replaces the relative presets.
+                    if !state.read(cx).value().trim().is_empty() {
+                        this.url_overlay.schedule_delay_secs = None;
+                    }
+                    this.url_overlay.error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.submit_url_overlay(window, cx),
+                _ => {}
+            },
+        );
         let meta_search_sub =
             cx.subscribe_in(&metadata_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -380,11 +407,23 @@ impl ConverterAppView {
                     this.save_settings_safely();
                     cx.notify();
                 }
-                MpvPreviewEvent::ExportGainChanged { item_id, gain_db } => {
+                MpvPreviewEvent::WaveformDisplayGainChanged(decibels) => {
+                    this.settings.trim_waveform_display_gain_db = *decibels;
+                    this.save_settings_safely();
+                }
+                MpvPreviewEvent::LoopPlaybackChanged { item_id, loop_playback } => {
+                    this.set_item_loop_playback(*item_id, *loop_playback, cx);
+                }
+                MpvPreviewEvent::ExportGainChanged {
+                    item_id,
+                    gain_db,
+                    enabled,
+                } => {
                     if let Some(item) = this.find_item_mut(*item_id) {
                         let adj = item.adjustments.get_or_insert_with(MediaAdjustments::default);
-                        adj.audio_gain_db = *gain_db;
-                        if !adj.is_active() {
+                        adj.audio_gain_db = if *enabled { *gain_db } else { 0.0 };
+                        adj.export_volume_enabled = *enabled;
+                        if !adj.should_keep() {
                             item.adjustments = None;
                         }
                         this.persist_last_session();
@@ -403,7 +442,15 @@ impl ConverterAppView {
                         !this.settings.watch_folder_enabled && new_settings.watch_folder_enabled;
                     let preset_changed =
                         this.settings.default_preset != new_settings.default_preset;
+                    let shortcuts_changed = this.settings.shortcuts != new_settings.shortcuts;
+                    // The Statistics period is owned by the History view; the Settings view's
+                    // copy may be stale, so keep the app's value.
+                    let statistics_period = this.settings.statistics_period;
                     this.settings = (**new_settings).clone();
+                    this.settings.statistics_period = statistics_period;
+                    if shortcuts_changed {
+                        crate::install_app_menus(&this.settings.shortcuts, cx);
+                    }
                     this.save_settings_safely();
                     if preset_changed {
                         this.selected_preset = this.settings.default_preset;
@@ -559,6 +606,7 @@ impl ConverterAppView {
                         session_id: Some(this.app_session_id),
                         source_facts: None,
                         recipe: None,
+                        group_name: None,
                     });
                     let _ = this.encode_history.save();
                     this.sync_history_view(cx);
@@ -575,7 +623,7 @@ impl ConverterAppView {
             },
         );
 
-        let merge_sub = cx.subscribe(&merge_view, |this, _, event: &MergeEvent, cx| match event {
+        let merge_sub = cx.subscribe_in(&merge_view, window, |this, _, event: &MergeEvent, window, cx| match event {
             MergeEvent::RequestSyncFromQueue => {
                 this.sync_merge_clips_from_queue(cx);
             }
@@ -587,48 +635,42 @@ impl ConverterAppView {
                 clips,
                 markers,
                 master_name,
+                loaded_item_ids,
             } => {
+                // A save from the unsaved-edits prompt that goes on to another timeline
+                // keeps the editor open.
+                let continues = this.merge_view.update(cx, |mv, _| mv.take_save_continues());
+                // Ids used outside this group: a save must never bring a clip the queue has
+                // moved elsewhere back into the group under the same id.
+                let taken_ids: HashSet<QueueItemId> = this
+                    .items
+                    .iter()
+                    .chain(this.groups.iter().filter(|g| g.id != *group_id).flat_map(|g| g.items.iter()))
+                    .map(|i| i.id)
+                    .collect();
                 if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
-                    let old_items = std::mem::take(&mut group.items);
-                    let mut rebuilt = Vec::with_capacity(clips.len());
-                    let mut any_changed = old_items.len() != clips.len();
-                    for (idx, mc) in clips.iter().enumerate() {
-                        let existing = old_items
-                            .iter()
-                            .find(|i| i.id == mc.id)
-                            .or_else(|| old_items.iter().find(|i| i.source_path == mc.path));
-                        let changed = match existing {
-                            Some(orig) => {
-                                orig.source_path != mc.path
-                                    || orig.trim != mc.trim
-                                    || old_items.get(idx).is_none_or(|at| at.id != orig.id)
-                            }
-                            None => true,
-                        };
-                        let mut item = existing
-                            .cloned()
-                            .unwrap_or_else(|| QueueItem::new(mc.path.clone()));
-                        item.id = mc.id;
-                        item.trim = mc.trim.clone();
-                        if changed {
-                            item.reset();
-                            any_changed = true;
-                        }
-                        rebuilt.push(item);
+                    if amc_core::merge::group_timeline_locked(group) {
+                        // Swift disables the editor while the group encodes; never rewrite
+                        // clips under a running job.
+                        let name = group.name.clone();
+                        this.merge_view.update(cx, |mv, cx| {
+                            mv.notify_group_save_blocked(&name, cx);
+                        });
+                        cx.notify();
+                        return;
                     }
-                    group.items = rebuilt;
-                    if group.markers != *markers {
-                        group.markers = markers.clone();
-                        any_changed = true;
-                    }
-                    if !master_name.trim().is_empty() && group.name != *master_name {
-                        group.name = master_name.clone();
-                        any_changed = true;
-                    }
-                    group.normalize_sequential_naming();
-                    if any_changed {
-                        group.reset();
-                    }
+                    // The editor's copy may predate queue changes (files added to the group,
+                    // clips dragged out of it) made while it was left open.
+                    let loaded: HashSet<QueueItemId> = loaded_item_ids.iter().copied().collect();
+                    let (clips, markers) = amc_core::merge::reconcile_timeline_save_with_group(
+                        group, clips, markers, &loaded, &taken_ids,
+                    );
+                    amc_core::merge::apply_timeline_edits_to_group(
+                        group,
+                        &clips,
+                        &markers,
+                        master_name,
+                    );
                     let new_ids: Vec<QueueItemId> = group
                         .items
                         .iter()
@@ -644,8 +686,17 @@ impl ConverterAppView {
                     for id in new_ids {
                         this.spawn_probe_and_thumbnail(id, cx);
                     }
+                    this.persist_last_session();
                 }
-                this.active_page = ActivePage::Queue;
+                // The editor now matches the group (or the group is gone); stop guarding.
+                this.merge_view.update(cx, |mv, cx| {
+                    if mv.editing_group_id() == Some(*group_id) {
+                        mv.mark_group_saved(cx);
+                    }
+                });
+                if !continues {
+                    this.active_page = ActivePage::Queue;
+                }
                 cx.notify();
             }
             MergeEvent::Completed {
@@ -706,6 +757,7 @@ impl ConverterAppView {
                                 session_id: Some(this.app_session_id),
                                 source_facts: None,
                                 recipe: None,
+                                group_name: None,
                             });
                             let _ = this.encode_history.save();
                             this.sync_history_view(cx);
@@ -737,6 +789,74 @@ impl ConverterAppView {
                 this.active_page = ActivePage::Queue;
                 cx.notify();
             }
+            MergeEvent::ReopenGroup(gid) => {
+                this.open_group_in_timeline(*gid, window, cx);
+            }
+            MergeEvent::ReplaceExistingChaptersChanged(replace) => {
+                this.settings.replace_existing_stitch_chapters = *replace;
+                this.save_settings_safely();
+            }
+            MergeEvent::ShowClipMetadata(id) => {
+                if this.find_item(*id).is_some() {
+                    this.open_metadata_popover(*id, window, cx);
+                }
+            }
+            MergeEvent::PlayClipFullscreen(id) => {
+                this.open_fullscreen_player(*id, cx);
+            }
+            MergeEvent::MoveClipOutOfGroup {
+                group_id,
+                clip_id,
+                trim,
+            } => {
+                // Swift GroupEditorWindow.extractItem: the clip leaves the group and stays in
+                // the queue on its own, with the trim it has in the editor.
+                let Some(g) = this.groups.iter_mut().find(|g| g.id == *group_id) else {
+                    return;
+                };
+                if amc_core::merge::group_timeline_locked(g) || g.items.len() <= 1 {
+                    return;
+                }
+                let Some(pos) = g.items.iter().position(|i| i.id == *clip_id) else {
+                    return;
+                };
+                let was_seq = g.sequential_naming_enabled;
+                let mut item = g.items.remove(pos);
+                if was_seq {
+                    item.custom_output_stem = None;
+                }
+                if g.sequential_naming_enabled {
+                    g.normalize_sequential_naming();
+                }
+                let remaining = g.to_merge_clips();
+                g.markers.retain_mut(|m| m.resync_to_clips(&remaining));
+                if item.trim != *trim {
+                    item.trim = trim.clone();
+                    item.reset();
+                }
+                // Swift `clearGroupOutputNameIndex`: the group's `_2` name no longer applies,
+                // unless the clip has (or is writing) its output under that name.
+                if !matches!(item.status, ConversionStatus::Converting | ConversionStatus::Done) {
+                    item.output_name_index = None;
+                }
+                let group_name = g.name.clone();
+                let names = crate::merge_view::GroupOutputNames::for_group(
+                    g,
+                    &this.settings,
+                    this.selected_preset,
+                );
+                this.status_notice = Some(format!(
+                    "Moved {} out of \"{group_name}\".",
+                    item.file_name()
+                ));
+                this.items.push(item);
+                this.merge_view.update(cx, |mv, cx| {
+                    mv.forget_group_clip(*clip_id, cx);
+                    mv.set_group_output_names(names, cx);
+                });
+                this.persist_last_session();
+                cx.notify();
+            }
         });
 
         let camera_card_sub = cx.subscribe_in(
@@ -760,17 +880,24 @@ impl ConverterAppView {
                     let conf_ref = *conformance_ref_idx;
                     this.merge_view.update(cx, |mv, cx| {
                         mv.sync_config(bins, out_dir, opts, cx);
-                        mv.load_from_camera_card(
-                            clips,
-                            master_name,
-                            preset,
-                            preferred_mode,
+                        // Waits for Save / Discard when the editor holds unsaved group edits.
+                        mv.run_after_leave_confirm(
+                            Box::new(move |mv, window, cx| {
+                                mv.load_from_camera_card(
+                                    clips,
+                                    master_name,
+                                    preset,
+                                    preferred_mode,
+                                    window,
+                                    cx,
+                                );
+                                if let Some(ref_idx) = conf_ref {
+                                    mv.open_conformance_merge_dialog(ref_idx, cx);
+                                }
+                            }),
                             window,
                             cx,
                         );
-                        if let Some(ref_idx) = conf_ref {
-                            mv.open_conformance_merge_dialog(ref_idx, cx);
-                        }
                     });
                     this.active_page = ActivePage::Merge;
                     cx.notify();
@@ -841,6 +968,63 @@ impl ConverterAppView {
                     }
                     cx.notify();
                 }
+                CameraCardEvent::ImportConformanceGroup {
+                    name,
+                    paths,
+                    reference_index,
+                    preset,
+                    stream_copy_container,
+                    upload_enabled,
+                    upload_profile_id,
+                    auto_encode,
+                } => {
+                    if let Some(pid) = upload_profile_id {
+                        this.settings.rclone.active_profile_id = Some(*pid);
+                        this.save_settings_safely();
+                        let rc = this.settings.rclone.clone();
+                        let bins = this.binaries.clone();
+                        this.upload_view.update(cx, |uv, cx| {
+                            uv.sync_config(bins, rc, cx);
+                        });
+                    }
+                    if let Some(container) = stream_copy_container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        this.save_settings_safely();
+                    }
+                    let items: Vec<QueueItem> = paths
+                        .iter()
+                        .cloned()
+                        .map(|p| {
+                            let mut it = QueueItem::new(p);
+                            this.apply_default_item_flags(&mut it);
+                            it
+                        })
+                        .collect();
+                    if items.len() >= 2 {
+                        let wait_ids: Vec<QueueItemId> = items.iter().map(|i| i.id).collect();
+                        let reference_id = items.get(*reference_index).map(|i| i.id);
+                        let mut grp = EncodingGroup::new(name.clone(), items);
+                        grp.preset = Some(*preset);
+                        grp.concat_enabled = true;
+                        grp.upload_enabled = *upload_enabled;
+                        grp.conformance_merge_enabled = true;
+                        grp.conformance_reference_item_id = reference_id;
+                        let gid = grp.id;
+                        this.groups.push(grp);
+                        for id in &wait_ids {
+                            this.spawn_probe_and_thumbnail(*id, cx);
+                        }
+                        this.select_group(gid, window, cx);
+                        this.persist_last_session();
+                        this.status_notice =
+                            Some(format!("Queued conformance merge \"{name}\" from memory card."));
+                        if *auto_encode {
+                            this.schedule_auto_encode_after_probe(wait_ids, None, cx);
+                        }
+                    }
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
                 CameraCardEvent::OpenUploadSettings => {
                     this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
                 }
@@ -865,26 +1049,41 @@ impl ConverterAppView {
                         this.settings.preset_options.stream_copy_container = *container;
                         this.save_settings_safely();
                     }
-                    let existing_len = this.items.len();
-                    this.enqueue_paths(paths.clone(), cx);
-                    let mut wait_ids = Vec::new();
-                    for item in this.items.iter_mut().skip(existing_len) {
-                        item.preset_override = Some(*preset);
-                        if *upload_enabled {
-                            item.auto_upload = true;
-                        }
-                        wait_ids.push(item.id);
-                    }
-                    this.persist_last_session();
+                    // P2 card files are added once rewrapped, so the import's preset,
+                    // upload and encode choices go to the added items then.
+                    let (preset, upload_enabled, auto_encode) = (*preset, *upload_enabled, *auto_encode);
+                    this.enqueue_paths_then(
+                        paths.clone(),
+                        move |this, added, cx| {
+                            for &id in &added {
+                                if let Some(item) = this.find_item_mut(id) {
+                                    item.preset_override = Some(preset);
+                                    if upload_enabled {
+                                        item.auto_upload = true;
+                                    }
+                                }
+                            }
+                            this.persist_last_session();
+                            // A cancelled rewrap adds nothing and must not start the queue.
+                            if auto_encode && !added.is_empty() {
+                                this.schedule_auto_encode_after_probe(added, None, cx);
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    );
                     this.active_page = ActivePage::Queue;
-                    if *auto_encode {
-                        this.schedule_auto_encode_after_probe(wait_ids, None, cx);
-                    }
                     cx.notify();
                 }
                 CameraCardEvent::Close => {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
+                }
+                CameraCardEvent::StreamCopyContainerChanged(container) => {
+                    if this.settings.preset_options.stream_copy_container != *container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        this.save_settings_safely();
+                    }
                 }
             },
         );
@@ -904,8 +1103,6 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 CaptureEvent::OpenInTimeline(path) => {
-                    let path_bg = path.clone();
-                    let ffprobe_bg = this.binaries.ffprobe.clone();
                     let bins = this.binaries.clone();
                     let out_dir = this.settings.output_dir.clone();
                     let opts = this.settings.preset_options.clone();
@@ -914,17 +1111,18 @@ impl ConverterAppView {
                         .and_then(|s| s.to_str())
                         .unwrap_or("ScreenCapture")
                         .to_string();
-                    let clip_initial = MergeClip::from_metadata(
+                    // Unprobed: the editor probes clips without a duration when it loads
+                    // them, which may wait behind its unsaved-edits prompt.
+                    let clip = MergeClip::from_metadata(
                         uuid::Uuid::new_v4(),
                         path.clone(),
                         TrimPlan::default(),
                         None,
                     );
-                    let clip_id = clip_initial.id;
                     this.merge_view.update(cx, |mv, cx| {
                         mv.sync_config(bins, out_dir, opts, cx);
                         mv.load_from_camera_card(
-                            vec![clip_initial],
+                            vec![clip],
                             stem,
                             ExportPreset::H264,
                             amc_core::MergeMode::StreamCopy,
@@ -934,41 +1132,17 @@ impl ConverterAppView {
                     });
                     this.active_page = ActivePage::Merge;
                     cx.notify();
-
-                    if let Some(ffprobe) = ffprobe_bg {
-                        let path_for_clip = path_bg.clone();
-                        cx.spawn(async move |this, cx| {
-                            let meta = cx
-                                .background_executor()
-                                .spawn(async move { probe_file(&ffprobe, &path_bg).ok() })
-                                .await;
-                            if let Some(meta) = meta {
-                                let probed_clip = MergeClip::from_metadata(
-                                    clip_id,
-                                    path_for_clip.clone(),
-                                    TrimPlan::default(),
-                                    Some(&meta),
-                                );
-                                let _ = this.update(cx, |view, cx| {
-                                    view.merge_view.update(cx, |mv, cx| {
-                                        mv.update_clip_metadata_by_path(
-                                            &path_for_clip,
-                                            &probed_clip,
-                                            cx,
-                                        );
-                                    });
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                    }
                 }
                 CaptureEvent::SettingsChanged(cap_settings) => {
                     this.settings.capture = cap_settings.clone();
                     this.save_settings_safely();
                 }
                 CaptureEvent::RecordingStateChanged { .. } => {
+                    cx.notify();
+                }
+                CaptureEvent::ShowCapturePage => {
+                    this.show_tools_menu = false;
+                    this.active_page = ActivePage::Capture;
                     cx.notify();
                 }
                 CaptureEvent::Close => {
@@ -1105,6 +1279,24 @@ impl ConverterAppView {
                 this.active_page = ActivePage::Queue;
                 cx.notify();
             }
+            UploadEvent::PathStatus { local_path, status } => {
+                let mut changed = false;
+                for item in this
+                    .items
+                    .iter_mut()
+                    .chain(this.groups.iter_mut().flat_map(|g| g.items.iter_mut()))
+                {
+                    let uploads_path = item.output_path.as_deref() == Some(local_path.as_path())
+                        || (item.upload_source_file && item.source_path == *local_path);
+                    if uploads_path && item.upload_status != *status {
+                        item.upload_status = status.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            }
         });
 
         let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
@@ -1117,9 +1309,14 @@ impl ConverterAppView {
                     thumbnail_url,
                     requested_section,
                     audio_only,
-                    auto_encode: _,
+                    auto_encode,
                     auto_upload,
                 } => {
+                    if this.items.iter().any(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        return;
+                    }
                     let dl_state = QueueDownloadState {
                         job_id: *job_id,
                         url: url.clone(),
@@ -1139,6 +1336,8 @@ impl ConverterAppView {
                         },
                         audio_only: *audio_only,
                         is_completed: false,
+                        auto_encode: *auto_encode,
+                        ..Default::default()
                     };
                     let mut placeholder = QueueItem::new_download_placeholder(
                         dl_state,
@@ -1165,10 +1364,11 @@ impl ConverterAppView {
                     requested_section,
                     section_padding_secs,
                     audio_only,
-                    auto_encode: _,
+                    auto_encode,
                     auto_upload,
                 } => {
-                    // Reuse existing scheduled placeholder if transitioning from scheduled -> active.
+                    // Reuse the scheduled placeholder (scheduled -> active) or the failed row
+                    // being retried.
                     let existing_idx = scheduled_id.and_then(|sid| {
                         this.items.iter().position(|i| {
                             i.download.as_ref().is_some_and(|d| d.job_id == sid)
@@ -1198,6 +1398,13 @@ impl ConverterAppView {
                             dl.requested_section = requested_section.clone();
                             dl.section_padding_secs = *section_padding_secs;
                             dl.audio_only = *audio_only;
+                            dl.is_completed = false;
+                            dl.engine_label = None;
+                            dl.engine_fallback_reason = None;
+                            dl.file_already_exists_path = None;
+                            dl.auto_encode = *auto_encode;
+                            dl.queued_for_download = false;
+                            dl.clear_live_state();
                         }
                         item.id
                     } else {
@@ -1216,6 +1423,8 @@ impl ConverterAppView {
                             section_padding_secs: *section_padding_secs,
                             audio_only: *audio_only,
                             is_completed: false,
+                            auto_encode: *auto_encode,
+                            ..Default::default()
                         };
                         let mut placeholder = QueueItem::new_download_placeholder(
                             dl_state,
@@ -1252,6 +1461,12 @@ impl ConverterAppView {
                     eta,
                     filename,
                     engine_label,
+                    fallback_reason,
+                    is_live,
+                    recorded_secs,
+                    recorded_bytes,
+                    growing_file,
+                    waiting_for_stream,
                 } => {
                     if let Some(item) = this.items.iter_mut().find(|i| {
                         i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
@@ -1259,17 +1474,44 @@ impl ConverterAppView {
                         item.progress = *progress;
                         if let Some(dl) = item.download.as_mut() {
                             dl.progress = *progress;
-                            dl.stage = stage.clone();
+                            if !dl.is_stopping {
+                                dl.stage = stage.clone();
+                            }
                             dl.speed = speed.clone();
                             dl.eta = eta.clone();
                             if let Some(eng) = engine_label {
                                 dl.engine_label = Some(eng.clone());
+                            }
+                            if let Some(reason) = fallback_reason {
+                                dl.engine_fallback_reason = Some(reason.clone());
+                            }
+                            if let Some(live) = is_live {
+                                dl.is_live = *live;
+                            }
+                            if recorded_secs.is_some() {
+                                dl.live_recorded_secs = *recorded_secs;
+                            }
+                            if recorded_bytes.is_some() {
+                                dl.live_recorded_bytes = *recorded_bytes;
+                            }
+                            if let Some(waiting) = waiting_for_stream {
+                                dl.waiting_for_stream = *waiting;
+                                if !*waiting {
+                                    dl.stream_starts_at_utc = None;
+                                }
                             }
                             if let Some(fname) = filename
                                 && !fname.trim().is_empty()
                             {
                                 dl.display_title = fname.clone();
                                 item.source_path = this.settings.download_dir.join(fname);
+                            }
+                            // Row actions (reveal, drag, copy path) point at the growing
+                            // recording while it is written (Swift `growingRecordingURL`).
+                            if let Some(growing) = growing_file {
+                                dl.is_live = true;
+                                dl.growing_file = Some(growing.clone());
+                                item.source_path = growing.clone();
                             }
                         }
                         cx.notify();
@@ -1285,6 +1527,8 @@ impl ConverterAppView {
                     auto_enqueue,
                     auto_encode,
                     auto_upload,
+                    fallback_reason,
+                    recovered_partial,
                 } => {
                     let existing_id = this
                         .items
@@ -1316,9 +1560,16 @@ impl ConverterAppView {
                                 if let Some(dl) = item.download.as_mut() {
                                     dl.is_completed = true;
                                     dl.progress = 1.0;
-                                    dl.stage = format!("Downloaded ({engine_label})");
+                                    dl.stage = if *recovered_partial {
+                                        format!("Stopped — partial file kept ({engine_label})")
+                                    } else {
+                                        format!("Downloaded ({engine_label})")
+                                    };
                                     dl.engine_label = Some(engine_label.clone());
+                                    dl.engine_fallback_reason = fallback_reason.clone();
                                     dl.scheduled_at_utc = None;
+                                    dl.file_already_exists_path = None;
+                                    dl.clear_live_state();
                                 }
                                 queued_id = Some(item_id);
                             }
@@ -1358,31 +1609,50 @@ impl ConverterAppView {
 
                     if let Some(id) = queued_id {
                         this.persist_last_session();
-                        this.status_notice = Some(format!(
-                            "Downloaded: {}",
-                            path.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("media file")
-                        ));
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("media file");
+                        this.status_notice = Some(if *recovered_partial {
+                            format!("Stopped — partial file kept: {name}")
+                        } else {
+                            format!("Downloaded: {name}")
+                        });
                         if *auto_encode {
                             this.schedule_auto_encode_after_probe(vec![id], Some(id), cx);
                         }
                     }
                     cx.notify();
                 }
-                DownloadEvent::Failed { job_id, error } => {
+                DownloadEvent::Failed {
+                    job_id,
+                    error,
+                    existing_path,
+                } => {
                     if let Some(item) = this.items.iter_mut().find(|i| {
                         i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
                     }) {
                         item.status = ConversionStatus::Failed;
                         item.progress = 0.0;
-                        item.error_message = Some(error.clone());
+                        item.error_message = Some(match existing_path {
+                            Some(p) => format!("{error}: {}", p.display()),
+                            None => error.clone(),
+                        });
                         if let Some(dl) = item.download.as_mut() {
                             dl.scheduled_at_utc = None;
-                            dl.stage = "Download failed".to_string();
+                            dl.queued_for_download = false;
+                            dl.clear_live_state();
+                            dl.file_already_exists_path = existing_path.clone();
+                            dl.stage = if existing_path.is_some() {
+                                "File already exists".to_string()
+                            } else {
+                                "Download failed".to_string()
+                            };
                         }
                         let has_partial = item.is_partial_download();
-                        this.status_notice = Some(if has_partial {
+                        this.status_notice = Some(if existing_path.is_some() {
+                            "File already exists — use Redownload on the item to overwrite it.".to_string()
+                        } else if has_partial {
                             "Download failed (partial file saved) — click the warning icon on the item for details.".to_string()
                         } else {
                             "Download failed — click the warning icon on the item for details.".to_string()
@@ -1399,10 +1669,48 @@ impl ConverterAppView {
                         item.progress = 0.0;
                         if let Some(dl) = item.download.as_mut() {
                             dl.scheduled_at_utc = None;
+                            dl.queued_for_download = false;
                             dl.stage = "Cancelled".to_string();
+                            dl.clear_live_state();
                         }
                         cx.notify();
                     }
+                }
+                DownloadEvent::PlaylistEntryQueued {
+                    job_id,
+                    batch_id,
+                    url,
+                    title,
+                    audio_only,
+                    auto_encode,
+                    auto_upload,
+                } => {
+                    if this.items.iter().any(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        return;
+                    }
+                    let dl_state = QueueDownloadState {
+                        job_id: *job_id,
+                        url: url.clone(),
+                        display_title: title.clone(),
+                        stage: "Queued".to_string(),
+                        audio_only: *audio_only,
+                        auto_encode: *auto_encode,
+                        queued_for_download: true,
+                        playlist_batch_id: Some(*batch_id),
+                        ..Default::default()
+                    };
+                    let mut placeholder = QueueItem::new_download_placeholder(
+                        dl_state,
+                        &this.settings.download_dir,
+                    );
+                    this.apply_default_item_flags(&mut placeholder);
+                    if *auto_upload {
+                        placeholder.auto_upload = true;
+                    }
+                    this.items.push(placeholder);
+                    cx.notify();
                 }
                 DownloadEvent::EnqueueFile(path) => {
                     this.enqueue_paths(vec![path.clone()], cx);
@@ -1431,6 +1739,57 @@ impl ConverterAppView {
                 }
                 DownloadEvent::Close => {
                     this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                DownloadEvent::Stopping { job_id, forced } => {
+                    if let Some(dl) = this
+                        .items
+                        .iter_mut()
+                        .filter_map(|i| i.download.as_mut())
+                        .find(|d| d.job_id == *job_id)
+                    {
+                        dl.is_stopping = true;
+                        dl.stage = if *forced {
+                            "Stopping immediately…".to_string()
+                        } else if dl.is_live {
+                            "Finishing recording…".to_string()
+                        } else {
+                            "Stopping…".to_string()
+                        };
+                        cx.notify();
+                    }
+                }
+                DownloadEvent::UpcomingStreamInfo {
+                    job_id,
+                    starts_at_utc,
+                    title,
+                    thumbnail_url,
+                } => {
+                    let mut fetch_thumb = None;
+                    if let Some(item) = this.items.iter_mut().find(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        let item_id = item.id;
+                        if let Some(dl) = item.download.as_mut()
+                            && dl.waiting_for_stream
+                        {
+                            dl.stream_starts_at_utc = *starts_at_utc;
+                            if let Some(t) = title
+                                && dl.display_title == dl.url
+                            {
+                                dl.display_title = t.clone();
+                            }
+                            if dl.thumbnail_url.is_none() {
+                                dl.thumbnail_url = thumbnail_url.clone();
+                                fetch_thumb = thumbnail_url.clone().map(|u| (item_id, u));
+                            }
+                        }
+                    }
+                    if let Some((item_id, url)) = fetch_thumb
+                        && !this.thumbnails.contains_key(&item_id)
+                    {
+                        this.spawn_remote_thumbnail(item_id, url, cx);
+                    }
                     cx.notify();
                 }
             }
@@ -1626,6 +1985,10 @@ impl ConverterAppView {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
                 }
+                HistoryEvent::StatisticsPeriodChanged(period) => {
+                    this.settings.statistics_period = *period;
+                    this.save_settings_safely();
+                }
             }
         });
 
@@ -1733,6 +2096,10 @@ impl ConverterAppView {
                 input: url_overlay_input,
                 clip_start: url_overlay_clip_start,
                 clip_end: url_overlay_clip_end,
+                schedule_time: url_overlay_schedule_time,
+                post_videos: None,
+                post_loading_for: None,
+                post_selected: HashSet::new(),
             },
             dcp_draft_kind: init_dcp_kind,
             imf_draft_kind: init_imf_kind,
@@ -1788,6 +2155,8 @@ impl ConverterAppView {
             p2_import_progress: None,
             p2_import_failure_message: None,
             p2_import_cancel: None,
+            p2_import_generation: 0,
+            p2_pending_drops: Default::default(),
             group_created_toast: None,
             meta_timecode_input,
             metadata_search_input,
@@ -1832,14 +2201,30 @@ impl ConverterAppView {
                 url_overlay_sub,
                 url_clip_start_sub,
                 url_clip_end_sub,
+                url_schedule_time_sub,
             ],
+            quit_dont_ask_again: false,
+            item_analytics_cancel_flags: HashMap::new(),
+            merge_clips_enabled: false,
+            recursive_prompt: None,
+            launcher_progress: crate::launcher_entry::LauncherProgress::new(),
+            output_cleanup_running: false,
         };
 
+        // Launcher (dock) progress follows every notify rather than `render`, which stops
+        // while the window is hidden or minimised on Wayland.
+        view._subscriptions
+            .push(cx.observe_self(|view, _| view.sync_launcher_progress()));
         view.start_watch_folder_loop(cx);
+        // Scheduled downloads return to the queue after a relaunch (Swift
+        // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
+        view.download_view
+            .update(cx, |dv, cx| dv.restore_scheduled_placeholders(cx));
         if view.settings.output_cleanup_enabled {
             view.run_output_folder_cleanup(cx);
         }
         // Swift `OutputFolderCleanupService`: re-check expired outputs hourly while running.
+        // This is the only automatic schedule; `run_output_folder_cleanup` drops overlapping runs.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -1913,29 +2298,7 @@ impl ConverterAppView {
         }
 
         if !launch_opts.initial_files.is_empty() {
-            view.enqueue_paths(launch_opts.initial_files, cx);
-            if launch_opts.auto_start && !view.items.is_empty() {
-                // Allow initial async ffprobe tasks a brief head-start before launching conversion.
-                cx.spawn(async move |this, cx| {
-                    for _ in 0..25 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                        let ready = this
-                            .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
-                            .unwrap_or(true);
-                        if ready {
-                            break;
-                        }
-                    }
-                    let _ = this.update(cx, |v, cx| {
-                        if !v.is_converting && !v.items.is_empty() {
-                            v.start_conversion(cx);
-                        }
-                    });
-                })
-                .detach();
-            }
+            view.enqueue_cli_files(launch_opts.initial_files, launch_opts.auto_start, None, cx);
         }
 
         view

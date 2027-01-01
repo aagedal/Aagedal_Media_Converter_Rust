@@ -1,7 +1,11 @@
 use crate::av2::Av2Settings;
-use crate::cinema::{DcpResolution, ImageSequenceFormat, ImfProfile};
+use crate::cinema::{
+    DcpResolution, DcpScalingMode, ImageSequenceFormat, ImfColorEncoding, ImfFrameRate, ImfProfile,
+    ImfResolution,
+};
 use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -345,7 +349,9 @@ impl ExportPreset {
         }
         match self {
             Self::VideoLoop | Self::VideoLoopWithSound => "mp4".to_string(),
-            Self::H264 | Self::H265 | Self::Av1 => options.container.extension().to_string(),
+            Self::H264 | Self::H265 | Self::Av1 => {
+                options.web_codec(self).container.extension().to_string()
+            }
             Self::Av2 => options.av2.container.extension().to_string(),
             Self::Vp9 => options.vp9_container.extension().to_string(),
             Self::ProRes | Self::CineForm | Self::TvHevc => "mov".to_string(),
@@ -1143,7 +1149,7 @@ impl AudioOnlyFormat {
             Self::Wav => "WAV (PCM)",
             Self::Flac => "FLAC",
             Self::Aac => "AAC (.m4a)",
-            Self::Mp4Aac => "MP4 Audio (AAC)",
+            Self::Mp4Aac => "MP4 Audio",
             Self::Mp3 => "MP3",
             Self::Opus => "Opus",
         }
@@ -1158,6 +1164,42 @@ impl AudioOnlyFormat {
             Self::Mp3 => "mp3",
             Self::Opus => "opus",
         }
+    }
+}
+
+/// Audio codec for the Audio Only preset's MP4 format (Swift `AudioOnlyMP4Codec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioOnlyMp4Codec {
+    #[default]
+    Aac,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+}
+
+impl AudioOnlyMp4Codec {
+    pub const ALL: &'static [Self] = &[Self::Aac, Self::Pcm16, Self::Pcm24, Self::Pcm32];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aac => "AAC",
+            Self::Pcm16 => "PCM 16-bit",
+            Self::Pcm24 => "PCM 24-bit",
+            Self::Pcm32 => "PCM 32-bit",
+        }
+    }
+
+    pub fn ffmpeg_codec(self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+            Self::Pcm16 => "pcm_s16le",
+            Self::Pcm24 => "pcm_s24le",
+            Self::Pcm32 => "pcm_s32le",
+        }
+    }
+
+    pub fn requires_bitrate(self) -> bool {
+        self == Self::Aac
     }
 }
 
@@ -1400,6 +1442,82 @@ impl WaveformResolution {
             Self::Vertical1080 => (1080, 1920),
         }
     }
+}
+
+/// Aspect ratio for a custom waveform video size (Swift `AspectRatio`, without Free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveformAspectRatio {
+    R21x9,
+    #[default]
+    R16x9,
+    R3x2,
+    R4x3,
+    R1x1,
+    R3x4,
+    R2x3,
+    R9x16,
+}
+
+impl WaveformAspectRatio {
+    pub const ALL: &'static [Self] = &[
+        Self::R21x9,
+        Self::R16x9,
+        Self::R3x2,
+        Self::R4x3,
+        Self::R1x1,
+        Self::R3x4,
+        Self::R2x3,
+        Self::R9x16,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::R21x9 => "21:9",
+            Self::R16x9 => "16:9",
+            Self::R3x2 => "3:2",
+            Self::R4x3 => "4:3",
+            Self::R1x1 => "1:1 (Square)",
+            Self::R3x4 => "3:4",
+            Self::R2x3 => "2:3",
+            Self::R9x16 => "9:16 (Vertical)",
+        }
+    }
+
+    /// Width and height terms of the ratio.
+    pub fn ratio(self) -> (u32, u32) {
+        match self {
+            Self::R21x9 => (21, 9),
+            Self::R16x9 => (16, 9),
+            Self::R3x2 => (3, 2),
+            Self::R4x3 => (4, 3),
+            Self::R1x1 => (1, 1),
+            Self::R3x4 => (3, 4),
+            Self::R2x3 => (2, 3),
+            Self::R9x16 => (9, 16),
+        }
+    }
+
+    /// Frame size for a short edge (Swift `AudioWaveformPreferences.computeResolution`):
+    /// the short edge is the height for landscape/square and the width for portrait, and
+    /// both sides are rounded down to even numbers for the video encoder.
+    pub fn size_for_short_edge(self, short_edge: u32) -> (u32, u32) {
+        let (w, h) = self.ratio();
+        let short = u64::from(short_edge.max(2));
+        let even = |v: u64| ((v / 2) * 2) as u32;
+        let scaled = |num: u32, den: u32| (short * u64::from(num) + u64::from(den) / 2) / u64::from(den);
+        if w >= h {
+            (even(scaled(w, h)), even(short))
+        } else {
+            (even(short), even(scaled(h, w)))
+        }
+    }
+}
+
+/// Short-edge choices for a custom waveform video size (Swift `ShortEdgeResolution`).
+pub const WAVEFORM_SHORT_EDGES: [u32; 4] = [2160, 1080, 720, 480];
+
+fn default_waveform_short_edge() -> u32 {
+    1080
 }
 
 fn default_slot_active() -> bool {
@@ -1928,9 +2046,41 @@ impl XdcamAudioChannels {
     }
 }
 
+/// Encoder settings that the H.264, H.265 and AV1 presets each keep for themselves
+/// (Swift stores them per codec, `PresetSettingsView.swift:805-1240`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebCodecSettings {
+    pub hardware_accel: HardwareAccel,
+    pub container: CodecContainer,
+    pub resolution_limit: CodecResolutionLimit,
+    pub quality: CodecQualityLevel,
+    pub speed: EncodingSpeed,
+    pub audio_format: CodecAudioFormat,
+    pub audio_bitrate: AudioBitrate,
+}
+
+impl Default for WebCodecSettings {
+    fn default() -> Self {
+        Self {
+            hardware_accel: HardwareAccel::Software,
+            container: CodecContainer::Mp4,
+            resolution_limit: CodecResolutionLimit::Unlimited,
+            quality: CodecQualityLevel::Good,
+            speed: EncodingSpeed::Medium,
+            audio_format: CodecAudioFormat::Aac,
+            audio_bitrate: AudioBitrate::K192,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PresetOptions {
+    /// Shared encoder fields. H.264, H.265 and AV1 read their own [`WebCodecSettings`]
+    /// instead (see [`PresetOptions::web_codec`]); these still drive VP9 (quality,
+    /// resolution limit, audio bitrate), the encoder for ProRes / HEVC Proxy / merge
+    /// conformance, and seed the per-codec settings of older settings files.
     pub hardware_accel: HardwareAccel,
     pub container: CodecContainer,
     pub resolution_limit: CodecResolutionLimit,
@@ -2054,6 +2204,58 @@ pub struct PresetOptions {
     /// Keep intermediate essence files alongside finished IMF package.
     #[serde(default)]
     pub imf_keep_intermediate_files: bool,
+    /// H.264 preset settings. `None` only in settings written before codecs had their own
+    /// settings; [`PresetOptions::migrate_web_codec_settings`] seeds it from the shared fields.
+    /// Read through [`PresetOptions::web_codec`], which falls back to the shared fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264: Option<WebCodecSettings>,
+    /// H.265 preset settings (see `h264`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h265: Option<WebCodecSettings>,
+    /// AV1 preset settings (see `h264`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av1: Option<WebCodecSettings>,
+    /// Audio Only bitrate for AAC, MP4 (AAC), MP3 and Opus. `None` in settings written when
+    /// Audio Only used the shared `audio_bitrate`; seeded from it on load. Read it through
+    /// [`PresetOptions::effective_audio_only_bitrate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_only_bitrate: Option<AudioBitrate>,
+    /// Audio codec for the Audio Only preset's MP4 format.
+    #[serde(default)]
+    pub audio_only_mp4_codec: AudioOnlyMp4Codec,
+    /// How the picture is fitted into the DCP container.
+    #[serde(default)]
+    pub dcp_scaling_mode: DcpScalingMode,
+    /// Keep the DCP picture's JPEG 2000 frames as an image sequence.
+    #[serde(default)]
+    pub dcp_keep_jp2_frames: bool,
+    /// IMF raster; "Same as Source" keeps the source size.
+    #[serde(default)]
+    pub imf_resolution: ImfResolution,
+    /// IMF frame rate; "Same as Source" keeps the source rate.
+    #[serde(default)]
+    pub imf_frame_rate: ImfFrameRate,
+    /// IMF colour tags; "Same as Source" writes none.
+    #[serde(default)]
+    pub imf_color: ImfColorEncoding,
+    /// IMF App 2E JPEG 2000 bitrate in Mb/s.
+    #[serde(default = "default_imf_j2k_bitrate_mbps")]
+    pub imf_j2k_bitrate_mbps: u32,
+    /// Fit or Fill when `imf_resolution` changes the raster.
+    #[serde(default)]
+    pub imf_scaling_mode: DcpScalingMode,
+    /// Size the waveform video from an aspect ratio and short edge instead of
+    /// `waveform_resolution` (Swift's Output › Aspect ratio × Short edge).
+    #[serde(default)]
+    pub waveform_custom_size: bool,
+    #[serde(default)]
+    pub waveform_aspect_ratio: WaveformAspectRatio,
+    #[serde(default = "default_waveform_short_edge")]
+    pub waveform_short_edge: u32,
+}
+
+fn default_imf_j2k_bitrate_mbps() -> u32 {
+    200
 }
 
 /// Parses a 6-digit hex RGB color string (`#RRGGBB` or `RRGGBB`) into `(r, g, b)`.
@@ -2093,6 +2295,17 @@ impl PresetOptions {
     }
 
     /// Resolved optional foreground gradient end RGB color for Waveform Video.
+    /// Waveform video frame size: the custom aspect ratio × short edge when enabled,
+    /// otherwise the fixed `waveform_resolution` preset.
+    pub fn waveform_dimensions(&self) -> (u32, u32) {
+        if self.waveform_custom_size {
+            self.waveform_aspect_ratio
+                .size_for_short_edge(self.waveform_short_edge)
+        } else {
+            self.waveform_resolution.dimensions()
+        }
+    }
+
     pub fn effective_waveform_fg_gradient_rgb(&self) -> Option<(u8, u8, u8)> {
         self.waveform_custom_fg_gradient_hex
             .as_deref()
@@ -2124,15 +2337,151 @@ impl PresetOptions {
         }
     }
 
+    /// The shared encoder fields as a [`WebCodecSettings`] value.
+    fn shared_web_codec(&self) -> WebCodecSettings {
+        WebCodecSettings {
+            hardware_accel: self.hardware_accel,
+            container: self.container,
+            resolution_limit: self.resolution_limit,
+            quality: self.quality,
+            speed: self.speed,
+            audio_format: self.audio_format,
+            audio_bitrate: self.audio_bitrate,
+        }
+    }
+
+    fn set_shared_web_codec(&mut self, codec: WebCodecSettings) {
+        self.hardware_accel = codec.hardware_accel;
+        self.container = codec.container;
+        self.resolution_limit = codec.resolution_limit;
+        self.quality = codec.quality;
+        self.speed = codec.speed;
+        self.audio_format = codec.audio_format;
+        self.audio_bitrate = codec.audio_bitrate;
+    }
+
+    fn web_codec_slot(&self, preset: ExportPreset) -> Option<&Option<WebCodecSettings>> {
+        match preset {
+            ExportPreset::H264 => Some(&self.h264),
+            ExportPreset::H265 => Some(&self.h265),
+            ExportPreset::Av1 => Some(&self.av1),
+            _ => None,
+        }
+    }
+
+    /// Encoder settings used by `preset`: its own settings for H.264, H.265 and AV1
+    /// (falling back to the shared fields if they were never seeded), otherwise the shared fields.
+    pub fn web_codec(&self, preset: ExportPreset) -> WebCodecSettings {
+        self.web_codec_slot(preset)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| self.shared_web_codec())
+    }
+
+    /// Mutable per-codec settings for H.264, H.265 or AV1; `None` for every other preset.
+    pub fn web_codec_mut(&mut self, preset: ExportPreset) -> Option<&mut WebCodecSettings> {
+        let shared = self.shared_web_codec();
+        let slot = match preset {
+            ExportPreset::H264 => &mut self.h264,
+            ExportPreset::H265 => &mut self.h265,
+            ExportPreset::Av1 => &mut self.av1,
+            _ => return None,
+        };
+        Some(slot.get_or_insert(shared))
+    }
+
+    /// Applies `edit` to the shared fields and to the H.264, H.265 and AV1 settings, for
+    /// one-off overrides (MCP, CLI) that should hold whichever of these presets is used.
+    pub fn edit_all_web_codecs(&mut self, edit: impl Fn(&mut WebCodecSettings)) {
+        let mut shared = self.shared_web_codec();
+        edit(&mut shared);
+        for preset in [ExportPreset::H264, ExportPreset::H265, ExportPreset::Av1] {
+            if let Some(codec) = self.web_codec_mut(preset) {
+                edit(codec);
+            }
+        }
+        self.set_shared_web_codec(shared);
+    }
+
+    /// Post-load migrations for fields that used to fall back to the shared encoder fields.
+    pub fn migrate_after_load(&mut self) {
+        self.migrate_web_codec_settings();
+        self.audio_only_bitrate.get_or_insert(self.audio_bitrate);
+    }
+
+    /// Audio Only bitrate, falling back to the shared bitrate it used before it had its own.
+    pub fn effective_audio_only_bitrate(&self) -> AudioBitrate {
+        self.audio_only_bitrate.unwrap_or(self.audio_bitrate)
+    }
+
+    /// Post-load migration: settings written before H.264, H.265 and AV1 had their own
+    /// settings only have the shared fields, so seed each missing codec from them. Also
+    /// resolves each codec's encoder to one available on this OS, as is done for the
+    /// shared encoder, so a synced macOS VideoToolbox choice falls back to software.
+    fn migrate_web_codec_settings(&mut self) {
+        let shared = self.shared_web_codec();
+        for slot in [&mut self.h264, &mut self.h265, &mut self.av1] {
+            let codec = slot.get_or_insert(shared);
+            codec.hardware_accel = codec.hardware_accel.effective_for_current_platform();
+        }
+        // There is no VideoToolbox AV1 encoder; the command builder already uses SVT-AV1
+        // for it, so show that choice in the settings instead of an unlisted one.
+        if let Some(av1) = &mut self.av1
+            && av1.hardware_accel == HardwareAccel::VideoToolbox
+        {
+            av1.hardware_accel = HardwareAccel::Software;
+        }
+    }
+
+    /// Copies the machine-local H.264, H.265 and AV1 encoder choices from `local`, so
+    /// settings sync and backup import never switch this machine's hardware encoders.
+    pub fn copy_web_codec_hardware_from(&mut self, local: &PresetOptions) {
+        for preset in [ExportPreset::H264, ExportPreset::H265, ExportPreset::Av1] {
+            let local_hw = local.web_codec(preset).hardware_accel;
+            if let Some(codec) = self.web_codec_mut(preset) {
+                codec.hardware_accel = local_hw;
+            }
+        }
+    }
+
+    /// Whose per-codec settings `preset` encodes with: its own for H.264, H.265 and AV1.
+    /// Waveform Video (libx264 + AAC) and Stream Copy (AAC when audio must be re-encoded)
+    /// use H.264's, and TV HEVC merges use H.265's, as they did while every codec shared
+    /// one set of fields. VP9, ProRes and Proxy keep reading the shared fields.
+    fn encoder_settings_preset(preset: ExportPreset) -> Option<ExportPreset> {
+        match preset {
+            ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 => Some(preset),
+            ExportPreset::WaveformVideo | ExportPreset::StreamCopy => Some(ExportPreset::H264),
+            ExportPreset::TvHevc => Some(ExportPreset::H265),
+            _ => None,
+        }
+    }
+
+    /// Returns options where the shared encoder fields hold the per-codec settings
+    /// `preset` encodes with (see [`Self::encoder_settings_preset`]), so command builders
+    /// and their helpers read the right codec's values. Borrows `self` unchanged for
+    /// presets that use the shared fields.
+    pub fn resolved_for(&self, preset: ExportPreset) -> Cow<'_, PresetOptions> {
+        let slot = Self::encoder_settings_preset(preset).and_then(|p| self.web_codec_slot(p));
+        match slot {
+            Some(Some(codec)) if *codec != self.shared_web_codec() => {
+                let mut resolved = self.clone();
+                resolved.set_shared_web_codec(*codec);
+                Cow::Owned(resolved)
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
+
     /// Returns a human-readable resolution tag (e.g. `"1080p"`, `"4K"`) for the active preset's
     /// configured resolution limit, for use in `{resolution}` filename templates.
     pub fn effective_resolution_label(&self, preset: ExportPreset) -> Option<String> {
         match preset {
-            ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 | ExportPreset::Vp9 => {
-                self.resolution_limit
-                    .max_short_edge()
-                    .map(|h| format!("{h}p"))
-            }
+            ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 | ExportPreset::Vp9 => self
+                .web_codec(preset)
+                .resolution_limit
+                .max_short_edge()
+                .map(|h| format!("{h}p")),
             ExportPreset::Av2 => self
                 .av2
                 .resolution_limit
@@ -2148,7 +2497,7 @@ impl PresetOptions {
                 .map(|(_, h)| format!("{h}p")),
             ExportPreset::XdcamHd422 => Some(self.xdcam_format.label().to_string()),
             ExportPreset::WaveformVideo => {
-                let (_, h) = self.waveform_resolution.dimensions();
+                let (_, h) = self.waveform_dimensions();
                 Some(format!("{h}p"))
             }
             ExportPreset::Dcp => Some(self.dcp_resolution.label().to_string()),
@@ -2270,6 +2619,21 @@ impl Default for PresetOptions {
             dcp_keep_intermediate_files: false,
             imf_profile: ImfProfile::default(),
             imf_keep_intermediate_files: false,
+            h264: Some(WebCodecSettings::default()),
+            h265: Some(WebCodecSettings::default()),
+            av1: Some(WebCodecSettings::default()),
+            audio_only_bitrate: Some(AudioBitrate::K192),
+            audio_only_mp4_codec: AudioOnlyMp4Codec::Aac,
+            dcp_scaling_mode: DcpScalingMode::Fit,
+            dcp_keep_jp2_frames: false,
+            imf_resolution: ImfResolution::Source,
+            imf_frame_rate: ImfFrameRate::Source,
+            imf_color: ImfColorEncoding::Source,
+            imf_j2k_bitrate_mbps: default_imf_j2k_bitrate_mbps(),
+            imf_scaling_mode: DcpScalingMode::Fit,
+            waveform_custom_size: false,
+            waveform_aspect_ratio: WaveformAspectRatio::R16x9,
+            waveform_short_edge: default_waveform_short_edge(),
         }
     }
 }
@@ -2292,4 +2656,178 @@ fn default_img_seq_jpeg_q() -> u8 {
 
 fn default_img_seq_padding() -> u8 {
     5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::AppSettings;
+
+    const WEB_CODECS: [ExportPreset; 3] = [ExportPreset::H264, ExportPreset::H265, ExportPreset::Av1];
+
+    #[test]
+    fn custom_waveform_size_follows_swift_short_edge_rules() {
+        let opts = PresetOptions::default();
+        assert!(!opts.waveform_custom_size);
+        assert_eq!(opts.waveform_dimensions(), WaveformResolution::Fhd1080p.dimensions());
+        let cases = [
+            (WaveformAspectRatio::R16x9, 1080, (1920, 1080)),
+            (WaveformAspectRatio::R9x16, 1080, (1080, 1920)),
+            (WaveformAspectRatio::R21x9, 1080, (2520, 1080)),
+            (WaveformAspectRatio::R4x3, 480, (640, 480)),
+            (WaveformAspectRatio::R2x3, 720, (720, 1080)),
+            (WaveformAspectRatio::R1x1, 2160, (2160, 2160)),
+            (WaveformAspectRatio::R16x9, 480, (852, 480)),
+        ];
+        for (aspect, edge, expected) in cases {
+            assert_eq!(aspect.size_for_short_edge(edge), expected, "{aspect:?} @ {edge}");
+        }
+        let custom = PresetOptions {
+            waveform_custom_size: true,
+            waveform_aspect_ratio: WaveformAspectRatio::R9x16,
+            waveform_short_edge: 720,
+            ..Default::default()
+        };
+        assert_eq!(custom.waveform_dimensions(), (720, 1280));
+    }
+
+    #[test]
+    fn legacy_shared_codec_settings_seed_every_codec_on_load() {
+        let legacy = r#"
+[preset_options]
+hardware_accel = "Nvenc"
+container = "Mkv"
+resolution_limit = "R1080"
+quality = "High"
+speed = "Slow"
+audio_format = "Opus"
+audio_bitrate = "K256"
+"#;
+        let mut settings: AppSettings = toml::from_str(legacy).expect("legacy TOML parses");
+        let opts = &settings.preset_options;
+        assert!(opts.h264.is_none() && opts.h265.is_none() && opts.av1.is_none());
+        // Before migration, reads already fall back to the shared fields.
+        assert_eq!(opts.web_codec(ExportPreset::H265).quality, CodecQualityLevel::High);
+
+        settings.migrate_in_place();
+        let opts = &settings.preset_options;
+        let expected = WebCodecSettings {
+            hardware_accel: HardwareAccel::Nvenc.effective_for_current_platform(),
+            container: CodecContainer::Mkv,
+            resolution_limit: CodecResolutionLimit::R1080,
+            quality: CodecQualityLevel::High,
+            speed: EncodingSpeed::Slow,
+            audio_format: CodecAudioFormat::Opus,
+            audio_bitrate: AudioBitrate::K256,
+        };
+        assert_eq!(opts.h264, Some(expected));
+        assert_eq!(opts.h265, Some(expected));
+        assert_eq!(opts.av1, Some(expected));
+        // The shared fields are kept for VP9 and the other presets that use them.
+        assert_eq!(opts.quality, CodecQualityLevel::High);
+        assert_eq!(opts.resolution_limit, CodecResolutionLimit::R1080);
+        // Audio Only used the shared bitrate before it had its own.
+        assert_eq!(opts.audio_only_bitrate, Some(AudioBitrate::K256));
+        assert_eq!(opts.audio_only_mp4_codec, AudioOnlyMp4Codec::Aac);
+    }
+
+    #[test]
+    fn migration_keeps_existing_codec_settings_and_round_trips() {
+        let mut opts = PresetOptions::default();
+        opts.web_codec_mut(ExportPreset::H265).unwrap().quality = CodecQualityLevel::Compact;
+        opts.web_codec_mut(ExportPreset::Av1).unwrap().container = CodecContainer::Mkv;
+        let mut settings = AppSettings {
+            preset_options: opts,
+            ..Default::default()
+        };
+        let encoded = toml::to_string_pretty(&settings).expect("settings serialize");
+        let mut loaded: AppSettings = toml::from_str(&encoded).expect("settings deserialize");
+        loaded.migrate_in_place();
+        settings.migrate_in_place();
+        assert_eq!(loaded.preset_options, settings.preset_options);
+        let opts = &loaded.preset_options;
+        assert_eq!(opts.web_codec(ExportPreset::H265).quality, CodecQualityLevel::Compact);
+        assert_eq!(opts.web_codec(ExportPreset::H264).quality, CodecQualityLevel::Good);
+        assert_eq!(opts.web_codec(ExportPreset::Av1).container, CodecContainer::Mkv);
+        assert_eq!(opts.web_codec(ExportPreset::H264).container, CodecContainer::Mp4);
+    }
+
+    #[test]
+    fn editing_one_codec_leaves_the_others_and_shared_fields_alone() {
+        let mut opts = PresetOptions::default();
+        let before = opts.clone();
+        let h265 = opts.web_codec_mut(ExportPreset::H265).unwrap();
+        h265.quality = CodecQualityLevel::Compact;
+        h265.speed = EncodingSpeed::Slow;
+        assert_eq!(opts.web_codec(ExportPreset::H264), before.web_codec(ExportPreset::H264));
+        assert_eq!(opts.web_codec(ExportPreset::Av1), before.web_codec(ExportPreset::Av1));
+        assert_eq!(opts.web_codec(ExportPreset::Vp9), before.web_codec(ExportPreset::Vp9));
+        assert!(opts.web_codec_mut(ExportPreset::Vp9).is_none());
+
+        // A missing codec is seeded from the shared fields on first edit.
+        opts.h264 = None;
+        opts.quality = CodecQualityLevel::Balanced;
+        opts.web_codec_mut(ExportPreset::H264).unwrap().speed = EncodingSpeed::Fast;
+        let h264 = opts.web_codec(ExportPreset::H264);
+        assert_eq!((h264.quality, h264.speed), (CodecQualityLevel::Balanced, EncodingSpeed::Fast));
+    }
+
+    #[test]
+    fn resolved_for_copies_codec_settings_into_shared_fields() {
+        let mut opts = PresetOptions::default();
+        opts.web_codec_mut(ExportPreset::Av1).unwrap().audio_bitrate = AudioBitrate::K320;
+        assert!(matches!(opts.resolved_for(ExportPreset::Vp9), Cow::Borrowed(_)));
+        assert!(matches!(opts.resolved_for(ExportPreset::H264), Cow::Borrowed(_)));
+        let resolved = opts.resolved_for(ExportPreset::Av1);
+        assert_eq!(resolved.audio_bitrate, AudioBitrate::K320);
+        assert_eq!(resolved.av1, opts.av1);
+        assert_eq!(opts.audio_bitrate, AudioBitrate::K192);
+    }
+
+    #[test]
+    fn presets_without_own_settings_borrow_h264_or_h265_not_vp9() {
+        // VP9's pane edits the shared fields.
+        let mut opts = PresetOptions {
+            audio_bitrate: AudioBitrate::K320,
+            quality: CodecQualityLevel::Compact,
+            ..Default::default()
+        };
+        let h264 = opts.web_codec_mut(ExportPreset::H264).unwrap();
+        h264.audio_bitrate = AudioBitrate::K128;
+        h264.speed = EncodingSpeed::Slow;
+        opts.web_codec_mut(ExportPreset::H265).unwrap().quality = CodecQualityLevel::High;
+
+        for preset in [ExportPreset::WaveformVideo, ExportPreset::StreamCopy] {
+            let resolved = opts.resolved_for(preset);
+            assert_eq!(resolved.audio_bitrate, AudioBitrate::K128, "{preset:?}");
+            assert_eq!(resolved.speed, EncodingSpeed::Slow, "{preset:?}");
+        }
+        assert_eq!(opts.resolved_for(ExportPreset::TvHevc).quality, CodecQualityLevel::High);
+        // VP9 and the editing presets keep the shared fields.
+        for preset in [ExportPreset::Vp9, ExportPreset::ProRes, ExportPreset::Proxy] {
+            assert!(matches!(opts.resolved_for(preset), Cow::Borrowed(_)), "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn edit_all_and_machine_local_hardware_cover_every_codec() {
+        let mut opts = PresetOptions {
+            h265: None,
+            ..Default::default()
+        };
+        opts.edit_all_web_codecs(|c| c.quality = CodecQualityLevel::High);
+        assert_eq!(opts.quality, CodecQualityLevel::High);
+        for preset in WEB_CODECS {
+            assert_eq!(opts.web_codec(preset).quality, CodecQualityLevel::High);
+        }
+
+        let mut local = PresetOptions::default();
+        local.web_codec_mut(ExportPreset::H264).unwrap().hardware_accel = HardwareAccel::Qsv;
+        let mut incoming = PresetOptions::default();
+        incoming.edit_all_web_codecs(|c| c.hardware_accel = HardwareAccel::VideoToolbox);
+        incoming.copy_web_codec_hardware_from(&local);
+        assert_eq!(incoming.web_codec(ExportPreset::H264).hardware_accel, HardwareAccel::Qsv);
+        assert_eq!(incoming.web_codec(ExportPreset::H265).hardware_accel, HardwareAccel::Software);
+        assert_eq!(incoming.web_codec(ExportPreset::Av1).hardware_accel, HardwareAccel::Software);
+    }
 }

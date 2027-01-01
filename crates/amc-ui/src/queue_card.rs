@@ -22,6 +22,19 @@ pub type QueueCardContextMenuAction =
     Box<dyn Fn(QueueItemId, Point<Pixels>, &mut Window, &mut App)>;
 pub type QueueCardAltAction = Box<dyn Fn(QueueItemId, bool, &mut Window, &mut App)>;
 pub type QueueReorderAction = Box<dyn Fn(QueueItemId, QueueItemId, &mut Window, &mut App)>;
+/// Download-row buttons (Swift `VideoFileCellView` stop / retry / redownload / auto-encode).
+/// Cancel keeps using `on_cancel_item` (it discards the download).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueDownloadAction {
+    /// Stop and keep the file; a second press forces it.
+    Stop,
+    Retry,
+    /// Download again, overwriting the file that already exists.
+    Redownload,
+    ToggleAutoEncode,
+}
+pub type QueueCardDownloadAction =
+    Box<dyn Fn(QueueItemId, QueueDownloadAction, &mut Window, &mut App)>;
 
 /// Drag payload for dragging an encoded output file out of the app into Finder,
 /// Nautilus/Dolphin, NLEs (Premiere/Resolve), or browsers via native OS DND.
@@ -236,6 +249,48 @@ pub struct QueueCardCallbacks {
     pub on_reencode_output: QueueCardAction,
     pub on_reset: QueueCardAltAction,
     pub on_remove: QueueCardAction,
+    pub on_download_action: QueueCardDownloadAction,
+    /// Cancels running post-conversion analytics (Swift `cancelAnalyticsButton`).
+    pub on_cancel_analytics: QueueCardAction,
+    /// Swift `recursiveEncodingButton`: opens the 2–100 generations prompt.
+    pub on_recursive_encoding: QueueCardAction,
+}
+
+/// Swift `VideoFileCellView.mergeIndicator`: shown on clips the toolbar
+/// "Merge Clips" toggle can merge, green while it is on.
+fn render_merge_indicator(id: QueueItemId, enabled: bool, layout: &str) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("q-merge-ind-{layout}-{id}")))
+        .flex_shrink_0()
+        .tooltip(design::tooltip(if enabled {
+            "Will be merged with the other waiting clips into one export"
+        } else {
+            "Can be merged. Turn on Merge Clips in the toolbar to merge the waiting clips."
+        }))
+        .child(icon(
+            AmcIcon::PlaySquareStack,
+            12.0,
+            if enabled {
+                rgb(0x4ade80)
+            } else {
+                design::c_rgba(0x8e8e968c)
+            },
+        ))
+}
+
+/// Date tag button tooltip with the current Toggle Date Tag binding. macOS also has
+/// Swift's fixed ⌃D.
+fn date_tag_tooltip(enabled: bool, shortcut: &str) -> String {
+    let keys = if cfg!(target_os = "macos") {
+        format!("⌃D / {shortcut}")
+    } else {
+        shortcut.to_string()
+    };
+    if enabled {
+        format!("Date tag enabled ({keys})")
+    } else {
+        format!("Include date tag in comment ({keys})")
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,7 +310,12 @@ pub fn render_queue_card(
     overwrite: bool,
     compact: bool,
     show_date_tag_button: bool,
+    // Current Toggle Date Tag binding, for the button's tooltip.
+    date_tag_shortcut: &str,
     show_comment_field: bool,
+    // Swift `mergeIndicator`: `None` hides it, `Some(enabled)` shows it
+    // green when Merge Clips is on, grey when merging is only available.
+    merge_indicator: Option<bool>,
     callbacks: QueueCardCallbacks,
     cx: &App,
 ) -> impl IntoElement {
@@ -338,7 +398,34 @@ pub fn render_queue_card(
         None
     };
 
-    let status_badge = design::status::badge(item.status);
+    // Upload state takes over the status pill once the row isn't downloading or encoding
+    // (Swift UPLOADING / UPLOADED / UPLOAD ERR capsule).
+    // (tint, pill text, compact text, icon)
+    let upload_pill: Option<(design::TintStyle, &'static str, &'static str, AmcIcon)> = if matches!(
+        item.status,
+        ConversionStatus::Downloading | ConversionStatus::Converting
+    ) {
+        None
+    } else {
+        match &item.upload_status {
+            FollowUpStatus::Pending | FollowUpStatus::Running(_) => {
+                Some((design::chip::BLUE, "UPLOADING", "Uploading", AmcIcon::CloudUpload))
+            }
+            FollowUpStatus::Done(_) => {
+                Some((design::chip::GREEN, "UPLOADED", "Uploaded", AmcIcon::Check))
+            }
+            FollowUpStatus::Failed(_) => Some((
+                design::chip::RED,
+                "UPLOAD ERR",
+                "Upload error",
+                AmcIcon::AlertTriangle,
+            )),
+            FollowUpStatus::Idle => None,
+        }
+    };
+    let status_badge = upload_pill
+        .map(|(tint, _, _, _)| tint)
+        .unwrap_or_else(|| design::status::badge(item.status));
     let (badge_bg, badge_border, badge_fg) = (status_badge.bg, status_badge.border, status_badge.fg);
 
     let is_partial_download = item.is_partial_download();
@@ -546,6 +633,8 @@ pub fn render_queue_card(
     let upload_followup_badge: Option<(design::TintStyle, String)> = match &item.upload_status {
         FollowUpStatus::Pending => Some((design::chip::CYAN, "Upload queued".into())),
         FollowUpStatus::Running(s) => Some((design::chip::CYAN, s.clone())),
+        // The status pill already says UPLOADED.
+        FollowUpStatus::Done(_) if upload_pill.is_some() => None,
         FollowUpStatus::Done(s) => Some((design::chip::GREEN, format!("✓ {s}"))),
         FollowUpStatus::Failed(s) => Some((design::chip::RED, format!("Upload: {s}"))),
         FollowUpStatus::Idle if item.auto_upload => {
@@ -595,6 +684,9 @@ pub fn render_queue_card(
     let on_reencode_output = callbacks.on_reencode_output;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
+    let on_download_action = Rc::new(callbacks.on_download_action);
+    let on_cancel_analytics = callbacks.on_cancel_analytics;
+    let on_recursive_encoding = callbacks.on_recursive_encoding;
 
     let is_muted = item.audio_routing.as_ref().is_some_and(|r| r.mute_all);
     let has_bitmap_subtitles = item.metadata.as_ref().is_some_and(|m| {
@@ -628,6 +720,18 @@ pub fn render_queue_card(
     let is_downloading = item.status == ConversionStatus::Downloading;
     let is_scheduled_download = item.is_scheduled_download();
     let is_downloaded_source = item.is_downloaded_source();
+    // Playlist entry waiting for its turn (Swift `isQueuedForDownload`).
+    let dl_is_queued = is_downloading
+        && item.download.as_ref().is_some_and(|d| d.queued_for_download);
+    let dl_in_playlist = item
+        .download
+        .as_ref()
+        .is_some_and(|d| d.playlist_batch_id.is_some());
+    // A download placeholder that failed or was cancelled before finishing.
+    let is_failed_download = matches!(
+        item.status,
+        ConversionStatus::Failed | ConversionStatus::Cancelled
+    ) && item.download.as_ref().is_some_and(|d| !d.is_completed);
     let has_any_error = item.has_any_error();
     let quick_action_file = item.quick_action_file_path();
     let shareable_path = quick_action_file.as_ref().map(|(p, _)| p.clone());
@@ -668,6 +772,25 @@ pub fn render_queue_card(
                     }
                 };
                 format!("Scheduled {countdown}")
+            } else if dl.queued_for_download {
+                "Waiting for its turn in the playlist".to_string()
+            } else if dl.is_stopping {
+                dl.stage.clone()
+            } else if dl.is_live {
+                dl.live_recording_text()
+            } else if dl.waiting_for_stream {
+                let now = amc_core::now_utc_secs();
+                match dl.stream_starts_at_utc.filter(|t| *t > now) {
+                    Some(start) => format!(
+                        "Stream starts {}",
+                        amc_core::format_wall_clock_with_day(
+                            start,
+                            now,
+                            &amc_core::local_utc_offset_at,
+                        )
+                    ),
+                    None => "Waiting for the stream to start".to_string(),
+                }
             } else {
                 let pct_part = format!("{:.0}%", (dl.progress * 100.0).clamp(0.0, 100.0));
                 let mut detail = match (&dl.speed, &dl.eta) {
@@ -713,11 +836,15 @@ pub fn render_queue_card(
         let compact_status = if item.status == ConversionStatus::Downloading {
             if is_scheduled_download {
                 "Scheduled".to_string()
+            } else if dl_is_queued {
+                "Queued".to_string()
             } else {
                 format!("DL {:.0}%", item.progress * 100.0)
             }
         } else if item.status == ConversionStatus::Converting {
             format!("{:.0}%", item.progress * 100.0)
+        } else if let Some((_, _, compact_label, _)) = upload_pill {
+            compact_label.to_string()
         } else if item.status == ConversionStatus::Failed {
             "Failed".to_string()
         } else {
@@ -841,6 +968,9 @@ pub fn render_queue_card(
                             .truncate()
                             .child(out_name),
                     )
+                    .when_some(merge_indicator, |el, on| {
+                        el.child(render_merge_indicator(id, on, "compact"))
+                    })
                     .when_some(duration_chip, |el, dur| {
                         el.child(
                             div()
@@ -1079,10 +1209,19 @@ pub fn render_queue_card(
             .child(label)
     };
 
+    let dl_is_live = item.download.as_ref().is_some_and(|d| d.is_live);
+    let dl_is_waiting = item.download.as_ref().is_some_and(|d| d.waiting_for_stream);
     let status_pill_text = match item.status {
+        _ if upload_pill.is_some() => upload_pill.map(|(_, label, _, _)| label.to_string()).unwrap_or_default(),
         ConversionStatus::Downloading => {
             if is_scheduled_download {
                 "SCHEDULED".to_string()
+            } else if dl_is_queued {
+                "QUEUED".to_string()
+            } else if dl_is_live {
+                "LIVE".to_string()
+            } else if dl_is_waiting {
+                "UPCOMING".to_string()
             } else {
                 "DOWNLOADING".to_string()
             }
@@ -1102,9 +1241,12 @@ pub fn render_queue_card(
         ConversionStatus::Cancelled => "CANCELLED".to_string(),
     };
     let status_pill_icon = match item.status {
+        _ if upload_pill.is_some() => upload_pill.map(|(_, _, _, icon)| icon).unwrap_or(AmcIcon::Clock),
         ConversionStatus::Downloading => {
-            if is_scheduled_download {
+            if is_scheduled_download || dl_is_waiting || dl_is_queued {
                 AmcIcon::Clock
+            } else if dl_is_live {
+                AmcIcon::RecordCircle
             } else {
                 AmcIcon::DownloadCircle
             }
@@ -1126,6 +1268,11 @@ pub fn render_queue_card(
     let show_progress_row = item.status == ConversionStatus::Converting;
     let can_encode_now = item.status == ConversionStatus::Waiting && !is_queue_converting;
     let can_override_preset = item.status != ConversionStatus::Converting && !is_queue_converting;
+    // Swift `recursiveEncodingButton`: shown once recursive encoding is on.
+    let recursive_gens = item.recursive_generations;
+    let can_edit_recursive = item.status != ConversionStatus::Converting
+        && effective_preset.supports_recursive_encoding()
+        && merge_indicator != Some(true);
     let has_preset_override = item.preset_override.is_some();
     let is_package_preset = matches!(effective_preset, ExportPreset::Dcp | ExportPreset::Imf);
 
@@ -1747,6 +1894,9 @@ pub fn render_queue_card(
                                     )
                                 })
                                 .into_any_element()
+                        })
+                        .when_some(merge_indicator, |el, on| {
+                            el.child(render_merge_indicator(id, on, "full"))
                         }),
                 )
                 .child(
@@ -1759,6 +1909,7 @@ pub fn render_queue_card(
                         .gap_1p5()
                         .child(
                             div()
+                                .id(SharedString::from(format!("q-status-pill-{id}")))
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded(design::radius::PILL)
@@ -1768,6 +1919,16 @@ pub fn render_queue_card(
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
+                                .when_some(
+                                    is_downloading
+                                        .then(|| {
+                                            item.download
+                                                .as_ref()
+                                                .and_then(|d| d.engine_description(true))
+                                        })
+                                        .flatten(),
+                                    |el, tip| el.tooltip(design::tooltip(tip)),
+                                )
                                 .child(icon(status_pill_icon, 11.0, badge_fg))
                                 .child(
                                     div()
@@ -1825,7 +1986,19 @@ pub fn render_queue_card(
                         })
                         .when(
                             is_downloaded_source && item.status != ConversionStatus::Done,
-                            |el| el.child(chip_pill(design::chip::PURPLE, "Downloaded".to_string())),
+                            |el| {
+                                let engine_tip = item
+                                    .download
+                                    .as_ref()
+                                    .and_then(|d| d.engine_description(false));
+                                el.child(
+                                    chip_pill(design::chip::PURPLE, "Downloaded".to_string())
+                                        .id(SharedString::from(format!("q-downloaded-{id}")))
+                                        .when_some(engine_tip, |el, tip| {
+                                            el.tooltip(design::tooltip(tip))
+                                        }),
+                                )
+                            },
                         )
                         .when(is_partial_download, |el| {
                             el.child(
@@ -1918,7 +2091,47 @@ pub fn render_queue_card(
                             el.child(chip_pill(design::chip::INDIGO, label))
                         })
                         .when_some(analytics_followup_badge, |el, (tint, label)| {
-                            el.child(chip_pill(tint, label))
+                            let is_running_analytics =
+                                matches!(item.analytics_status, FollowUpStatus::Running(_));
+                            if is_running_analytics {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(design::radius::XS)
+                                        .bg(tint.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(tint.border)
+                                        .child(div().text_xs().text_color(tint.fg).child(label))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "cancel-analytics-{id}"
+                                                )))
+                                                .px_1()
+                                                .rounded(design::radius::XS)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xfca5a5))
+                                                .hover(|s| s.bg(design::banner::DANGER.bg))
+                                                .tooltip(design::tooltip("Cancel analytics"))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_cancel_analytics(id, window, cx);
+                                                })
+                                                .child("×"),
+                                        ),
+                                )
+                            } else {
+                                el.child(chip_pill(tint, label))
+                            }
                         })
                         .when_some(subtitle_followup_badge, |el, (tint, label)| {
                             let is_running_sub = matches!(
@@ -2121,6 +2334,36 @@ pub fn render_queue_card(
                                         .tooltip(design::tooltip(encode_tip))
                                         .child(icon(AmcIcon::PlaySolid, 15.0, rgb(0x4ade80)))
                                         .into_any_element()
+                                })
+                                .when_some(recursive_gens, |el, gens| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("recursive-enc-{id}")))
+                                            .w(px(28.0))
+                                            .h(px(26.0))
+                                            .rounded(design::radius::SM)
+                                            .when(can_edit_recursive, |el| {
+                                                el.hover(|s| s.bg(design::surface::CAPSULE))
+                                                    .cursor_pointer()
+                                            })
+                                            .when(!can_edit_recursive, |el| el.opacity(0.4))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                if can_edit_recursive {
+                                                    on_recursive_encoding(id, window, cx);
+                                                }
+                                            })
+                                            .tooltip(design::tooltip(format!(
+                                                "Recursive encoding: {gens} generations. Click to configure."
+                                            )))
+                                            .child(icon(AmcIcon::Repeat, 14.0, rgb(0xc084fc))),
+                                    )
                                 })
                                 // Per-item Preset Override button (SwiftUI VideoFileCellView+Preset.swift)
                                 .child({
@@ -2421,10 +2664,15 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_upload(id, ev.modifiers(), window, cx);
                                         })
+                                        .when(item.upload_status.is_active(), |el| {
+                                            el.border_1().border_color(rgb(0x3b82f6))
+                                        })
                                         .tooltip(design::tooltip(if item.upload_source_file {
-                                            "Upload original source file (Alt+Click: toggle source • Shift+Cmd/Ctrl+Click: Settings)"
+                                            "Source file will upload (Alt+Click: disable • Shift+Cmd/Ctrl+Click: Settings)"
+                                        } else if item.auto_upload {
+                                            "Upload after encoding (Alt+Click: upload source file • Shift+Cmd/Ctrl+Click: Settings)"
                                         } else {
-                                            "Cloud upload (Alt+Click: upload source file • Shift+Cmd/Ctrl+Click: Settings)"
+                                            "Enable upload after encoding (Alt+Click: upload source file • Shift+Cmd/Ctrl+Click: Settings)"
                                         }))
                                         .child(icon(
                                             AmcIcon::CloudUpload,
@@ -2464,25 +2712,10 @@ pub fn render_queue_card(
                                                 cx.stop_propagation();
                                                 on_toggle_date_tag(id, window, cx);
                                             })
-                                            .tooltip(design::tooltip(if item.include_date_tag {
-                                                #[cfg(target_os = "macos")]
-                                                {
-                                                    "Date tag enabled (⌃D / ⌥D)"
-                                                }
-                                                #[cfg(not(target_os = "macos"))]
-                                                {
-                                                    "Date tag enabled (Alt+D)"
-                                                }
-                                            } else {
-                                                #[cfg(target_os = "macos")]
-                                                {
-                                                    "Include date tag in comment (⌃D / ⌥D)"
-                                                }
-                                                #[cfg(not(target_os = "macos"))]
-                                                {
-                                                    "Include date tag in comment (Alt+D)"
-                                                }
-                                            }))
+                                            .tooltip(design::tooltip(date_tag_tooltip(
+                                                item.include_date_tag,
+                                                date_tag_shortcut,
+                                            )))
                                             .child(icon(
                                                 AmcIcon::CalendarTag,
                                                 15.0,
@@ -2666,7 +2899,48 @@ pub fn render_queue_card(
                                     .items_center()
                                     .gap_1()
                                     .child(v_sep())
+                                    // Encode automatically once downloaded (Swift
+                                    // `autoEncodeButton`, shown while downloading or scheduled).
                                     .when(is_downloading, |row| {
+                                        let on = item.download.as_ref().is_some_and(|d| d.auto_encode);
+                                        let act = on_download_action.clone();
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "dl-auto-encode-{id}"
+                                                )))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    act(id, QueueDownloadAction::ToggleAutoEncode, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(if on {
+                                                    "Auto-encode enabled"
+                                                } else {
+                                                    "Enable auto-encode after download"
+                                                }))
+                                                .child(icon(
+                                                    if on { AmcIcon::PlaySolid } else { AmcIcon::PlayCircle },
+                                                    14.0,
+                                                    if on { rgb(0x22c55e) } else { rgb(0x94a3b8) },
+                                                )),
+                                        )
+                                    })
+                                    // Stop keeps the file (a second press forces it); nothing
+                                    // is recorded while waiting for a stream, so Cancel covers it.
+                                    .when(is_downloading && !is_scheduled_download && !dl_is_waiting && !dl_is_queued, |row| {
+                                        let stopping = item.download.as_ref().is_some_and(|d| d.is_stopping);
+                                        let act = on_download_action.clone();
                                         row.child(
                                             div()
                                                 .id(SharedString::from(format!(
@@ -2688,12 +2962,14 @@ pub fn render_queue_card(
                                                 })
                                                 .on_click(move |_, window, cx| {
                                                     cx.stop_propagation();
-                                                    on_cancel_download(id, window, cx);
+                                                    act(id, QueueDownloadAction::Stop, window, cx);
                                                 })
-                                                .tooltip(design::tooltip(if is_scheduled_download {
-                                                    "Cancel scheduled download"
+                                                .tooltip(design::tooltip(if stopping {
+                                                    "Stop immediately without finishing the file"
+                                                } else if dl_is_live {
+                                                    "Stop recording and keep the file"
                                                 } else {
-                                                    "Stop download"
+                                                    "Stop download and keep partial file"
                                                 }))
                                                 .child(icon(
                                                     AmcIcon::StopCircle,
@@ -2702,7 +2978,89 @@ pub fn render_queue_card(
                                                 )),
                                         )
                                     })
-                                    .when(item.status.is_terminal(), |row| {
+                                    .when(is_downloading, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "cancel-download-{id}"
+                                                )))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .hover(|s| s.bg(design::chip::RED.bg))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_cancel_download(id, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(if is_scheduled_download {
+                                                    "Cancel scheduled download"
+                                                } else if dl_is_queued {
+                                                    "Skip this playlist entry (right-click the row to cancel the rest of the playlist)"
+                                                } else if dl_in_playlist {
+                                                    "Cancel and discard download (right-click the row to cancel the rest of the playlist)"
+                                                } else {
+                                                    "Cancel and discard download"
+                                                }))
+                                                .child(icon(AmcIcon::Close, 14.0, rgb(0xf87171))),
+                                        )
+                                    })
+                                    // Failed or cancelled download: Retry, or Redownload over the
+                                    // file that already exists (Swift retry/redownload buttons).
+                                    .when(is_failed_download, |row| {
+                                        let redownload = item
+                                            .download
+                                            .as_ref()
+                                            .is_some_and(|d| d.file_already_exists_path.is_some());
+                                        let act = on_download_action.clone();
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "retry-download-{id}"
+                                                )))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    act(
+                                                        id,
+                                                        if redownload {
+                                                            QueueDownloadAction::Redownload
+                                                        } else {
+                                                            QueueDownloadAction::Retry
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .tooltip(design::tooltip(if redownload {
+                                                    "Redownload (overwrite existing file)"
+                                                } else {
+                                                    "Retry download"
+                                                }))
+                                                .child(icon(
+                                                    AmcIcon::DownloadCircle,
+                                                    15.0,
+                                                    rgb(0xc084fc),
+                                                )),
+                                        )
+                                    })
+                                    .when(item.status.is_terminal() && !is_failed_download, |row| {
                                         row.child(
                                             div()
                                                 .id(SharedString::from(format!("q-reset-bar-{id}")))
@@ -2859,4 +3217,19 @@ pub fn render_queue_card(
                     })
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn date_tag_tooltip_shows_the_current_binding() {
+        let label = amc_core::KeyBinding::new("y", true, false, true).display_label();
+        let off = date_tag_tooltip(false, &label);
+        assert!(off.starts_with("Include date tag in comment ("), "{off}");
+        assert!(off.ends_with(&format!("{label})")), "{off}");
+        assert!(!off.contains("Alt+D") && !off.contains("⌥D"), "{off}");
+        assert!(date_tag_tooltip(true, &label).starts_with("Date tag enabled ("));
+    }
 }

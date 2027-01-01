@@ -23,6 +23,8 @@ finish-args:
   # Desktop notifications & sleep inhibition
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.ScreenSaver
+  # Conversion progress on the dock / task manager icon (Unity LauncherEntry)
+  - --talk-name=com.canonical.Unity
   # Bundled Tesseract language data (user overrides in $XDG_DATA_HOME still take precedence)
   - --env=TESSDATA_PREFIX=/app/share/aagedal-media-converter/tessdata
 

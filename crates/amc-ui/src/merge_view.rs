@@ -1,7 +1,8 @@
 use crate::design;
+use crate::icons::{AmcIcon, icon};
 use crate::mpv_preview::{
     TimecodeDisplayMode, mpv_bgra_frame_to_render_image, png_bytes_to_render_image,
-    render_stereo_audio_meter,
+    render_audio_meter, render_stereo_audio_meter,
 };
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
@@ -10,11 +11,13 @@ use amc_core::{
     PresetOptions, QueueItemId, StitchingTimeline, TimelineEditHistory, TimelineMarker, TrimPlan,
     analyze_conformance, check_stream_copy_compatibility, format_duration, format_timecode,
 };
+use amc_core::merge::{AudioMeterGroup, StreamCopyEdit};
 use amc_media::{
     CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
-    extract_audio_meter_track_with_channels, extract_filmstrip_png,
+    extract_audio_meter_track_for_stream, extract_audio_meter_track_with_channels,
+    extract_filmstrip_png,
     extract_waveform_png_with_scale, probe_file, probe_keyframes,
-    run_conformance_merge_with_options, run_merge_with_options,
+    run_conformance_merge_with_options, run_merge_reporting,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -24,7 +27,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -40,6 +43,9 @@ pub enum MergeEvent {
         clips: Vec<MergeClip>,
         markers: Vec<TimelineMarker>,
         master_name: String,
+        /// The group's clips as the editor last loaded or saved them, so the save can keep
+        /// queue changes made since (see `reconcile_timeline_save_with_group`).
+        loaded_item_ids: Vec<QueueItemId>,
     },
     Completed {
         output_path: PathBuf,
@@ -50,11 +56,195 @@ pub enum MergeEvent {
     },
     EnqueueOutput(PathBuf),
     Close,
+    /// Reload a group into the editor after its unsaved edits were saved or discarded.
+    ReopenGroup(EncodingGroupId),
+    /// The Keep / Replace choice for clips that already contain chapters changed.
+    ReplaceExistingChaptersChanged(bool),
+    /// Show a group clip's metadata (the clip row's info button).
+    ShowClipMetadata(QueueItemId),
+    /// Play a group clip in the fullscreen player.
+    PlayClipFullscreen(QueueItemId),
+    /// Move a clip out of the open group; it stays in the queue on its own with the
+    /// editor's current trim. The app calls `forget_group_clip` once it has moved.
+    MoveClipOutOfGroup {
+        group_id: EncodingGroupId,
+        clip_id: QueueItemId,
+        trim: TrimPlan,
+    },
+}
+
+/// What the open group's files will be called, for the clip list's "→ name" line.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupOutputNames {
+    /// The merged file's name when the group merges its clips.
+    pub merged: Option<String>,
+    /// Whether the merged name comes from the group name (the group has no output name
+    /// of its own), so renaming the group in the editor renames the file.
+    pub merged_follows_name: bool,
+    /// The group name the names were resolved for.
+    pub resolved_name: String,
+    /// Each clip's own output file name when the group doesn't merge.
+    pub per_clip: HashMap<QueueItemId, String>,
+}
+
+impl GroupOutputNames {
+    /// Resolves the names the way the queue's group and clip cards show them.
+    pub fn for_group(
+        group: &amc_core::EncodingGroup,
+        settings: &amc_core::AppSettings,
+        global_preset: ExportPreset,
+    ) -> Self {
+        let preset = group.effective_preset(global_preset);
+        let out_dir = |source: &Path| settings.resolved_output_dir_for(source, preset);
+        let file_name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+        if group.concat_enabled {
+            let dir = group
+                .items
+                .first()
+                .map(|i| out_dir(&i.source_path))
+                .unwrap_or_else(|| settings.output_dir.clone());
+            let path = group.output_path.clone().unwrap_or_else(|| {
+                group.resolved_concat_output_path(
+                    &dir,
+                    global_preset,
+                    &settings.preset_options,
+                    settings.overwrite_existing,
+                )
+            });
+            let follows = group.output_name.as_deref().is_none_or(|n| n.trim().is_empty());
+            return Self {
+                merged: file_name(&path),
+                merged_follows_name: follows,
+                resolved_name: group.name.clone(),
+                per_clip: HashMap::new(),
+            };
+        }
+        let processing = settings.effective_filename_processing();
+        let per_clip = group
+            .items
+            .iter()
+            .filter_map(|item| {
+                let path = item.output_path.clone().unwrap_or_else(|| {
+                    item.expected_output_path_with_processing(
+                        &out_dir(&item.source_path),
+                        preset,
+                        &settings.preset_options,
+                        settings.effective_filename_template(),
+                        &processing,
+                        None,
+                        settings.overwrite_existing,
+                    )
+                });
+                Some((item.id, file_name(&path)?))
+            })
+            .collect();
+        Self {
+            merged: None,
+            merged_follows_name: false,
+            resolved_name: group.name.clone(),
+            per_clip,
+        }
+    }
+
+    /// The merged file name while the group is called `group_name` in the editor.
+    fn merged_name(&self, group_name: &str) -> Option<String> {
+        let merged = self.merged.as_ref()?;
+        if !self.merged_follows_name || group_name.trim() == self.resolved_name.trim() {
+            return Some(merged.clone());
+        }
+        let stem = amc_core::sanitize_output_stem(group_name.trim())
+            .unwrap_or_else(|| "Encoding_Group".to_string());
+        Some(match Path::new(merged).extension().and_then(|e| e.to_str()) {
+            Some(ext) => format!("{stem}.{ext}"),
+            None => stem,
+        })
+    }
+}
+
+/// Where the user was going when the editor held unsaved group edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveIntent {
+    /// Back to Queue (button, Escape or the Timeline shortcut).
+    Back,
+    /// Open a group in the editor, replacing the current edits.
+    Reopen(EncodingGroupId),
+    /// Replace the timeline with the queue's clips.
+    SyncFromQueue,
+    /// Replace the timeline with other clips (camera card, capture); see `PendingLoad`.
+    Replace,
+}
+
+/// A timeline load that waits for the unsaved-edits prompt to be answered.
+pub type PendingLoad = Box<dyn FnOnce(&mut MergeView, &mut Window, &mut Context<MergeView>)>;
+
+/// The group state the editor last loaded or saved, to detect unsaved edits.
+#[derive(Debug, Clone)]
+struct GroupBaseline {
+    clips: Vec<MergeClip>,
+    markers: Vec<TimelineMarker>,
+    name: String,
+}
+
+impl GroupBaseline {
+    /// Whether the timeline differs in anything Save to Group writes: clip order,
+    /// sources, trims, markers or the group name. Probed metadata doesn't count.
+    fn differs_from(&self, clips: &[MergeClip], markers: &[TimelineMarker], name: &str) -> bool {
+        let same_clips = self.clips.len() == clips.len()
+            && self
+                .clips
+                .iter()
+                .zip(clips)
+                .all(|(a, b)| a.id == b.id && a.path == b.path && a.trim == b.trim);
+        !same_clips || self.markers != markers || self.name != name
+    }
+
+    /// Aligns the saved trims to keyframes like the timeline's (Stream Copy) and re-anchors
+    /// the saved markers the same way, so an untouched editor stays clean.
+    fn align_to_keyframes(&mut self, path: Option<&Path>, keyframes: &HashMap<PathBuf, KeyframeIndex>) {
+        let mut changed = false;
+        for clip in self.clips.iter_mut() {
+            if path.is_some_and(|p| p != clip.path) {
+                continue;
+            }
+            if let Some(index) = keyframes.get(&clip.path) {
+                changed |= StitchingTimeline::align_trims_to_keyframes(clip, index);
+            }
+        }
+        if changed {
+            let clips = &self.clips;
+            self.markers.retain_mut(|m| m.resync_to_clips(clips));
+        }
+    }
+
+    /// Drops a clip that was moved out of the group and re-anchors the saved markers, as
+    /// the app does for the group's own markers.
+    fn forget_clip(&mut self, clip_id: QueueItemId) {
+        self.clips.retain(|c| c.id != clip_id);
+        let clips = &self.clips;
+        self.markers.retain_mut(|m| m.resync_to_clips(clips));
+    }
+}
+
+/// Answers whether the group open in the editor is encoding.
+pub type GroupLockProbe = Rc<dyn Fn(&App) -> bool>;
+
+/// A clip-edge trim drag in progress; the whole drag is one undo step.
+struct TrimDrag {
+    clip_id: QueueItemId,
+    start: bool,
+    /// The dragged edge's source time when the drag began.
+    origin_value: f64,
+    origin_x: Pixels,
+    /// Timeline scale at the start, kept fixed so the clip doesn't rescale under the mouse.
+    secs_per_px: f64,
+    before_clips: Vec<MergeClip>,
+    before_markers: Vec<TimelineMarker>,
 }
 
 #[derive(Clone)]
 struct DraggedTimelineClip {
-    index: usize,
+    /// The dragged clips in timeline order: the selection when the clip is part of it.
+    ids: Vec<QueueItemId>,
     label: String,
 }
 
@@ -130,6 +320,38 @@ impl TrackVisualStyle {
     }
 }
 
+/// Seconds between ruler labels for `total` seconds across `width` px: labels sit about
+/// 115 px apart on a 1/2/5 × 10ⁿ grid (Swift's ruler step).
+fn ruler_interval(total: f64, width: f64) -> f64 {
+    let scale = (width / total.max(0.01)).max(0.01);
+    let label_spacing = 115.0;
+    let per_label = (label_spacing / scale).max(1e-3);
+    let step = 10f64.powf(per_label.max(1.0).log10().floor());
+    let ratio = per_label / step;
+    step * if ratio > 5.0 {
+        10.0
+    } else if ratio > 2.0 {
+        5.0
+    } else {
+        2.0
+    }
+}
+
+/// Applies a signed shuttle speed to the player: negative plays backwards.
+fn apply_shuttle_rate(player: &mut MpvPlayer, speed: f64) {
+    let _ = player.set_reverse(speed < 0.0);
+    let _ = player.set_speed(speed.abs().max(0.1));
+}
+
+/// "1×", "1.5×", "-3×".
+fn shuttle_rate_label(speed: f64) -> String {
+    if speed.fract().abs() < 1e-9 {
+        format!("{speed:.0}×")
+    } else {
+        format!("{speed:.1}×")
+    }
+}
+
 fn normalized_range(range_in: Option<f64>, range_out: Option<f64>, total: f64) -> Option<(f64, f64)> {
     let total = total.max(0.0);
     if total <= 0.05 {
@@ -181,6 +403,8 @@ pub struct MergeView {
     keyframes_requested: HashSet<PathBuf>,
     native_mxf_trimmed_merge: bool,
     export_stitch_markers: bool,
+    /// Replace chapters that clips already contain with clip-boundary chapters.
+    replace_existing_chapters: bool,
     ignore_stitch_timecode_trim_offset: bool,
 
     // Live mpv sequence preview state
@@ -218,6 +442,37 @@ pub struct MergeView {
     /// Two-step Conformance ("Force") Merge modal dialog (`Some(1)` = Pick Reference, `Some(2)` = Review & Confirm).
     conformance_dialog_step: Option<u8>,
     conformance_dialog_ref_idx: usize,
+    /// Reports whether the group being edited is encoding (set by the queue when it opens a group).
+    group_lock_probe: Option<GroupLockProbe>,
+    /// Last probe result, refreshed on render. Timeline edits and Save are blocked while true.
+    group_locked: bool,
+    /// False while editing a group whose clips are each saved as their own file: readouts
+    /// describe the selected clip, markers can't be added and the merge export panel hides.
+    merges_clips: bool,
+    /// Group state at load or last save; edits since then are unsaved.
+    group_baseline: Option<GroupBaseline>,
+    /// Save / Discard / Cancel prompt shown when leaving with unsaved group edits.
+    leave_prompt: Option<LeaveIntent>,
+    /// The load behind `LeaveIntent::Replace`, run once the prompt is answered.
+    pending_load: Option<PendingLoad>,
+    /// Set when the prompt saves and then continues, so the app stays on the editor.
+    save_continues: bool,
+    trim_drag: Option<TrimDrag>,
+    /// Where dragged clips would land: the gap index and its x position in the window.
+    clip_drop_target: Option<(usize, Pixels, usize)>,
+    /// The clip path whose keyframes Stream Copy is scanning; one scan runs at a time.
+    keyframe_scan_in_flight: Option<PathBuf>,
+    /// Whether stored trims were aligned to keyframes since Stream Copy was chosen.
+    stream_copy_trims_aligned: bool,
+    /// Output names for the open group's clip rows.
+    group_output_names: GroupOutputNames,
+    /// Channel count of each audio stream per clip, probed for the source meter.
+    clip_audio_layouts: HashMap<PathBuf, Vec<Option<u32>>>,
+    /// Audio stream (0-based) chosen for preview playback and metering; `None` = the first.
+    meter_stream: Option<usize>,
+    /// Per-stream source meters for clips whose audio isn't a single stereo stream.
+    clip_stream_meters: HashMap<(PathBuf, usize), AudioMeterTrack>,
+    stream_meters_requested: HashSet<(PathBuf, usize)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -305,6 +560,7 @@ impl MergeView {
             keyframes_requested: HashSet::new(),
             native_mxf_trimmed_merge: true,
             export_stitch_markers: false,
+            replace_existing_chapters: false,
             ignore_stitch_timecode_trim_offset: false,
             player: None,
             player_error: None,
@@ -335,6 +591,22 @@ impl MergeView {
             notice: None,
             conformance_dialog_step: None,
             conformance_dialog_ref_idx: 0,
+            group_lock_probe: None,
+            group_locked: false,
+            merges_clips: true,
+            group_baseline: None,
+            leave_prompt: None,
+            pending_load: None,
+            save_continues: false,
+            trim_drag: None,
+            clip_drop_target: None,
+            keyframe_scan_in_flight: None,
+            stream_copy_trims_aligned: false,
+            group_output_names: GroupOutputNames::default(),
+            clip_audio_layouts: HashMap::new(),
+            meter_stream: None,
+            clip_stream_meters: HashMap::new(),
+            stream_meters_requested: HashSet::new(),
             _subscriptions: vec![stem_sub, marker_sub],
         }
     }
@@ -349,6 +621,12 @@ impl MergeView {
         self.binaries = binaries;
         self.output_dir = output_dir;
         self.preset_options = preset_options;
+        cx.notify();
+    }
+
+    /// Applies the saved Keep / Replace choice for clips that already contain chapters.
+    pub fn set_replace_existing_chapters(&mut self, replace: bool, cx: &mut Context<Self>) {
+        self.replace_existing_chapters = replace;
         cx.notify();
     }
 
@@ -437,21 +715,126 @@ impl MergeView {
         .detach();
     }
 
+    fn is_stream_copy(&self) -> bool {
+        self.mode == MergeMode::StreamCopy
+    }
+
+    /// Stream Copy cuts land on keyframes, so scan every clip in the background (one at a
+    /// time, like Swift's keyframe task) and align stored trims as indices arrive.
+    fn ensure_stream_copy_keyframes(&mut self, cx: &mut Context<Self>) {
+        if !self.is_stream_copy() {
+            self.stream_copy_trims_aligned = false;
+            return;
+        }
+        if !self.stream_copy_trims_aligned && self.trim_drag.is_none() {
+            self.stream_copy_trims_aligned = true;
+            self.align_stream_copy_trims(None);
+        }
+        if self.keyframe_scan_in_flight.is_some() {
+            return;
+        }
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        let Some(path) = self
+            .clips
+            .iter()
+            .map(|c| &c.path)
+            .find(|p| !self.clip_keyframes.contains_key(*p) && !self.keyframes_requested.contains(*p))
+            .cloned()
+        else {
+            return;
+        };
+        self.keyframes_requested.insert(path.clone());
+        self.keyframe_scan_in_flight = Some(path.clone());
+        cx.spawn(async move |this, cx| {
+            let probe_path = path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { probe_keyframes(&ffprobe, &probe_path) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.keyframe_scan_in_flight.as_ref() == Some(&path) {
+                    view.keyframe_scan_in_flight = None;
+                }
+                // An unreadable file gets an empty index: its edits fall back to frames.
+                view.clip_keyframes.insert(path.clone(), res.unwrap_or_default());
+                view.align_stream_copy_trims(Some(&path));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Moves stored trims onto keyframes for clips at `path` (or all clips). The group
+    /// baseline is aligned the same way, so alignment doesn't count as an unsaved edit.
+    fn align_stream_copy_trims(&mut self, path: Option<&Path>) -> bool {
+        if !self.is_stream_copy() {
+            return false;
+        }
+        let dragging = self.trim_drag.as_ref().map(|d| d.clip_id);
+        let mut changed = false;
+        for clip in self.clips.iter_mut() {
+            if path.is_some_and(|p| p != clip.path) || Some(clip.id) == dragging {
+                continue;
+            }
+            if let Some(index) = self.clip_keyframes.get(&clip.path) {
+                changed |= StitchingTimeline::align_trims_to_keyframes(clip, index);
+            }
+        }
+        if let Some(base) = self.group_baseline.as_mut() {
+            base.align_to_keyframes(path, &self.clip_keyframes);
+        }
+        if changed {
+            self.resync_markers_to_clips();
+            self.playhead = self.playhead.min(StitchingTimeline::total_duration(&self.clips));
+        }
+        changed
+    }
+
+    /// Snaps a range boundary to a frame, or to a keyframe in Stream Copy.
+    fn snap_range_time(&self, sequence_time: f64) -> f64 {
+        StitchingTimeline::snap_sequence_range_boundary(
+            &self.clips,
+            sequence_time,
+            |p| self.clip_keyframes.get(p),
+            self.is_stream_copy(),
+        )
+    }
+
     pub fn pause_playback(&mut self, cx: &mut Context<Self>) {
         self.is_playing = false;
         self.shuttle_speed = 1.0;
         if let Some(player) = &self.player
-            && let Ok(p) = player.lock()
+            && let Ok(mut p) = player.lock()
         {
             let _ = p.set_paused(true);
-            let _ = p.set_speed(1.0);
+            apply_shuttle_rate(&mut p, 1.0);
         }
         cx.notify();
     }
 
+    /// Replaces the timeline with `clips` (Sync from Queue). With unsaved group edits it
+    /// asks first, and the confirmed choice syncs from the queue again.
     pub fn set_clips(&mut self, clips: Vec<MergeClip>, cx: &mut Context<Self>) {
+        if !self.request_leave(LeaveIntent::SyncFromQueue, cx) {
+            return;
+        }
+        self.replace_clips(clips, cx);
+    }
+
+    fn replace_clips(&mut self, clips: Vec<MergeClip>, cx: &mut Context<Self>) {
         self.pause_playback(cx);
         self.editing_group_id = None;
+        self.group_lock_probe = None;
+        self.group_locked = false;
+        self.merges_clips = true;
+        self.group_baseline = None;
+        self.leave_prompt = None;
+        self.pending_load = None;
+        self.trim_drag = None;
+        self.stream_copy_trims_aligned = false;
+        self.group_output_names = GroupOutputNames::default();
         self.history.clear();
         self.markers.clear();
         self.range_in = None;
@@ -463,7 +846,12 @@ impl MergeView {
         self.clip_waveforms.retain(|p, _| active_paths.contains(p));
         self.clip_audio_meters.retain(|p, _| active_paths.contains(p));
         self.clip_keyframes.retain(|p, _| active_paths.contains(p));
+        // Forget requests with the indices, or a clip seen before is never scanned again.
+        self.keyframes_requested.retain(|p| active_paths.contains(p));
         self.visuals_requested.retain(|p| active_paths.contains(p));
+        self.clip_audio_layouts.retain(|p, _| active_paths.contains(p));
+        self.clip_stream_meters.retain(|(p, _), _| active_paths.contains(p));
+        self.stream_meters_requested.retain(|(p, _)| active_paths.contains(p));
         self.selected_clip_id = self.clips.first().map(|c| c.id);
         self.playhead = 0.0;
         self.loaded_clip_index = None;
@@ -481,10 +869,46 @@ impl MergeView {
             self.mode = MergeMode::Reencode;
         }
         self.schedule_clip_visuals(cx);
+        self.probe_clips_without_duration(cx);
         if !self.clips.is_empty() {
             self.seek_sequence(0.0, false, cx);
         }
         cx.notify();
+    }
+
+    /// Probes clips loaded before their metadata was known (a capture or queue item still
+    /// being probed, or a load that waited behind the unsaved-edits prompt), so they don't
+    /// show as one-second clips.
+    fn probe_clips_without_duration(&mut self, cx: &mut Context<Self>) {
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let paths: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .filter(|c| c.source_duration.is_none_or(|d| !d.is_finite() || d <= 0.0))
+            .filter(|c| seen.insert(c.path.clone()))
+            .map(|c| c.path.clone())
+            .collect();
+        for path in paths {
+            let ffprobe = ffprobe.clone();
+            cx.spawn(async move |this, cx| {
+                let probe_path = path.clone();
+                let meta = cx
+                    .background_executor()
+                    .spawn(async move { probe_file(&ffprobe, &probe_path).ok() })
+                    .await;
+                let Some(meta) = meta else {
+                    return;
+                };
+                let probed = MergeClip::from_metadata(Uuid::new_v4(), path.clone(), TrimPlan::default(), Some(&meta));
+                let _ = this.update(cx, |view, cx| {
+                    view.update_clip_metadata_by_path(&path, &probed, cx);
+                });
+            })
+            .detach();
+        }
     }
 
     fn schedule_clip_visuals(&mut self, cx: &mut Context<Self>) {
@@ -554,6 +978,30 @@ impl MergeView {
                 })
                 .detach();
 
+                // Probe the audio stream layout so the meter can show multi-mono and
+                // multichannel tracks (Swift SourceAudioMeterPanel).
+                if let Some(ffprobe) = self.binaries.ffprobe.clone() {
+                    let path_probe_bg = path.clone();
+                    let path_probe_key = path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let layout = cx
+                            .background_executor()
+                            .spawn(async move {
+                                probe_file(&ffprobe, &path_probe_bg).ok().map(|m| {
+                                    m.audio_streams.iter().map(|a| a.channels).collect::<Vec<_>>()
+                                })
+                            })
+                            .await;
+                        if let Some(layout) = layout {
+                            let _ = this.update(cx, |view, cx| {
+                                view.clip_audio_layouts.insert(path_probe_key, layout);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+
                 // Extract per-clip source stereo dBFS audio meter track for live playback VU meter
                 let ff_meter = ffmpeg.clone();
                 let path_meter_bg = path.clone();
@@ -581,6 +1029,256 @@ impl MergeView {
                 .detach();
             }
         }
+    }
+
+    /// What the source meter shows for `path`: `None` for a single stereo (or unknown)
+    /// stream, which the stereo meter covers; otherwise the streams' meter groups and the
+    /// selected stream.
+    fn meter_layout_for(&self, path: &Path) -> Option<(Vec<AudioMeterGroup>, usize)> {
+        let layout = self.clip_audio_layouts.get(path)?;
+        if layout.len() <= 1 && layout.first().copied().flatten().unwrap_or(2) <= 2 {
+            return None;
+        }
+        let stream = self.meter_stream.filter(|&s| s < layout.len()).unwrap_or(0);
+        Some((AudioMeterGroup::groups(layout), stream))
+    }
+
+    /// The streams (index, channels) the meter needs for `path` right now.
+    fn metered_streams_for(&self, path: &Path) -> Vec<(usize, u32)> {
+        let Some((groups, stream)) = self.meter_layout_for(path) else {
+            return Vec::new();
+        };
+        let layout = &self.clip_audio_layouts[path];
+        let channels = |t: usize| layout.get(t).copied().flatten().unwrap_or(2).clamp(1, 8);
+        match groups.iter().find(|g| g.tracks.contains(&stream)) {
+            Some(g) if g.is_multi_mono() => g.tracks.iter().map(|&t| (t, 1)).collect(),
+            _ => vec![(stream, channels(stream))],
+        }
+    }
+
+    /// mpv's 1-based audio track for `path` given the chosen stream, or `None` (automatic)
+    /// when the clip doesn't have it.
+    fn preview_audio_track_for(&self, path: &Path) -> Option<usize> {
+        let stream = self.meter_stream?;
+        let count = self.clip_audio_layouts.get(path)?.len();
+        (stream < count).then_some(stream + 1)
+    }
+
+    /// Extracts the meters the clip under the playhead needs, one stream after another so a
+    /// card with eight mono tracks doesn't start eight decoders at once.
+    fn ensure_stream_meters(&mut self, cx: &mut Context<Self>) {
+        if !self.show_audio_meter {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            return;
+        };
+        let Some(loc) = StitchingTimeline::location_at(&self.clips, self.playhead) else {
+            return;
+        };
+        let Some(path) = self.clips.get(loc.clip_index).map(|c| c.path.clone()) else {
+            return;
+        };
+        let needed: Vec<(usize, u32)> = self
+            .metered_streams_for(&path)
+            .into_iter()
+            .filter(|&(t, _)| self.stream_meters_requested.insert((path.clone(), t)))
+            .collect();
+        if needed.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for (stream, channels) in needed {
+                let ff = ffmpeg.clone();
+                let p = path.clone();
+                let meter = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_audio_meter_track_for_stream(&ff, &p, Some(stream), Some(channels), 30).ok()
+                    })
+                    .await;
+                let Some(meter) = meter else {
+                    continue;
+                };
+                let key = (path.clone(), stream);
+                if this
+                    .update(cx, |view, cx| {
+                        view.clip_stream_meters.insert(key, meter);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Chooses the audio stream to preview and meter (a meter group or a mono bar).
+    fn select_meter_stream(&mut self, stream: usize, cx: &mut Context<Self>) {
+        self.meter_stream = Some(stream);
+        let track = self
+            .loaded_clip_path
+            .as_deref()
+            .and_then(|p| self.preview_audio_track_for(p));
+        if let Some(player) = &self.player
+            && let Ok(p) = player.lock()
+        {
+            let _ = p.set_audio_track(track);
+        }
+        cx.notify();
+    }
+
+    /// The source meter for clips with several audio streams or more than two channels:
+    /// mono tracks side by side (click one to hear it) or every channel of the chosen
+    /// stream, with a picker for the other streams. `None` leaves it to the stereo meter.
+    fn render_stream_meter(
+        &self,
+        path: &Path,
+        source_time: f64,
+        mono_font: SharedString,
+        border: Hsla,
+        muted: Hsla,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let (groups, stream) = self.meter_layout_for(path)?;
+        let groups = groups.as_slice();
+        let layout = self.clip_audio_layouts.get(path).cloned().unwrap_or_default();
+        let sample_for = |t: usize| {
+            self.clip_stream_meters
+                .get(&(path.to_path_buf(), t))
+                .and_then(|m| m.sample_at(source_time))
+        };
+        let selected_group = groups.iter().find(|g| g.tracks.contains(&stream));
+        let multi_mono = selected_group.filter(|g| g.is_multi_mono());
+        let meter: AnyElement = match multi_mono {
+            Some(group) => div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(design::radius::SM)
+                .bg(design::surface::WELL)
+                .border(design::HAIRLINE)
+                .border_color(design::ring::SUBTLE)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(group.tracks.iter().map(|&t| {
+                    let sample = sample_for(t).unwrap_or_default();
+                    let peak = sample.peak_db(0);
+                    let frac = amc_core::db_to_meter_fraction(peak);
+                    let fill = if peak >= -1.0 {
+                        rgb(0xef4444)
+                    } else if peak >= -9.0 {
+                        rgb(0xf59e0b)
+                    } else {
+                        rgb(0x22c55e)
+                    };
+                    let active = t == stream;
+                    div()
+                        .id(SharedString::from(format!("mono-meter-{t}")))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .tooltip(design::tooltip(format!("Listen to track {}", t + 1)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_meter_stream(t, cx)))
+                        .child(
+                            div()
+                                .w(px(18.0))
+                                .text_xs()
+                                .font_family(mono_font.clone())
+                                .text_color(if active { Hsla::from(rgb(0x93c5fd)) } else { muted })
+                                .child(format!("{}", t + 1)),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .h(px(5.0))
+                                .rounded(px(3.0))
+                                .overflow_hidden()
+                                .bg(design::surface::CANVAS)
+                                .border(design::HAIRLINE)
+                                .border_color(if active { design::ring::SELECTED } else { design::ring::SUBTLE })
+                                .when(frac > 0.005, |el| {
+                                    el.child(div().absolute().left_0().top_0().bottom_0().w(relative(frac)).bg(fill))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .text_right()
+                                .text_xs()
+                                .font_family(mono_font.clone())
+                                .text_color(muted)
+                                .child(if peak <= METER_FLOOR_DB + 0.5 {
+                                    "-∞".to_string()
+                                } else {
+                                    format!("{peak:+.1}")
+                                }),
+                        )
+                }))
+                .into_any_element(),
+            None => {
+                let channels = layout.get(stream).copied().flatten().unwrap_or(2).clamp(1, 8) as usize;
+                let sample = sample_for(stream).unwrap_or_default();
+                let holds = sample.channel_peak_db;
+                render_audio_meter(sample, channels, &holds, mono_font.clone(), border, muted)
+            }
+        };
+        let total_channels = layout.get(stream).copied().flatten().unwrap_or(0);
+        let caption = if multi_mono.is_some() {
+            Some(format!("Preview: track {} · click a mono meter to listen to it", stream + 1))
+        } else if total_channels > 8 {
+            Some(format!("Channels 1–8 of {total_channels}"))
+        } else {
+            None
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(meter)
+            .when_some(caption, |el, text| {
+                el.child(div().text_xs().text_color(muted).child(text))
+            })
+            .when(groups.len() > 1, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child("Track:"))
+                        .children(groups.iter().map(|g| {
+                            let id = g.id();
+                            let active = g.tracks.contains(&stream);
+                            let label = if g.is_multi_mono() {
+                                format!("Mono tracks ({})", g.tracks.len())
+                            } else {
+                                match layout.get(id).copied().flatten() {
+                                    Some(ch) => format!("Track {} · {ch} ch", id + 1),
+                                    None => format!("Track {}", id + 1),
+                                }
+                            };
+                            let btn = Button::new(SharedString::from(format!("meter-group-{id}")))
+                                .xsmall()
+                                .label(label)
+                                .tooltip("Audio track for preview playback and metering");
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if !active {
+                                    this.select_meter_stream(id, cx);
+                                }
+                            }))
+                        })),
+                )
+            })
+            .into_any_element()
+            .into()
     }
 
     fn cycle_waveform_gain_scale(&mut self, cx: &mut Context<Self>) {
@@ -630,33 +1328,65 @@ impl MergeView {
         probed: &MergeClip,
         cx: &mut Context<Self>,
     ) {
+        let copy_metadata = |clip: &mut MergeClip| {
+            clip.source_duration = probed.source_duration;
+            clip.has_video = probed.has_video;
+            clip.has_audio = probed.has_audio;
+            clip.video_codec = probed.video_codec.clone();
+            clip.dimensions = probed.dimensions;
+            clip.fps = probed.fps;
+            clip.pixel_format = probed.pixel_format.clone();
+            clip.audio_codec = probed.audio_codec.clone();
+            clip.audio_sample_rate = probed.audio_sample_rate;
+            clip.audio_channels = probed.audio_channels;
+            clip.start_timecode = probed.start_timecode.clone();
+            clip.pixel_aspect_ratio = probed.pixel_aspect_ratio.clone();
+        };
         let mut updated = false;
-        for clip in &mut self.clips {
-            if clip.path == path {
-                clip.source_duration = probed.source_duration;
-                clip.has_video = probed.has_video;
-                clip.has_audio = probed.has_audio;
-                clip.video_codec = probed.video_codec.clone();
-                clip.dimensions = probed.dimensions;
-                clip.fps = probed.fps;
-                clip.pixel_format = probed.pixel_format.clone();
-                clip.audio_codec = probed.audio_codec.clone();
-                clip.audio_sample_rate = probed.audio_sample_rate;
-                clip.audio_channels = probed.audio_channels;
-                clip.start_timecode = probed.start_timecode.clone();
-                updated = true;
-            }
+        for clip in self.clips.iter_mut().filter(|c| c.path == path) {
+            copy_metadata(clip);
+            updated = true;
+        }
+        // The saved copy needs the duration too, or Stream Copy keyframe alignment would
+        // move only the timeline's trims and count as an edit.
+        if let Some(base) = self.group_baseline.as_mut() {
+            base.clips.iter_mut().filter(|c| c.path == path).for_each(copy_metadata);
         }
         if updated {
             if let Some(first_fps) = self.clips.iter().find_map(|c| c.fps) {
                 self.fps = nearest_merge_fps(first_fps);
             }
+            // Trims align to keyframes only once the clip's duration is known.
+            self.stream_copy_trims_aligned = false;
             cx.notify();
         }
     }
 
     /// Loads clips from the Memory Card Import view with a prefilled master name, preset, and mode.
+    /// With unsaved group edits the load waits for the Save / Discard / Cancel prompt.
     pub fn load_from_camera_card(
+        &mut self,
+        clips: Vec<MergeClip>,
+        master_name: String,
+        preset: ExportPreset,
+        preferred_mode: MergeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_unsaved_group_edits(cx) {
+            self.run_after_leave_confirm(
+                Box::new(move |mv, window, cx| {
+                    mv.load_clips(clips, master_name, preset, preferred_mode, window, cx);
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.load_clips(clips, master_name, preset, preferred_mode, window, cx);
+    }
+
+    fn load_clips(
         &mut self,
         clips: Vec<MergeClip>,
         master_name: String,
@@ -674,7 +1404,7 @@ impl MergeView {
         if MERGE_PRESETS.contains(&preset) {
             self.preset = preset;
         }
-        self.set_clips(clips, cx);
+        self.replace_clips(clips, cx);
         self.mode = preferred_mode;
         cx.notify();
     }
@@ -702,14 +1432,329 @@ impl MergeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.load_from_camera_card(clips, group_name, preset, preferred_mode, window, cx);
+        self.load_clips(clips, group_name, preset, preferred_mode, window, cx);
         self.markers = markers;
         self.editing_group_id = Some(group_id);
+        self.mark_group_saved(cx);
+    }
+
+    /// Records the current timeline as the group's saved state.
+    pub fn mark_group_saved(&mut self, cx: &mut Context<Self>) {
+        self.group_baseline = self.editing_group_id.map(|_| GroupBaseline {
+            clips: self.clips.clone(),
+            markers: self.markers.clone(),
+            name: self.resolved_stem(cx),
+        });
+        cx.notify();
+    }
+
+    /// True when the opened group has timeline edits that Save to Group hasn't written yet.
+    /// Swift's editor edits the group in place; here edits live in the editor until saved.
+    pub fn has_unsaved_group_edits(&self, cx: &App) -> bool {
+        let (Some(_), Some(base)) = (self.editing_group_id, &self.group_baseline) else {
+            return false;
+        };
+        base.differs_from(&self.clips, &self.markers, &self.resolved_stem(cx))
+    }
+
+    /// Asks before leaving with unsaved group edits. Returns true when the caller may go
+    /// ahead now; otherwise a Save / Discard / Cancel prompt opens and finishes the intent.
+    pub fn request_leave(&mut self, intent: LeaveIntent, cx: &mut Context<Self>) -> bool {
+        if !self.has_unsaved_group_edits(cx) {
+            self.leave_prompt = None;
+            self.pending_load = None;
+            return true;
+        }
+        self.pause_playback(cx);
+        self.leave_prompt = Some(intent);
+        self.pending_load = None;
+        cx.notify();
+        false
+    }
+
+    /// Runs `load` now, or after the unsaved-edits prompt is answered with Save or Discard.
+    pub fn run_after_leave_confirm(&mut self, load: PendingLoad, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_leave(LeaveIntent::Replace, cx) {
+            load(self, window, cx);
+        } else {
+            self.pending_load = Some(load);
+        }
+    }
+
+    /// The queue group this timeline was opened from, if any.
+    pub fn editing_group_id(&self) -> Option<EncodingGroupId> {
+        self.editing_group_id
+    }
+
+    pub fn leave_prompt_open(&self) -> bool {
+        self.leave_prompt.is_some()
+    }
+
+    pub fn cancel_leave_prompt(&mut self, cx: &mut Context<Self>) {
+        self.leave_prompt = None;
+        self.pending_load = None;
+        cx.notify();
+    }
+
+    /// True once after the prompt saved and continued to another timeline, so the app
+    /// keeps the editor open instead of returning to the queue.
+    pub fn take_save_continues(&mut self) -> bool {
+        std::mem::take(&mut self.save_continues)
+    }
+
+    fn emit_group_save(&mut self, cx: &mut Context<Self>) {
+        let Some(group_id) = self.editing_group_id else {
+            return;
+        };
+        self.pause_playback(cx);
+        let loaded_item_ids = self
+            .group_baseline
+            .as_ref()
+            .map(|b| b.clips.iter().map(|c| c.id).collect())
+            .unwrap_or_default();
+        cx.emit(MergeEvent::SaveGroupEdits {
+            group_id,
+            clips: self.clips.clone(),
+            markers: self.markers.clone(),
+            master_name: self.resolved_stem(cx),
+            loaded_item_ids,
+        });
+    }
+
+    fn finish_leave(&mut self, intent: LeaveIntent, window: &mut Window, cx: &mut Context<Self>) {
+        match intent {
+            LeaveIntent::Back => {}
+            LeaveIntent::Reopen(gid) => cx.emit(MergeEvent::ReopenGroup(gid)),
+            LeaveIntent::SyncFromQueue => cx.emit(MergeEvent::RequestSyncFromQueue),
+            LeaveIntent::Replace => {
+                if let Some(load) = self.pending_load.take() {
+                    load(self, window, cx);
+                }
+            }
+        }
+    }
+
+    fn resolve_leave_prompt(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(intent) = self.leave_prompt.take() else {
+            return;
+        };
+        if save {
+            self.emit_group_save(cx);
+            // The app applies the save before it handles what follows; treat the editor as
+            // saved now so the continuation doesn't ask again. Back returns to the queue.
+            self.save_continues = intent != LeaveIntent::Back;
+            self.mark_group_saved(cx);
+            self.finish_leave(intent, window, cx);
+            cx.notify();
+            return;
+        }
+        // Discard: return to the saved group state so the editor is clean again.
+        if let Some(base) = self.group_baseline.clone() {
+            self.clips = base.clips;
+            self.markers = base.markers;
+            self.output_stem_input.update(cx, |input, cx| {
+                input.set_value(base.name, window, cx);
+            });
+            self.history.clear();
+            self.editing_marker_idx = None;
+            self.range_in = None;
+            self.range_out = None;
+            self.loaded_clip_index = None;
+            self.loaded_clip_path = None;
+            let target = self.playhead.min(StitchingTimeline::total_duration(&self.clips));
+            if !self.clips.is_empty() {
+                self.seek_sequence(target, false, cx);
+            }
+        }
+        match intent {
+            LeaveIntent::Back => cx.emit(MergeEvent::Close),
+            other => self.finish_leave(other, window, cx),
+        }
         cx.notify();
     }
 
     pub fn has_clips(&self) -> bool {
         !self.clips.is_empty()
+    }
+
+    /// Changes whenever the timeline's clips, trims, markers or opened group change (not on
+    /// metadata updates). Lets a late sync check the user hasn't edited the timeline since.
+    pub fn timeline_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let clips: Vec<_> = self
+            .clips
+            .iter()
+            .map(|c| (c.id, &c.path, c.trim.start, c.trim.end))
+            .collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", (&self.editing_group_id, clips, &self.markers)).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Installs the check for whether the opened group is encoding. Swift disables the
+    /// editor while its group converts; here edits and Save to Group are blocked instead.
+    ///
+    /// The probe runs only while this view renders: the caller usually holds the queue
+    /// entity when installing it, so `locked` carries the current state.
+    pub fn set_group_lock_probe(
+        &mut self,
+        locked: bool,
+        probe: Option<GroupLockProbe>,
+        cx: &mut Context<Self>,
+    ) {
+        self.group_locked = locked;
+        self.group_lock_probe = probe;
+        cx.notify();
+    }
+
+    /// Called when Save to Group was refused because the group started encoding.
+    pub fn notify_group_save_blocked(&mut self, group_name: &str, cx: &mut Context<Self>) {
+        self.group_locked = true;
+        self.notice = Some(format!(
+            "\"{group_name}\" is encoding. Save to Group is available when it finishes."
+        ));
+        cx.notify();
+    }
+
+    /// Switches between a merged sequence (default) and a group whose clips are each saved
+    /// as their own file (Swift `StitchingEditorView.mergesClips`).
+    pub fn set_merges_clips(&mut self, merges: bool, cx: &mut Context<Self>) {
+        self.merges_clips = merges;
+        cx.notify();
+    }
+
+    /// Sets the "→ name" lines of the open group's clip rows.
+    pub fn set_group_output_names(&mut self, names: GroupOutputNames, cx: &mut Context<Self>) {
+        self.group_output_names = names;
+        cx.notify();
+    }
+
+    /// Whether `clip_id` is one of the open group's saved clips, so queue actions (metadata,
+    /// fullscreen, move out of group) can find it. Clips added in the editor aren't yet.
+    fn is_saved_group_clip(&self, clip_id: QueueItemId) -> bool {
+        self.editing_group_id.is_some()
+            && self
+                .group_baseline
+                .as_ref()
+                .is_some_and(|b| b.clips.iter().any(|c| c.id == clip_id))
+    }
+
+    /// Drops a clip the app moved out of the open group. It leaves the timeline and the saved
+    /// baseline together, so other unsaved edits stay unsaved and the move itself isn't one.
+    pub fn forget_group_clip(&mut self, clip_id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(idx) = self.clips.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        self.clips.remove(idx);
+        if let Some(base) = self.group_baseline.as_mut() {
+            base.forget_clip(clip_id);
+        }
+        self.group_output_names.per_clip.remove(&clip_id);
+        self.selected_clip_ids.remove(&clip_id);
+        // Undo steps still hold the clip; restoring one would bring it back into the group.
+        self.history.clear();
+        self.resync_markers_to_clips();
+        self.loaded_clip_index = None;
+        self.loaded_clip_path = None;
+        let total = StitchingTimeline::total_duration(&self.clips);
+        self.playhead = self.playhead.min(total);
+        self.selected_clip_id = self
+            .clips
+            .get(idx.min(self.clips.len().saturating_sub(1)))
+            .map(|c| c.id);
+        if self.clips.is_empty() {
+            self.pause_playback(cx);
+            self.current_frame = None;
+        } else {
+            self.seek_sequence(self.playhead, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Clip row "Trim": parks the playhead on the clip's first frame and says how to trim it
+    /// here. Swift opens the Preview trim sheet; here that sheet would change the group
+    /// behind the editor's unsaved copy, so trimming stays in the timeline.
+    fn focus_clip_for_trim(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let Some(clip) = self.clips.get(idx) else {
+            return;
+        };
+        let name = clip.file_name();
+        self.selected_clip_id = Some(clip.id);
+        let offset = StitchingTimeline::clip_offset(&self.clips, idx);
+        self.notice = Some(format!(
+            "Trim \u{201c}{name}\u{201d}: drag its edges in the timeline, or move the playhead and press I (in) or O (out)."
+        ));
+        self.seek_sequence(offset + 0.001, false, cx);
+    }
+
+    /// Clip row "Move out of group": the app moves the clip and then calls `forget_group_clip`.
+    fn move_clip_out_of_group(&mut self, clip_id: QueueItemId, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let Some(group_id) = self.editing_group_id else {
+            return;
+        };
+        let Some(clip) = self.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        let trim = clip.trim.clone();
+        cx.emit(MergeEvent::MoveClipOutOfGroup {
+            group_id,
+            clip_id,
+            trim,
+        });
+    }
+
+    /// A clip row's icon button; clicks don't reach the row, which seeks to the clip.
+    fn clip_row_icon_button(
+        id: String,
+        which: AmcIcon,
+        tip: &'static str,
+        color: Rgba,
+        enabled: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(id))
+            .size(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(design::radius::PILL)
+            .tooltip(design::tooltip(tip))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!enabled, |el| el.opacity(0.35))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        on_click(this, window, cx);
+                    }))
+            })
+            .when(!enabled, |el| {
+                el.on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .child(icon(which, 13.0, color))
+    }
+
+    fn edits_locked(&self) -> bool {
+        self.editing_group_id.is_some() && self.group_locked
+    }
+
+    /// Returns true (and explains why) when a timeline edit must be refused.
+    fn reject_locked_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.edits_locked() {
+            return false;
+        }
+        self.notice = Some("This group is encoding. Timeline editing is disabled until it finishes.".into());
+        cx.notify();
+        true
     }
 
     fn sequence_fps(&self) -> f64 {
@@ -818,11 +1863,11 @@ impl MergeView {
                         if state.file_loaded && state.duration > 0.05 {
                             view.pending_seek_source_time = None;
                             if let Some(pl) = &view.player
-                                && let Ok(p) = pl.lock()
+                                && let Ok(mut p) = pl.lock()
                             {
                                 let _ = p.seek_absolute(target_src);
                                 let _ = p.set_paused(!view.is_playing);
-                                let _ = p.set_speed(view.shuttle_speed);
+                                apply_shuttle_rate(&mut p, view.shuttle_speed);
                             }
                         }
                     } else if view.is_playing
@@ -858,6 +1903,20 @@ impl MergeView {
                         {
                             view.seek_sequence(r_start, true, cx);
                             changed = true;
+                        } else if view.shuttle_speed < 0.0 {
+                            // Reverse shuttle: step back across cuts into the previous clip's end.
+                            if state.position <= clip_start + 0.04 {
+                                if idx > 0 {
+                                    let prev = &view.clips[idx - 1];
+                                    let frame = prev.fps.filter(|f| *f > 0.0).map_or(0.04, |f| 1.0 / f);
+                                    let prev_end = offset - frame.min(prev.effective_duration() / 2.0);
+                                    view.seek_sequence(prev_end, true, cx);
+                                } else {
+                                    view.pause_playback(cx);
+                                    view.playhead = 0.0;
+                                }
+                                changed = true;
+                            }
                         } else {
                             // Advance seamlessly across cut boundary at clip trim_end or end of source file
                             let reached_end = state.position >= clip_end - 0.04
@@ -921,11 +1980,14 @@ impl MergeView {
                 self.pending_seek_source_time = Some(loc.source_time);
                 let _ = p.load_file_at(&clip_path, Some(loc.source_time));
                 let _ = p.set_paused(true);
+                if self.meter_stream.is_some() {
+                    let _ = p.set_audio_track(self.preview_audio_track_for(&clip_path));
+                }
             } else {
                 self.pending_seek_source_time = None;
                 let _ = p.seek_absolute(loc.source_time);
                 let _ = p.set_paused(!keep_playing);
-                let _ = p.set_speed(self.shuttle_speed);
+                apply_shuttle_rate(&mut p, self.shuttle_speed);
             }
         }
         self.ensure_render_loop(cx);
@@ -958,18 +2020,27 @@ impl MergeView {
             self.pause_playback(cx);
             return;
         }
+        // Swift's shuttle: L speeds forward play up by 0.5× (to 8×); J plays backwards and
+        // each press adds 1× (to −8×). Either key from the other direction starts at 1×.
         if direction > 0 {
-            self.shuttle_speed = if self.is_playing && self.shuttle_speed >= 1.0 {
-                (self.shuttle_speed * 2.0).min(8.0)
+            self.shuttle_speed = if self.is_playing && self.shuttle_speed > 0.0 {
+                (self.shuttle_speed + 0.5).min(8.0)
             } else {
                 1.0
             };
             self.seek_sequence(self.playhead, true, cx);
         } else {
-            // Step backwards smoothly by 2 seconds on J press
-            self.pause_playback(cx);
-            let target = (self.playhead - 2.0).max(0.0);
-            self.seek_sequence(target, false, cx);
+            let speed = if self.is_playing && self.shuttle_speed < 0.0 {
+                (self.shuttle_speed - 1.0).max(-8.0)
+            } else {
+                -1.0
+            };
+            if self.playhead <= 0.0 {
+                self.pause_playback(cx);
+                return;
+            }
+            self.shuttle_speed = speed;
+            self.seek_sequence(self.playhead, true, cx);
         }
     }
 
@@ -1007,13 +2078,41 @@ impl MergeView {
     // ── NON-DESTRUCTIVE TIMELINE EDITS ──────────────────────────────────────────
 
     fn split_at_playhead(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let mut split_time = self.playhead;
+        if self.is_stream_copy()
+            && let Some(loc) = StitchingTimeline::location_at(&self.clips, self.playhead)
+        {
+            // Stream Copy splits on the nearest keyframe inside the clip (Swift splitAtPlayhead).
+            let clip = &self.clips[loc.clip_index];
+            let frame = StitchingTimeline::clip_frame_rate(clip).map_or(0.01, |r| 1.0 / r);
+            let (lo, hi) = (clip.trim_start() + frame, clip.trim_end() - frame);
+            match StitchingTimeline::resolve_stream_copy_edit(
+                loc.source_time,
+                lo,
+                hi,
+                self.clip_keyframes.get(&clip.path),
+            ) {
+                StreamCopyEdit::Keyframe(point) => split_time = self.playhead + point - loc.source_time,
+                StreamCopyEdit::NoKeyframe => {
+                    self.notice = Some("There's no keyframe inside this clip to split on.".into());
+                    cx.notify();
+                    return;
+                }
+                StreamCopyEdit::FrameFallback | StreamCopyEdit::NeedsScan => {}
+            }
+        }
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
-        if let Some(new_id) = StitchingTimeline::split_at(&mut self.clips, self.playhead) {
+        if let Some(new_id) = StitchingTimeline::split_at(&mut self.clips, split_time) {
             self.history
                 .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.align_stream_copy_trims(None);
             self.resync_markers_to_clips();
             self.selected_clip_id = Some(new_id);
+            self.playhead = split_time;
             self.notice = Some(format!(
                 "Split clip at {}",
                 format_timecode(self.playhead, self.sequence_fps())
@@ -1026,12 +2125,27 @@ impl MergeView {
     }
 
     fn ripple_trim_at_playhead(&mut self, trim_start: bool, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         let old_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
-        if let Some(clip_id) =
+        let trimmed = if self.is_stream_copy() {
+            old_loc.as_ref().and_then(|loc| {
+                let clip = &mut self.clips[loc.clip_index];
+                StitchingTimeline::trim_edge_stream_copy(
+                    clip,
+                    trim_start,
+                    loc.source_time,
+                    self.clip_keyframes.get(&clip.path),
+                )
+                .then_some(clip.id)
+            })
+        } else {
             StitchingTimeline::ripple_trim(&mut self.clips, self.playhead, trim_start)
-        {
+        };
+        if let Some(clip_id) = trimmed {
             self.history
                 .push_snapshot_with_markers(&before_clips, &before_markers);
             self.resync_markers_to_clips();
@@ -1053,7 +2167,227 @@ impl MergeView {
         }
     }
 
+    fn begin_trim_drag(&mut self, clip_id: QueueItemId, start: bool, x: Pixels, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let Some(clip) = self.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        if clip.source_duration.is_none() {
+            self.notice = Some("This clip's duration is still loading; trim it when it's ready.".into());
+            cx.notify();
+            return;
+        }
+        let origin_value = if start { clip.trim_start() } else { clip.trim_end() };
+        let width = f64::from(f32::from(self.timeline_bounds.get().size.width)).max(1.0);
+        let total = StitchingTimeline::total_duration(&self.clips).max(0.01);
+        self.pause_playback(cx);
+        self.selected_clip_ids.clear();
+        self.selected_clip_id = Some(clip_id);
+        self.trim_drag = Some(TrimDrag {
+            clip_id,
+            start,
+            origin_value,
+            origin_x: x,
+            secs_per_px: total / width,
+            before_clips: self.clips.clone(),
+            before_markers: self.markers.clone(),
+        });
+        cx.notify();
+    }
+
+    fn update_trim_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = &self.trim_drag else {
+            return;
+        };
+        let value = drag.origin_value + f64::from(f32::from(x - drag.origin_x)) * drag.secs_per_px;
+        let (clip_id, start) = (drag.clip_id, drag.start);
+        let Some(idx) = self.clips.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        let changed = if self.is_stream_copy() {
+            let index = self.clip_keyframes.get(&self.clips[idx].path);
+            StitchingTimeline::trim_edge_stream_copy(&mut self.clips[idx], start, value, index)
+        } else {
+            StitchingTimeline::trim_edge(&mut self.clips[idx], start, value)
+        };
+        if !changed {
+            return;
+        }
+        // Re-anchor markers from the pre-drag set so trimming back restores them.
+        if let Some(drag) = &self.trim_drag {
+            self.markers = drag.before_markers.clone();
+        }
+        self.resync_markers_to_clips();
+        // Show the frame at the dragged edge (the last kept frame for an out-point).
+        let clip = &self.clips[idx];
+        let offset = StitchingTimeline::clip_offset(&self.clips, idx);
+        let frame = StitchingTimeline::clip_frame_rate(clip).map_or(0.01, |r| 1.0 / r);
+        let seq = if start {
+            offset
+        } else {
+            (offset + clip.effective_duration() - frame).max(offset)
+        };
+        self.seek_sequence(seq, false, cx);
+    }
+
+    fn finish_trim_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.trim_drag.take() else {
+            return;
+        };
+        // Keyframes that arrived mid-drag apply now.
+        if let Some(path) = self.clips.iter().find(|c| c.id == drag.clip_id).map(|c| c.path.clone()) {
+            self.align_stream_copy_trims(Some(&path));
+        }
+        if self.clips != drag.before_clips || self.markers != drag.before_markers {
+            self.history
+                .push_snapshot_with_markers(&drag.before_clips, &drag.before_markers);
+        }
+        cx.notify();
+    }
+
+    /// Timecode ruler above the timeline (Swift `timeline` ruler canvas): labels about every
+    /// 115 px at 2/5/10 steps, showing the merged file's timecode, or relative time when
+    /// each clip is saved as its own file. Click or drag it to scrub.
+    fn render_timeline_ruler(
+        &self,
+        total: f64,
+        fps: f64,
+        min_width: f32,
+        output_start_tc: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let measured = f32::from(self.timeline_bounds.get().size.width);
+        let width = if measured > 1.0 {
+            measured
+        } else if self.timeline_zoom > 1.01 {
+            min_width
+        } else {
+            760.0
+        };
+        let interval = ruler_interval(total, width as f64);
+        let count = ((total / interval).floor() as usize).min(1000);
+        let start_tc = output_start_tc.filter(|_| self.merges_clips);
+        let label = |t: f64| match start_tc {
+            Some(tc) => amc_core::offset_timecode_by_seconds(tc, t, fps).unwrap_or_else(|| format_timecode(t, fps)),
+            None => format_timecode(t, fps),
+        };
+        let bounds_down = self.timeline_bounds.clone();
+        let bounds_move = self.timeline_bounds.clone();
+        let seek_at = |bounds: Bounds<Pixels>, x: Pixels, total: f64| {
+            let w = f32::from(bounds.size.width).max(1.0);
+            ((f32::from(x - bounds.origin.x) / w).clamp(0.0, 1.0) as f64) * total
+        };
+        div()
+            .id("tl-ruler")
+            .w(if self.timeline_zoom > 1.01 {
+                px(min_width).into()
+            } else {
+                Length::Definite(relative(1.0))
+            })
+            .h(px(18.0))
+            .relative()
+            .cursor_pointer()
+            .border_b(design::HAIRLINE)
+            .border_color(design::ring::SUBTLE)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    let total = StitchingTimeline::total_duration(&this.clips);
+                    this.scrub_dragging = true;
+                    this.seek_sequence(seek_at(bounds_down.get(), ev.position.x, total), this.is_playing, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if !this.scrub_dragging {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.scrub_dragging = false;
+                    cx.notify();
+                    return;
+                }
+                let total = StitchingTimeline::total_duration(&this.clips);
+                this.seek_sequence(seek_at(bounds_move.get(), ev.position.x, total), false, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if std::mem::take(&mut this.scrub_dragging) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .children((0..=count).map(|i| {
+                let t = i as f64 * interval;
+                let frac = (t / total.max(0.01)).clamp(0.0, 1.0) as f32;
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(frac))
+                    .flex()
+                    .items_end()
+                    .child(div().w(px(1.0)).h(px(6.0)).bg(rgba(0xffffff55)))
+                    .child(
+                        div()
+                            .pl(px(3.0))
+                            .pb(px(3.0))
+                            .text_size(px(10.0))
+                            .text_color(rgba(0xffffff99))
+                            .whitespace_nowrap()
+                            .child(label(t)),
+                    )
+            }))
+    }
+
+    /// A grip on a clip's left or right edge that trims it by dragging.
+    fn trim_handle(clip_id: QueueItemId, start: bool, active: bool, cx: &Context<Self>) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(format!(
+                "tl-trim-{}-{clip_id}",
+                if start { "in" } else { "out" }
+            )))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .when(start, |el| el.left_0())
+            .when(!start, |el| el.right_0())
+            .w(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_ew_resize()
+            .when(active, |el| el.bg(rgba(0xffffff33)))
+            .hover(|s| s.bg(rgba(0xffffff26)))
+            .child(
+                div()
+                    .w(px(2.0))
+                    .h(px(22.0))
+                    .rounded(px(1.0))
+                    .bg(rgba(0xffffffcc)),
+            )
+            .tooltip(design::tooltip(if start {
+                "Drag to trim the start"
+            } else {
+                "Drag to trim the end"
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window, cx);
+                    this.begin_trim_drag(clip_id, start, ev.position.x, cx);
+                }),
+            )
+    }
+
     fn reset_selected_trim(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let Some(id) = self.selected_clip_id else {
             return;
         };
@@ -1069,6 +2403,9 @@ impl MergeView {
     }
 
     fn remove_clip(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if idx >= self.clips.len() {
             return;
         }
@@ -1094,6 +2431,9 @@ impl MergeView {
     }
 
     fn move_clip(&mut self, from_idx: usize, to_idx: usize, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         if StitchingTimeline::move_clip(&mut self.clips, from_idx, to_idx) {
@@ -1106,8 +2446,33 @@ impl MergeView {
         }
     }
 
+    /// Moves dragged clips into the gap before `boundary` as one undo step.
+    fn move_clips_to(&mut self, ids: &[QueueItemId], boundary: usize, cx: &mut Context<Self>) {
+        self.clip_drop_target = None;
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        let before_clips = self.clips.clone();
+        let before_markers = self.markers.clone();
+        if StitchingTimeline::move_selection(&mut self.clips, ids, boundary) {
+            self.history
+                .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.resync_markers_to_clips();
+            self.loaded_clip_index = None;
+            let first = self.clips.iter().position(|c| ids.contains(&c.id)).unwrap_or(0);
+            let new_offset = StitchingTimeline::clip_offset(&self.clips, first);
+            self.seek_sequence(new_offset, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
+        if self.trim_drag.is_some() || self.reject_locked_edit(cx) {
+            return;
+        }
         if self.history.undo_with_markers(&mut self.clips, &mut self.markers) {
+            self.align_stream_copy_trims(None);
             self.editing_marker_idx = None;
             self.loaded_clip_index = None;
             self.loaded_clip_path = None;
@@ -1121,7 +2486,11 @@ impl MergeView {
     }
 
     fn redo_edit(&mut self, cx: &mut Context<Self>) {
+        if self.trim_drag.is_some() || self.reject_locked_edit(cx) {
+            return;
+        }
         if self.history.redo_with_markers(&mut self.clips, &mut self.markers) {
+            self.align_stream_copy_trims(None);
             self.editing_marker_idx = None;
             self.loaded_clip_index = None;
             self.loaded_clip_path = None;
@@ -1138,15 +2507,16 @@ impl MergeView {
         if self.clips.is_empty() {
             return;
         }
-        self.range_in = Some(self.playhead);
+        let point = self.snap_range_time(self.playhead);
+        self.range_in = Some(point);
         if let Some(out_t) = self.range_out
-            && out_t <= self.playhead + 0.05
+            && out_t <= point + 0.05
         {
             self.range_out = None;
         }
         self.notice = Some(format!(
             "Marked Range In at {}",
-            format_timecode(self.playhead, self.sequence_fps())
+            format_timecode(point, self.sequence_fps())
         ));
         cx.notify();
     }
@@ -1155,13 +2525,14 @@ impl MergeView {
         if self.clips.is_empty() {
             return;
         }
-        self.range_out = Some(self.playhead);
+        let point = self.snap_range_time(self.playhead);
+        self.range_out = Some(point);
         if self.range_in.is_none() {
             self.range_in = Some(0.0);
         }
         self.notice = Some(format!(
             "Marked Range Out at {}",
-            format_timecode(self.playhead, self.sequence_fps())
+            format_timecode(point, self.sequence_fps())
         ));
         cx.notify();
     }
@@ -1173,12 +2544,17 @@ impl MergeView {
     }
 
     fn delete_selected_range(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let total = StitchingTimeline::total_duration(&self.clips);
         let Some((start, end)) = normalized_range(self.range_in, self.range_out, total) else {
             self.notice = Some("Mark both Range In ([) and Range Out (]) before deleting a range.".into());
             cx.notify();
             return;
         };
+        // Snap again in case keyframes arrived after the range was marked.
+        let (start, end) = (self.snap_range_time(start), self.snap_range_time(end));
         let before_clips = self.clips.clone();
         let before_markers = self.markers.clone();
         if StitchingTimeline::delete_sequence_range(&mut self.clips, start, end) {
@@ -1218,6 +2594,9 @@ impl MergeView {
     }
 
     fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if self.clips.is_empty() {
             return;
         }
@@ -1254,6 +2633,9 @@ impl MergeView {
     }
 
     fn reset_all_trims(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let targets: HashSet<QueueItemId> = if !self.selected_clip_ids.is_empty() {
             self.selected_clip_ids.clone()
         } else {
@@ -1283,6 +2665,9 @@ impl MergeView {
     }
 
     fn sort_clips(&mut self, mode: u8, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         if self.clips.len() < 2 {
             return;
         }
@@ -1335,7 +2720,11 @@ impl MergeView {
     /// Adds a marker at the playhead, or opens the note editor if a marker already exists on
     /// the exact same frame (Swift `StitchingEditorView.addMarker` parity).
     fn add_or_edit_marker_at_playhead(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if self.clips.is_empty() {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
+        // Only merged files carry markers (Swift ignores M when each clip is its own file).
+        if self.clips.is_empty() || !self.merges_clips {
             return;
         }
         let frame_tol = (0.5 / self.sequence_fps().max(1.0)).max(0.015);
@@ -1490,6 +2879,9 @@ impl MergeView {
     }
 
     fn add_clips_from_disk(&mut self, cx: &mut Context<Self>) {
+        if self.reject_locked_edit(cx) {
+            return;
+        }
         let ffprobe = self.binaries.ffprobe.clone();
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -1654,6 +3046,7 @@ impl MergeView {
             export_stitch_markers: self.export_stitch_markers,
             ignore_stitch_timecode_trim_offset: self.ignore_stitch_timecode_trim_offset,
             markers: self.markers.clone(),
+            replace_existing_chapters: self.replace_existing_chapters,
         };
 
         cx.spawn(async move |this, cx| {
@@ -1661,7 +3054,7 @@ impl MergeView {
             let worker_cancel = cancel.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_merge_with_options(
+                run_merge_reporting(
                     &ffmpeg,
                     bmx.as_deref(),
                     &plan,
@@ -1705,11 +3098,12 @@ impl MergeView {
                 view.is_merging = false;
                 view.cancel_flag = None;
                 match result {
-                    Ok(()) => {
+                    Ok(merge_notice) => {
                         view.progress = 1.0;
                         view.eta_label = None;
                         view.last_output = Some(output_path.clone());
-                        view.notice = None;
+                        // e.g. an MXF merge that fell back to FFmpeg without camera metadata.
+                        view.notice = merge_notice;
                         cx.emit(MergeEvent::Completed {
                             output_path,
                             source_paths,
@@ -1796,6 +3190,7 @@ impl MergeView {
             export_stitch_markers: self.export_stitch_markers,
             ignore_stitch_timecode_trim_offset: self.ignore_stitch_timecode_trim_offset,
             markers: self.markers.clone(),
+            replace_existing_chapters: self.replace_existing_chapters,
         };
 
         self.is_merging = true;
@@ -1905,6 +3300,14 @@ impl MergeView {
         let key_norm = amc_core::normalize_key(event.keystroke.key.as_str());
         let key = key_norm.as_str();
         let mods = event.keystroke.modifiers;
+        // The unsaved-edits prompt is modal: Escape cancels it and nothing edits beneath it.
+        if self.leave_prompt.is_some() {
+            if key == "escape" {
+                self.cancel_leave_prompt(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if (mods.control || mods.platform) && key.eq_ignore_ascii_case("z") {
             if mods.shift {
                 self.redo_edit(cx);
@@ -1951,6 +3354,8 @@ impl MergeView {
                 self.range_tool_active = false;
                 cx.notify();
             }
+            // Escape leaves the editor (handled by the app) unless group edits are unsaved.
+            "escape" if !self.request_leave(LeaveIntent::Back, cx) => {}
             "z" if mods.shift => {
                 self.timeline_zoom = 1.0;
                 cx.notify();
@@ -2010,6 +3415,15 @@ fn nearest_merge_fps(fps: f64) -> u32 {
 
 impl Render for MergeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_stream_copy_keyframes(cx);
+        self.ensure_stream_meters(cx);
+        if let Some(probe) = self.group_lock_probe.clone() {
+            let locked = probe(cx);
+            if locked && !self.group_locked && self.is_playing {
+                self.pause_playback(cx);
+            }
+            self.group_locked = locked;
+        }
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
         let theme_border = cx.theme().border;
@@ -2070,14 +3484,74 @@ impl Render for MergeView {
                 Some(src_tc.to_string())
             }
         });
+        // Each clip saved as its own file: the readout is the clip under the playhead, its
+        // output timecode (a clip starts at its trimmed in-point's timecode) and its length.
+        let per_clip_readout = (!self.merges_clips)
+            .then_some(active_loc.as_ref())
+            .flatten()
+            .and_then(|loc| {
+                let clip = self.clips.get(loc.clip_index)?;
+                let fps = clip.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(seq_fps);
+                let local = (self.playhead - loc.clip_offset).max(0.0);
+                let length = self
+                    .timecode_mode
+                    .format_position(clip.effective_duration(), fps);
+                Some(match clip.start_timecode.as_deref().and_then(|tc| {
+                    amc_core::offset_timecode_by_seconds(tc, loc.source_time, fps)
+                }) {
+                    Some(tc) => format!("Output TC {tc} / {length}"),
+                    None => format!(
+                        "Relative TC {} / {length}",
+                        self.timecode_mode.format_position(local, fps)
+                    ),
+                })
+            });
         let bounds_cell = self.timeline_bounds.clone();
         let bounds_for_click = self.timeline_bounds.clone();
+        let can_trim_edges = !self.edits_locked();
         let timeline_min_width = (760.0 * self.timeline_zoom).max(760.0);
 
         div()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            // Clip-edge trim drags follow the mouse anywhere on the page.
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.trim_drag.is_none() {
+                    return;
+                }
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    this.update_trim_drag(ev.position.x, cx);
+                } else {
+                    this.finish_trim_drag(cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_trim_drag(cx);
+                    if this.clip_drop_target.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_trim_drag(cx);
+                    if this.clip_drop_target.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            // A clip drag that leaves the timeline drops nowhere.
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DraggedTimelineClip>, _, cx| {
+                if !this.timeline_bounds.get().contains(&ev.event.position)
+                    && this.clip_drop_target.take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
             .flex()
             .flex_col()
             .bg(design::surface::CANVAS)
@@ -2112,7 +3586,7 @@ impl Render for MergeView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Timeline & Merge Editor"),
                                     )
-                                    .when(clip_count >= 2, |el| {
+                                    .when(clip_count >= 2 && self.merges_clips, |el| {
                                         let (bg, fg, label) = match &compat {
                                             MergeCompatibility::Compatible => (
                                                 rgba(0x16a34a33),
@@ -2150,11 +3624,17 @@ impl Render for MergeView {
                                 div()
                                     .text_xs()
                                     .text_color(theme_muted)
-                                    .child(format!(
-                                        "{clip_count} clip(s)  ·  Timeline: {}  ·  Export: {}",
-                                        format_duration(StitchingTimeline::total_duration(&self.clips)),
-                                        format_duration(total_dur)
-                                    )),
+                                    .child(if self.merges_clips {
+                                        format!(
+                                            "{clip_count} clip(s)  ·  Timeline: {}  ·  Export: {}",
+                                            format_duration(StitchingTimeline::total_duration(&self.clips)),
+                                            format_duration(total_dur)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{clip_count} clip(s)  ·  Each clip is saved as its own file; the timeline edits each clip's trim."
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -2167,19 +3647,12 @@ impl Render for MergeView {
                                     Button::new("merge-save-group")
                                         .primary()
                                         .small()
-                                        .disabled(self.is_merging)
+                                        .disabled(self.is_merging || self.group_locked)
                                         .label("✓ Save to Group")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pause_playback(cx);
-                                            let clips = this.clips.clone();
-                                            let markers = this.markers.clone();
-                                            let master_name = this.resolved_stem(cx);
-                                            cx.emit(MergeEvent::SaveGroupEdits {
-                                                group_id: gid,
-                                                clips,
-                                                markers,
-                                                master_name,
-                                            });
+                                            if this.editing_group_id == Some(gid) {
+                                                this.emit_group_save(cx);
+                                            }
                                         })),
                                 )
                             })
@@ -2199,15 +3672,17 @@ impl Render for MergeView {
                                     .small()
                                     .disabled(self.is_merging)
                                     .label("Sync from Queue")
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(MergeEvent::RequestSyncFromQueue);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.request_leave(LeaveIntent::SyncFromQueue, cx) {
+                                            cx.emit(MergeEvent::RequestSyncFromQueue);
+                                        }
                                     })),
                             )
                             .child(
                                 Button::new("merge-add-disk")
                                     .outline()
                                     .small()
-                                    .disabled(self.is_merging)
+                                    .disabled(self.is_merging || self.edits_locked())
                                     .label("+ Add Clips…")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.add_clips_from_disk(cx);
@@ -2243,7 +3718,9 @@ impl Render for MergeView {
                                     .label("Back to Queue")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pause_playback(cx);
-                                        cx.emit(MergeEvent::Close);
+                                        if this.request_leave(LeaveIntent::Back, cx) {
+                                            cx.emit(MergeEvent::Close);
+                                        }
                                     })),
                             ),
                     ),
@@ -2252,7 +3729,7 @@ impl Render for MergeView {
             .when_some(
                 match (&compat, self.mode) {
                     (MergeCompatibility::Incompatible { reasons }, MergeMode::StreamCopy)
-                        if clip_count >= 2 =>
+                        if clip_count >= 2 && self.merges_clips =>
                     {
                         Some(reasons.join(" · "))
                     }
@@ -2293,6 +3770,21 @@ impl Render for MergeView {
                     )
                 },
             )
+            // Read-only banner while the opened group encodes (Swift disables the editor)
+            .when(self.edits_locked(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .bg(design::banner::WARNING.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::WARNING.border)
+                        .text_xs()
+                        .text_color(rgb(0xfcd34d))
+                        .child("This group is encoding. The timeline is read-only until it finishes."),
+                )
+            })
             // Notice banner
             .when_some(self.notice.clone(), |el, msg| {
                 el.child(
@@ -2478,21 +3970,33 @@ impl Render for MergeView {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x93c5fd))
-                                                .tooltip(design::tooltip(
-                                                    "Click or press T to cycle Timecode / Elapsed / Frames",
-                                                ))
+                                                .tooltip(design::tooltip(if self.merges_clips {
+                                                    "Click or press T to cycle Timecode / Elapsed / Frames"
+                                                } else {
+                                                    "Each clip is saved as its own file. The time is the selected clip’s output timecode, and the value after / is that clip’s length."
+                                                }))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.timecode_mode = this.timecode_mode.next();
                                                     cx.notify();
                                                 }))
-                                                .child(if let Some(ref otc) = output_start_tc {
-                                                    format!(
-                                                        "{formatted_playhead} / {formatted_total}  ·  Out TC {otc}"
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "{formatted_playhead} / {formatted_total}"
-                                                    )
+                                                .child({
+                                                    let readout = if let Some(readout) = per_clip_readout.clone() {
+                                                        readout
+                                                    } else if let Some(ref otc) = output_start_tc {
+                                                        format!(
+                                                            "{formatted_playhead} / {formatted_total}  ·  Out TC {otc}"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{formatted_playhead} / {formatted_total}"
+                                                        )
+                                                    };
+                                                    // Shuttle speed while playing, like Swift's rate readout.
+                                                    if self.is_playing {
+                                                        format!("{readout}  ·  {}", shuttle_rate_label(self.shuttle_speed))
+                                                    } else {
+                                                        readout
+                                                    }
                                                 }),
                                         )
                                     }),
@@ -2741,19 +4245,22 @@ impl Render for MergeView {
                                                         })),
                                                 )
                                             })
-                                            .child(
-                                                Button::new("tl-marker")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .disabled(self.clips.is_empty())
-                                                    .label("⚑ Marker (M)")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.add_or_edit_marker_at_playhead(
-                                                            Some(window),
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
+                                            .when(self.merges_clips, |el| {
+                                                el.child(
+                                                    Button::new("tl-marker")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(self.clips.is_empty())
+                                                        .label("⚑ Marker (M)")
+                                                        .tooltip("Add a marker at the playhead (M). Click a timeline marker to edit its note.")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.add_or_edit_marker_at_playhead(
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            })
                                             .child(
                                                 Button::new("tl-undo")
                                                     .ghost()
@@ -2792,7 +4299,18 @@ impl Render for MergeView {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme_muted)
-                                                    .child("TIMELINE  (Click to scrub · Drag to reorder · Space/B/I/O/[/]/Del/M)"),
+                                                    .child("TIMELINE  (Click to scrub · Drag to reorder · Drag edges to trim · Space/B/I/O/[/]/Del/M)")
+                                                    .when(self.is_stream_copy() && !self.clips.is_empty(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .font_weight(FontWeight::NORMAL)
+                                                                .child(if self.keyframe_scan_in_flight.is_some() {
+                                                                    "Finding keyframes…"
+                                                                } else {
+                                                                    "Stream Copy trims snap to keyframes"
+                                                                }),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -2809,7 +4327,7 @@ impl Render for MergeView {
                                                                 this.snap_playhead_to_keyframe(cx);
                                                             })),
                                                     )
-                                                    .when(self.export_stitch_markers, |el| {
+                                                    .when(self.export_stitch_markers && self.merges_clips, |el| {
                                                         el.child(
                                                             div()
                                                                 .px_1p5()
@@ -2821,6 +4339,24 @@ impl Render for MergeView {
                                                                 .text_xs()
                                                                 .text_color(design::chip::GREEN.fg)
                                                                 .child("Auto EDL+Chapters"),
+                                                        )
+                                                        .child(
+                                                            Button::new("tl-existing-chapters")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(if self.replace_existing_chapters {
+                                                                    "Existing chapters: Replace"
+                                                                } else {
+                                                                    "Existing chapters: Keep"
+                                                                })
+                                                                .tooltip("When clips already contain chapters: keep them in the merged file, or replace them with chapters at each clip boundary. Timeline markers are added either way, and the EDL lists cuts and markers.")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.replace_existing_chapters = !this.replace_existing_chapters;
+                                                                    cx.emit(MergeEvent::ReplaceExistingChaptersChanged(
+                                                                        this.replace_existing_chapters,
+                                                                    ));
+                                                                    cx.notify();
+                                                                })),
                                                         )
                                                     })
                                                     .child(
@@ -3007,6 +4543,21 @@ impl Render for MergeView {
                                     // Live Source Audio Meter panel (Swift SourceAudioMeterPanel parity)
                                     .when(self.show_audio_meter, |el| {
                                         let active_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
+                                        // Several streams or more than two channels: per-stream meter.
+                                        let stream_meter = active_loc.as_ref().and_then(|loc| {
+                                            let clip = self.clips.get(loc.clip_index)?;
+                                            self.render_stream_meter(
+                                                &clip.path,
+                                                loc.source_time,
+                                                theme_mono.clone(),
+                                                theme_border,
+                                                theme_muted,
+                                                cx,
+                                            )
+                                        });
+                                        if let Some(meter) = stream_meter {
+                                            return el.child(meter);
+                                        }
                                         let sample = active_loc
                                             .and_then(|loc| {
                                                 let clip = self.clips.get(loc.clip_index)?;
@@ -3089,6 +4640,17 @@ impl Render for MergeView {
                                             .border(design::HAIRLINE)
                                             .border_color(design::ring::SUBTLE)
                                             .shadow(design::shadow::well_inset())
+                                            .flex()
+                                            .flex_col()
+                                            .when(!self.clips.is_empty(), |el| {
+                                                el.child(self.render_timeline_ruler(
+                                                    raw_sum,
+                                                    seq_fps,
+                                                    timeline_min_width,
+                                                    output_start_tc.as_deref(),
+                                                    cx,
+                                                ))
+                                            })
                                             .child({
                                                 let bounds_for_move = bounds_for_click.clone();
                                                 div()
@@ -3116,6 +4678,7 @@ impl Render for MergeView {
                                                             let total = StitchingTimeline::total_duration(&this.clips);
                                                             let t = frac * total;
                                                             if this.range_tool_active || ev.modifiers.control || ev.modifiers.platform {
+                                                                let t = this.snap_range_time(t);
                                                                 this.range_drag_anchor = Some(t);
                                                                 this.range_in = Some(t);
                                                                 this.range_out = Some(t);
@@ -3141,7 +4704,7 @@ impl Render for MergeView {
                                                             let rel_x = f32::from(ev.position.x - bounds.origin.x);
                                                             let frac = (rel_x / width).clamp(0.0, 1.0) as f64;
                                                             let total = StitchingTimeline::total_duration(&this.clips);
-                                                            let cur = frac * total;
+                                                            let cur = this.snap_range_time(frac * total);
                                                             this.range_in = Some(anchor.min(cur));
                                                             this.range_out = Some(anchor.max(cur));
                                                             cx.notify();
@@ -3174,6 +4737,12 @@ impl Render for MergeView {
                                                             }
                                                         }),
                                                     )
+                                                    // Drops between clips use the last gap the drag showed.
+                                                    .on_drop(cx.listener(|this, drag: &DraggedTimelineClip, _, cx| {
+                                                        if let Some((boundary, _, _)) = this.clip_drop_target {
+                                                            this.move_clips_to(&drag.ids, boundary, cx);
+                                                        }
+                                                    }))
                                                     // Bounds observer canvas
                                                     .child(
                                                         canvas(
@@ -3185,6 +4754,40 @@ impl Render for MergeView {
                                                         .absolute()
                                                         .inset_0(),
                                                     )
+                                                    // "Move N clips here" insertion marker (Swift insertionBoundary overlay)
+                                                    .when_some(self.clip_drop_target, |el, (_, x, count)| {
+                                                        let origin = self.timeline_bounds.get();
+                                                        let rel = f32::from(x - origin.origin.x);
+                                                        let width = f32::from(origin.size.width);
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .left(px(rel - 1.5))
+                                                                .w(px(3.0))
+                                                                .bg(rgb(0xfde047)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(2.0))
+                                                                .left(px((rel - 60.0).min(width - 130.0).max(0.0)))
+                                                                .px_1p5()
+                                                                .rounded(design::radius::XS)
+                                                                .bg(design::surface::POPOVER)
+                                                                .border(design::HAIRLINE)
+                                                                .border_color(rgb(0xfde047))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0xffffff))
+                                                                .child(if count == 1 {
+                                                                    "Move clip here".to_string()
+                                                                } else {
+                                                                    format!("Move {count} clips here")
+                                                                }),
+                                                        )
+                                                    })
                                                     .when(self.clips.is_empty(), |el| {
                                                         el.justify_center().child(
                                                             div()
@@ -3220,9 +4823,25 @@ impl Render for MergeView {
                                                             .then(|| self.clip_waveforms.get(&clip.path).cloned())
                                                             .flatten();
                                                         let has_visual_bg = strip_img.is_some() || wave_img.is_some();
-                                                        let drag_payload = DraggedTimelineClip {
-                                                            index: idx,
-                                                            label: format!("#{} {}", idx + 1, clip.file_name()),
+                                                        // Dragging a clip of a multi-selection moves the whole selection.
+                                                        let drag_payload = if self.selected_clip_ids.len() > 1
+                                                            && self.selected_clip_ids.contains(&clip.id)
+                                                        {
+                                                            let ids: Vec<QueueItemId> = self
+                                                                .clips
+                                                                .iter()
+                                                                .filter(|c| self.selected_clip_ids.contains(&c.id))
+                                                                .map(|c| c.id)
+                                                                .collect();
+                                                            DraggedTimelineClip {
+                                                                label: format!("{} clips", ids.len()),
+                                                                ids,
+                                                            }
+                                                        } else {
+                                                            DraggedTimelineClip {
+                                                                ids: vec![clip.id],
+                                                                label: format!("#{} {}", idx + 1, clip.file_name()),
+                                                            }
                                                         };
                                                         let clip_id_click = clip.id;
                                                         let is_multi_sel =
@@ -3294,10 +4913,31 @@ impl Render for MergeView {
                                                             .drag_over::<DraggedTimelineClip>(|s, _, _, _| {
                                                                 s.border_color(rgb(0xfde047))
                                                             })
+                                                            .on_drag_move(cx.listener(
+                                                                move |this, ev: &DragMoveEvent<DraggedTimelineClip>, _, cx| {
+                                                                    let (b, pos) = (ev.bounds, ev.event.position);
+                                                                    if !b.contains(&pos) {
+                                                                        return;
+                                                                    }
+                                                                    // The nearer edge of the hovered clip is the gap.
+                                                                    let after = pos.x > b.center().x;
+                                                                    let target = (
+                                                                        if after { idx + 1 } else { idx },
+                                                                        if after { b.right() } else { b.left() },
+                                                                        ev.drag(cx).ids.len(),
+                                                                    );
+                                                                    if this.clip_drop_target != Some(target) {
+                                                                        this.clip_drop_target = Some(target);
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
                                                             .on_drop(cx.listener(move |this, drag: &DraggedTimelineClip, _, cx| {
-                                                                if drag.index != idx {
-                                                                    this.move_clip(drag.index, idx, cx);
-                                                                }
+                                                                let boundary = this
+                                                                    .clip_drop_target
+                                                                    .map(|(b, _, _)| b)
+                                                                    .unwrap_or(idx);
+                                                                this.move_clips_to(&drag.ids, boundary, cx);
                                                             }))
                                                             .when_some(strip_img, |el, strip| {
                                                                 el.child(
@@ -3398,6 +5038,25 @@ impl Render for MergeView {
                                                                             }),
                                                                     ),
                                                             )
+                                                            .when(can_trim_edges, |el| {
+                                                                let dragging = self
+                                                                    .trim_drag
+                                                                    .as_ref()
+                                                                    .filter(|d| d.clip_id == clip.id)
+                                                                    .map(|d| d.start);
+                                                                el.child(Self::trim_handle(
+                                                                    clip.id,
+                                                                    true,
+                                                                    dragging == Some(true),
+                                                                    cx,
+                                                                ))
+                                                                .child(Self::trim_handle(
+                                                                    clip.id,
+                                                                    false,
+                                                                    dragging == Some(false),
+                                                                    cx,
+                                                                ))
+                                                            })
                                                     }))
                                                     // Selected Range Overlay ([ .. ]) for Range Deletion / Loop
                                                     .when_some(active_range, |el, (r_start, r_end)| {
@@ -3602,6 +5261,9 @@ impl Render for MergeView {
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
                                                                             cx.stop_propagation();
+                                                                            if this.reject_locked_edit(cx) {
+                                                                                return;
+                                                                            }
                                                                             if midx < this.markers.len() {
                                                                                 this.history
                                                                                     .push_snapshot_with_markers(
@@ -3664,6 +5326,9 @@ impl Render for MergeView {
                                                                 b.ghost()
                                                             };
                                                             b.on_click(cx.listener(move |this, _, _, cx| {
+                                                                if this.reject_locked_edit(cx) {
+                                                                    return;
+                                                                }
                                                                 if midx < this.markers.len() {
                                                                     this.history.push_snapshot_with_markers(
                                                                         &this.clips,
@@ -3690,6 +5355,7 @@ impl Render for MergeView {
                                                                     .to_string();
                                                                 if !text.is_empty()
                                                                     && midx < this.markers.len()
+                                                                    && !this.reject_locked_edit(cx)
                                                                 {
                                                                     this.history.push_snapshot_with_markers(
                                                                         &this.clips,
@@ -3716,8 +5382,8 @@ impl Render for MergeView {
                                     }),
                             ),
                     )
-                    // ── MERGE / EXPORT SETTINGS PANEL ─────────────────────────
-                    .child(
+                    // ── MERGE / EXPORT SETTINGS PANEL (merges only; hidden when each clip is its own file)
+                    .when(self.merges_clips, |el| el.child(
                         div()
                             .w_full()
                             .p_4()
@@ -4067,7 +5733,7 @@ impl Render for MergeView {
                                         ),
                                 )
                             }),
-                    )
+                    ))
                     // ── CLIP ORDER LIST ───────────────────────────────────────
                     .child(
                         div()
@@ -4081,9 +5747,29 @@ impl Render for MergeView {
                                     .text_color(theme_muted)
                                     .child("TIMELINE CLIPS  (Click a clip to jump to it)"),
                             )
-                            .children(self.clips.iter().enumerate().map(|(idx, clip)| {
+                            .children({
+                                // Swift's group editor rows show where each clip ends up: the
+                                // merged file (blue) or the clip's own output file.
+                                let merged_output_name = self
+                                    .editing_group_id
+                                    .and_then(|_| self.group_output_names.merged_name(&self.resolved_stem(cx)));
+                                let row_edits_locked = self.edits_locked() || self.is_merging;
+                                // The group itself must keep a clip; count what it holds, not the timeline.
+                                let can_leave_group = self.group_baseline.as_ref().is_some_and(|b| b.clips.len() > 1);
+                                self.clips.iter().enumerate().map(|(idx, clip)| {
                                 let is_sel = self.selected_clip_id == Some(clip.id);
                                 let total = self.clips.len();
+                                let clip_id = clip.id;
+                                let saved_in_group = self.is_saved_group_clip(clip_id);
+                                let output_line = match &merged_output_name {
+                                    Some(name) => Some((name.clone(), true)),
+                                    None => self
+                                        .group_output_names
+                                        .per_clip
+                                        .get(&clip_id)
+                                        .map(|name| (name.clone(), false)),
+                                };
+                                let accent = rgb(0x93c5fd);
                                 let color = SEGMENT_COLORS[idx % SEGMENT_COLORS.len()];
                                 let offset = StitchingTimeline::clip_offset(&self.clips, idx);
                                 let mut detail = vec![format_duration(clip.effective_duration())];
@@ -4171,7 +5857,17 @@ impl Render for MergeView {
                                                             .text_color(theme_muted)
                                                             .truncate()
                                                             .child(detail.join("  ·  ")),
-                                                    ),
+                                                    )
+                                                    .when_some(output_line, |el, (name, merged)| {
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .truncate()
+                                                                .text_color(if merged { Hsla::from(accent) } else { theme_muted })
+                                                                .when(merged, |el| el.font_weight(FontWeight::MEDIUM))
+                                                                .child(format!("→ {name}")),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -4179,6 +5875,57 @@ impl Render for MergeView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
+                                            .when(saved_in_group, |el| {
+                                                el.child(Self::clip_row_icon_button(
+                                                    format!("mclip-info-{clip_id}"),
+                                                    AmcIcon::Info,
+                                                    "Show metadata",
+                                                    accent,
+                                                    true,
+                                                    move |_, _, cx| cx.emit(MergeEvent::ShowClipMetadata(clip_id)),
+                                                    cx,
+                                                ))
+                                                .child(Self::clip_row_icon_button(
+                                                    format!("mclip-play-{clip_id}"),
+                                                    AmcIcon::PlayCircle,
+                                                    "Preview fullscreen",
+                                                    accent,
+                                                    true,
+                                                    move |this, _, cx| {
+                                                        this.pause_playback(cx);
+                                                        cx.emit(MergeEvent::PlayClipFullscreen(clip_id));
+                                                    },
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(Self::clip_row_icon_button(
+                                                format!("mclip-trim-{clip_id}"),
+                                                AmcIcon::Scissors,
+                                                "Trim clip in the timeline",
+                                                accent,
+                                                !row_edits_locked,
+                                                move |this, _, cx| {
+                                                    if let Some(i) = this.clips.iter().position(|c| c.id == clip_id) {
+                                                        this.focus_clip_for_trim(i, cx);
+                                                    }
+                                                },
+                                                cx,
+                                            ))
+                                            .when(saved_in_group, |el| {
+                                                el.child(Self::clip_row_icon_button(
+                                                    format!("mclip-out-{clip_id}"),
+                                                    AmcIcon::FolderOutput,
+                                                    if can_leave_group {
+                                                        "Move out of group (keep in queue)"
+                                                    } else {
+                                                        "A group keeps at least one clip"
+                                                    },
+                                                    accent,
+                                                    can_leave_group && !row_edits_locked,
+                                                    move |this, _, cx| this.move_clip_out_of_group(clip_id, cx),
+                                                    cx,
+                                                ))
+                                            })
                                             .child(
                                                 Button::new(SharedString::from(format!(
                                                     "mclip-up-{}",
@@ -4220,13 +5967,16 @@ impl Render for MergeView {
                                                 .xsmall()
                                                 .disabled(self.is_merging)
                                                 .label("✕")
+                                                .tooltip("Remove from the timeline")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.remove_clip(idx, cx);
                                                 })),
                                             ),
                                     )
-                            })),
+                            })
+                            .collect::<Vec<_>>()
+                            }),
                     ),
             )
             // Two-step Conformance ("Force") Merge modal dialog (Swift ConformanceMergeDialog)
@@ -4542,12 +6292,255 @@ impl Render for MergeView {
                         ),
                 )
             })
+            // Unsaved group edits: Save / Discard / Cancel before leaving or replacing them
+            .when_some(self.leave_prompt, |el, intent| {
+                let group_name = self.resolved_stem(cx);
+                let locked = self.edits_locked();
+                let (save_label, discard_label) = match intent {
+                    LeaveIntent::Back => ("Save to Group", "Discard Changes"),
+                    LeaveIntent::Reopen(_) => ("Save & Reopen", "Discard & Reopen"),
+                    LeaveIntent::SyncFromQueue => ("Save & Load Queue", "Discard & Load Queue"),
+                    LeaveIntent::Replace => ("Save & Open Clips", "Discard & Open Clips"),
+                };
+                el.child(
+                    div()
+                        .id("leave-dialog-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(design::surface::SCRIM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_leave_prompt(cx)))
+                        .child(
+                            div()
+                                .id("leave-dialog-card")
+                                .w(px(460.0))
+                                .p_4()
+                                .rounded(design::radius::XL)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::modal())
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("Save timeline changes to \"{group_name}\"?")),
+                                )
+                                .child(div().text_xs().text_color(theme_muted).child(
+                                    if locked {
+                                        "The timeline has edits that aren't saved to the group. The group is encoding, so it can be saved when the encode finishes."
+                                    } else {
+                                        "The timeline has edits that aren't saved to the group. Discarding returns the timeline to the group as it was last saved."
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("leave-dlg-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_leave_prompt(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("leave-dlg-discard")
+                                                .danger()
+                                                .small()
+                                                .label(discard_label)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.resolve_leave_prompt(false, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("leave-dlg-save")
+                                                .primary()
+                                                .small()
+                                                .disabled(locked || self.is_merging)
+                                                .label(save_label)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.resolve_leave_prompt(true, window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn group_baseline_detects_edits_that_save_to_group_writes() {
+        let clip = |name: &str| {
+            MergeClip::from_metadata(
+                uuid::Uuid::new_v4(),
+                PathBuf::from(format!("/card/{name}.mxf")),
+                TrimPlan::default(),
+                None,
+            )
+        };
+        let clips = vec![clip("A"), clip("B")];
+        let markers = vec![TimelineMarker::new(1.0, "Start")];
+        let base = GroupBaseline {
+            clips: clips.clone(),
+            markers: markers.clone(),
+            name: "Show".into(),
+        };
+        assert!(!base.differs_from(&clips, &markers, "Show"));
+
+        // Probed metadata arriving later is not an edit.
+        let mut probed = clips.clone();
+        probed[0].source_duration = Some(12.0);
+        assert!(!base.differs_from(&probed, &markers, "Show"));
+
+        let mut trimmed = clips.clone();
+        trimmed[1].trim = TrimPlan { start: Some(1.0), end: None };
+        assert!(base.differs_from(&trimmed, &markers, "Show"));
+
+        let reordered = vec![clips[1].clone(), clips[0].clone()];
+        assert!(base.differs_from(&reordered, &markers, "Show"));
+        assert!(base.differs_from(&clips[..1], &markers, "Show"));
+        assert!(base.differs_from(&clips, &[], "Show"));
+        assert!(base.differs_from(&clips, &markers, "Show 2"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn keyframe_alignment_keeps_an_untouched_group_clean() {
+        let clip = |name: &str| {
+            let mut c = MergeClip::from_metadata(
+                uuid::Uuid::new_v4(),
+                PathBuf::from(format!("/card/{name}.mts")),
+                TrimPlan::default(),
+                None,
+            );
+            c.source_duration = Some(10.0);
+            c
+        };
+        let mut clips = vec![clip("A"), clip("B")];
+        clips[0].trim.start = Some(1.2);
+        let mut marker = TimelineMarker::new(10.8, "On B");
+        marker.clip_id = Some(clips[1].id);
+        marker.source_time = Some(2.0);
+        let mut base = GroupBaseline {
+            clips: clips.clone(),
+            markers: vec![marker.clone()],
+            name: "Show".into(),
+        };
+        let keyframes: HashMap<PathBuf, KeyframeIndex> = clips
+            .iter()
+            .map(|c| (c.path.clone(), KeyframeIndex::from_unsorted((0..10).map(f64::from).collect())))
+            .collect();
+
+        // The editor aligns its copy the way `align_stream_copy_trims` does.
+        let mut editor_clips = clips.clone();
+        for c in editor_clips.iter_mut() {
+            StitchingTimeline::align_trims_to_keyframes(c, &keyframes[&c.path]);
+        }
+        let mut editor_markers = vec![marker];
+        editor_markers.retain_mut(|m| m.resync_to_clips(&editor_clips));
+        assert_eq!(editor_clips[0].trim.start, Some(1.0));
+        assert!((editor_markers[0].sequence_time - 11.0).abs() < 1e-9);
+
+        base.align_to_keyframes(None, &keyframes);
+        assert!(!base.differs_from(&editor_clips, &editor_markers, "Show"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn baseline_forgets_a_moved_out_clip_and_reanchors_markers() {
+        let clip = |name: &str| {
+            let mut c = MergeClip::from_metadata(
+                uuid::Uuid::new_v4(),
+                PathBuf::from(format!("/card/{name}.mxf")),
+                TrimPlan::default(),
+                None,
+            );
+            c.source_duration = Some(10.0);
+            c
+        };
+        let clips = vec![clip("A"), clip("B"), clip("C")];
+        let anchored = |clip: &MergeClip, seq: f64, src: f64| {
+            let mut m = TimelineMarker::new(seq, "Mark");
+            m.clip_id = Some(clip.id);
+            m.source_time = Some(src);
+            m
+        };
+        let mut base = GroupBaseline {
+            markers: vec![anchored(&clips[1], 12.0, 2.0), anchored(&clips[2], 23.0, 3.0)],
+            clips: clips.clone(),
+            name: "Show".into(),
+        };
+        base.forget_clip(clips[0].id);
+
+        assert_eq!(base.clips.len(), 2);
+        // Markers on the remaining clips move up with them.
+        let times: Vec<f64> = base.markers.iter().map(|m| m.sequence_time).collect();
+        assert_eq!(times, vec![2.0, 13.0]);
+
+        // A marker on the clip that left goes with it.
+        base.forget_clip(clips[1].id);
+        assert_eq!(base.markers.len(), 1);
+        assert_eq!(base.markers[0].sequence_time, 3.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn merged_output_name_follows_group_renames_unless_the_group_has_its_own() {
+        let names = GroupOutputNames {
+            merged: Some("Show_2.mov".into()),
+            merged_follows_name: true,
+            resolved_name: "Show".into(),
+            per_clip: HashMap::new(),
+        };
+        // Unchanged name keeps the resolved file name, collision suffix and all.
+        assert_eq!(names.merged_name(" Show ").as_deref(), Some("Show_2.mov"));
+        assert_eq!(names.merged_name("Finale").as_deref(), Some("Finale.mov"));
+
+        let fixed = GroupOutputNames {
+            merged_follows_name: false,
+            ..names.clone()
+        };
+        assert_eq!(fixed.merged_name("Finale").as_deref(), Some("Show_2.mov"));
+
+        let per_clip = GroupOutputNames {
+            merged: None,
+            ..names
+        };
+        assert_eq!(per_clip.merged_name("Finale"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ruler_labels_land_about_115_px_apart_on_round_steps() {
+        // 60 s over 760 px: 9 s per label → 10 s steps.
+        assert_eq!(ruler_interval(60.0, 760.0), 10.0);
+        // 10 min over 760 px: 91 s per label → 100 s steps.
+        assert_eq!(ruler_interval(600.0, 760.0), 100.0);
+        // 5 s over 1000 px: 0.58 s per label → 2 s steps (Swift's floor of one second).
+        assert_eq!(ruler_interval(5.0, 1000.0), 2.0);
+        // 2 h over 760 px: 1089 s per label → 2000 s steps.
+        assert_eq!(ruler_interval(7200.0, 760.0), 2000.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn shuttle_rate_label_shows_direction_and_half_steps() {
+        assert_eq!(shuttle_rate_label(1.0), "1×");
+        assert_eq!(shuttle_rate_label(1.5), "1.5×");
+        assert_eq!(shuttle_rate_label(-3.0), "-3×");
+    }
 
     #[::core::prelude::v1::test]
     fn nearest_merge_fps_picks_closest_standard_rate() {

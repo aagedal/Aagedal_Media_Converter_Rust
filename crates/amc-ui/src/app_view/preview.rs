@@ -35,6 +35,7 @@ impl ConverterAppView {
                 .and_then(|v| v.oriented_dimensions());
             let dur = item.metadata.as_ref().and_then(|m| m.duration);
             let trim = item.trim.clone();
+            let loop_playback = item.loop_playback;
             let crop = item.crop.clone();
             let adjustments = item.adjustments.clone();
             let audio_tracks = item
@@ -62,6 +63,8 @@ impl ConverterAppView {
             let eff_preset = item.effective_preset(self.selected_preset);
             let is_stream_copy = eff_preset == ExportPreset::StreamCopy;
             let is_img_seq = item.image_sequence.is_some();
+            // Unprobed items count as video until metadata says otherwise.
+            let has_video = is_img_seq || item.metadata.as_ref().is_none_or(|m| m.has_video());
             let seq_fps = item
                 .image_sequence
                 .as_ref()
@@ -80,10 +83,14 @@ impl ConverterAppView {
             let ffmpeg = self.binaries.ffmpeg.clone();
             let ffprobe = self.binaries.ffprobe.clone();
             let gain_db = adjustments.as_ref().map(|a| a.audio_gain_db).unwrap_or(0.0);
+            let export_volume_on = adjustments
+                .as_ref()
+                .is_some_and(MediaAdjustments::export_volume_on);
             let loudness_on = item
                 .effective_loudness(&self.settings.preset_options.loudness)
                 .is_enabled();
             let wave_log_scale = self.settings.trim_waveform_log_scale;
+            let wave_display_gain_db = self.settings.trim_waveform_display_gain_db;
 
             let audio_track_channels: Vec<u32> = item
                 .metadata
@@ -94,6 +101,11 @@ impl ConverterAppView {
                         .map(|a| a.channels.unwrap_or(2).clamp(1, 8))
                         .collect()
                 })
+                .unwrap_or_default();
+            let audio_track_layouts: Vec<Option<String>> = item
+                .metadata
+                .as_ref()
+                .map(|m| m.audio_streams.iter().map(|a| a.channel_layout.clone()).collect())
                 .unwrap_or_default();
             let audio_labels: Vec<String> = item
                 .metadata
@@ -164,10 +176,16 @@ impl ConverterAppView {
 
             self.mpv_preview.update(cx, |preview, cx| {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
+                preview.set_waveform_display_gain(wave_display_gain_db);
+                // Before loading, so the first waveform is drawn at the export or display scale.
+                preview.set_export_gain_state(gain_db, export_volume_on, loudness_on, cx);
                 preview.set_sequence_media(seq_mf_url, is_img_seq.then_some(seq_fps), seq_audio);
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
                 preview.set_audio_track_channels(audio_track_channels, cx);
+                preview.set_audio_track_layouts(audio_track_layouts);
                 preview.set_track_labels(audio_labels, sub_labels, cx);
+                preview.set_has_video(has_video, cx);
+                preview.set_loop_playback(loop_playback);
                 preview.load_item_at(
                     id,
                     &path,
@@ -185,7 +203,6 @@ impl ConverterAppView {
                 preview.set_media_context(source_tc, chapters, cx);
                 preview.set_preview_flags(has_alpha, is_stream_copy, is_img_seq, seq_fps, cx);
                 preview.sync_adjustments(adjustments.as_ref());
-                preview.set_export_gain_state(gain_db, loudness_on, cx);
                 preview.focus_view(window, cx);
             });
         }
@@ -251,10 +268,12 @@ impl ConverterAppView {
             .and_then(|m| m.duration)
             .or_else(|| item.image_sequence.as_ref().map(|s| s.estimated_duration()));
         let seq_fs = item.image_sequence.clone();
+        let has_video_fs =
+            seq_fs.is_some() || item.metadata.as_ref().is_none_or(|m| m.has_video());
         let fps = fps.or_else(|| seq_fs.as_ref().map(|s| s.effective_fps()));
         let trim = item.trim.clone();
         let crop_fs = item.crop.clone();
-        let adj_fs = item.adjustments.clone();
+        let adj_fs = self.playback_adjustments(item);
         let title = format!("Timecode Player — {}", item.file_name());
         let ffmpeg = self.binaries.ffmpeg.clone();
 
@@ -329,7 +348,7 @@ impl ConverterAppView {
                 duration: q.metadata.as_ref().and_then(|m| m.duration),
                 trim: q.trim.clone(),
                 crop: q.crop.clone(),
-                adjustments: q.adjustments.clone(),
+                adjustments: self.playback_adjustments(q),
                 source_dimensions: q
                     .metadata
                     .as_ref()
@@ -411,6 +430,9 @@ impl ConverterAppView {
                     .and_then(|m| m.primary_video())
                     .and_then(|v| v.bit_depth)
                     .unwrap_or(8) as u8,
+                has_video: q.image_sequence.is_some()
+                    || q.metadata.as_ref().is_none_or(|m| m.has_video()),
+                loop_playback: q.loop_playback,
             })
             .collect();
         let playlist_idx_fs = playlist_fs
@@ -427,6 +449,11 @@ impl ConverterAppView {
         let pos_sync_cb: Arc<dyn Fn(QueueItemId, f64) + Send + Sync> =
             Arc::new(move |id, pos_secs| {
                 let _ = pos_tx.send((id, pos_secs));
+            });
+        let (loop_tx, loop_rx) = mpsc::channel::<(QueueItemId, bool)>();
+        let loop_sync_cb: crate::fullscreen_player::LoopSyncCallback =
+            Arc::new(move |id, loop_playback| {
+                let _ = loop_tx.send((id, loop_playback));
             });
         let (vol_tx, vol_rx) = mpsc::channel::<(f64, bool)>();
         let vol_sync_cb: Arc<dyn Fn(f64, bool) + Send + Sync> =
@@ -474,6 +501,17 @@ impl ConverterAppView {
                         if view.selected_item_id == Some(pos_id) {
                             view.mpv_preview.update(cx, |pv, cx| {
                                 pv.seek_absolute(pos_secs, cx);
+                            });
+                        }
+                    });
+                }
+                let loop_changes: Vec<(QueueItemId, bool)> = loop_rx.try_iter().collect();
+                if !loop_changes.is_empty() {
+                    let _ = this.update(cx, |view, cx| {
+                        for (id, loop_playback) in loop_changes {
+                            view.set_item_loop_playback(id, loop_playback, cx);
+                            view.mpv_preview.update(cx, |pv, cx| {
+                                pv.sync_loop_playback(id, loop_playback, cx);
                             });
                         }
                     });
@@ -544,6 +582,8 @@ impl ConverterAppView {
                     audio_tracks,
                     sub_tracks,
                 )
+                .with_has_video(has_video_fs)
+                .with_loop_sync(loop_sync_cb)
                 .with_track_labels(audio_track_labels, subtitle_track_labels)
                 .with_audio_track_channels(audio_track_channels_fs, cx)
                 .with_initial_position(handoff_pos_secs);
@@ -581,6 +621,35 @@ impl ConverterAppView {
                 }
             })
         });
+    }
+
+    /// A clip's adjustments as the fullscreen player should hear them. Loudness normalization
+    /// re-targets the export level, so its export volume is not played (Swift
+    /// `loudnessOverridesVolume`); the trim view gets the same rule from `set_export_gain_state`.
+    fn playback_adjustments(&self, item: &QueueItem) -> Option<MediaAdjustments> {
+        let mut adjustments = item.adjustments.clone()?;
+        if item
+            .effective_loudness(&self.settings.preset_options.loudness)
+            .is_enabled()
+        {
+            adjustments.audio_gain_db = 0.0;
+        }
+        Some(adjustments)
+    }
+
+    /// Stores the per-item loop flag toggled in the trim view or the fullscreen player.
+    pub(super) fn set_item_loop_playback(
+        &mut self,
+        item_id: QueueItemId,
+        loop_playback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.find_item_mut(item_id)
+            && item.loop_playback != loop_playback
+        {
+            item.loop_playback = loop_playback;
+            cx.notify();
+        }
     }
 
     pub(super) fn take_item_screenshot(
@@ -740,6 +809,9 @@ impl ConverterAppView {
                     .and_then(|m| m.primary_video())
                     .and_then(|v| v.frame_rate.as_ref())
                     .map(|r| r.as_f64()),
+                source_range: amc_core::QualitySourceRange::from_trim(item.trim.start, item.trim.end),
+                audio_streams: item.metadata.as_ref().map(|m| m.audio_streams.clone()).unwrap_or_default(),
+                auto_quality: item.analytics_quality.clone(),
             })
             .collect();
         let bins = self.binaries.clone();
@@ -875,7 +947,19 @@ impl ConverterAppView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted)
-                                                    .child("J/K/L: scrub  |  I/O: trim  |  C: crop  |  S: snap"),
+                                                    .child({
+                                                        let keys = &self.settings.shortcuts;
+                                                        let k = |cmd: ShortcutCommand| {
+                                                            keys.binding_for(cmd).display_label()
+                                                        };
+                                                        format!(
+                                                            "J/K/L: scrub  |  {}/{}: trim  |  {}: crop  |  {}: still",
+                                                            k(ShortcutCommand::PreviewSetIn),
+                                                            k(ShortcutCommand::PreviewSetOut),
+                                                            k(ShortcutCommand::PreviewToggleCropMode),
+                                                            k(ShortcutCommand::PreviewScreenshot),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     .child(

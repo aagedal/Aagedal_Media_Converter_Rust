@@ -340,6 +340,83 @@ impl CaptureRegion {
     pub fn display(&self) -> String {
         format!("{}×{} at ({}, {})", self.width, self.height, self.x, self.y)
     }
+
+    /// The largest region with `lock`'s aspect ratio inside this one, centred in it, with
+    /// even dimensions. Unchanged for [`CaptureAspectLock::Free`].
+    pub fn fitted_to_aspect(&self, lock: CaptureAspectLock) -> Self {
+        let Some((rw, rh)) = lock.ratio() else {
+            return *self;
+        };
+        let (w, h) = (u64::from(self.width), u64::from(self.height));
+        let (rw, rh) = (u64::from(rw), u64::from(rh));
+        let (fit_w, fit_h) = if w * rh > h * rw {
+            (h * rw / rh, h)
+        } else {
+            (w, w * rh / rw)
+        };
+        let fit_w = (fit_w as u32 & !1).max(16);
+        let fit_h = (fit_h as u32 & !1).max(16);
+        Self {
+            x: self.x + (self.width.saturating_sub(fit_w) / 2) as i32,
+            y: self.y + (self.height.saturating_sub(fit_h) / 2) as i32,
+            width: fit_w,
+            height: fit_h,
+        }
+    }
+}
+
+/// Aspect ratio the capture region is locked to (Swift region overlay aspect-ratio menu).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureAspectLock {
+    #[default]
+    Free,
+    Ratio16x9,
+    Ratio9x16,
+    Ratio1x1,
+    Ratio3x2,
+    Ratio2x3,
+    Ratio4x3,
+    Ratio3x4,
+}
+
+impl CaptureAspectLock {
+    pub const ALL: [Self; 8] = [
+        Self::Free,
+        Self::Ratio16x9,
+        Self::Ratio9x16,
+        Self::Ratio1x1,
+        Self::Ratio3x2,
+        Self::Ratio2x3,
+        Self::Ratio4x3,
+        Self::Ratio3x4,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio9x16 => "9:16",
+            Self::Ratio1x1 => "1:1",
+            Self::Ratio3x2 => "3:2",
+            Self::Ratio2x3 => "2:3",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio3x4 => "3:4",
+        }
+    }
+
+    /// Width and height parts of the ratio; `None` when free.
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Free => None,
+            Self::Ratio16x9 => Some((16, 9)),
+            Self::Ratio9x16 => Some((9, 16)),
+            Self::Ratio1x1 => Some((1, 1)),
+            Self::Ratio3x2 => Some((3, 2)),
+            Self::Ratio2x3 => Some((2, 3)),
+            Self::Ratio4x3 => Some((4, 3)),
+            Self::Ratio3x4 => Some((3, 4)),
+        }
+    }
 }
 
 /// Persisted Screen Capture configuration inside `AppSettings`.
@@ -375,6 +452,9 @@ pub struct CaptureSettings {
     pub auto_enqueue: bool,
     #[serde(default)]
     pub auto_stop_seconds: Option<u64>,
+    /// Aspect ratio the region is locked to while picking and applying it.
+    #[serde(default)]
+    pub region_aspect_lock: CaptureAspectLock,
 }
 
 impl Default for CaptureSettings {
@@ -395,6 +475,7 @@ impl Default for CaptureSettings {
             region: None,
             auto_enqueue: true,
             auto_stop_seconds: None,
+            region_aspect_lock: CaptureAspectLock::Free,
         }
     }
 }
@@ -1040,6 +1121,45 @@ fn unix_secs_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     (year, m, d, hour, min, sec)
 }
 
+/// Seconds since 1970-01-01 00:00 local for a UTC epoch, with the offset in effect then.
+fn local_secs(epoch_secs: u64, utc_offset_at: &dyn Fn(i64) -> i64) -> i64 {
+    let t = epoch_secs as i64;
+    t.saturating_add(utc_offset_at(t))
+}
+
+/// Local wall-clock `"HH:MM"` for a UTC epoch. `utc_offset_at` gives the local offset east
+/// of UTC at an instant (e.g. [`crate::local_utc_offset_at`]).
+pub fn format_wall_clock_hhmm(epoch_secs: u64, utc_offset_at: &dyn Fn(i64) -> i64) -> String {
+    let local = local_secs(epoch_secs, utc_offset_at).rem_euclid(86_400);
+    format!("{:02}:{:02}", local / 3600, (local % 3600) / 60)
+}
+
+/// `"HH:MM"` when `epoch_secs` falls on the same local day as `now_epoch_secs`, `"tomorrow
+/// HH:MM"` on the next day, otherwise `"YYYY-MM-DD HH:MM"` (Swift formats non-today starts
+/// with a relative medium date). Each instant uses the offset in effect at it.
+pub fn format_wall_clock_with_day(
+    epoch_secs: u64,
+    now_epoch_secs: u64,
+    utc_offset_at: &dyn Fn(i64) -> i64,
+) -> String {
+    let local_day = |t: u64| local_secs(t, utc_offset_at).div_euclid(86_400);
+    let hhmm = format_wall_clock_hhmm(epoch_secs, utc_offset_at);
+    match local_day(epoch_secs) - local_day(now_epoch_secs) {
+        0 => hhmm,
+        1 => format!("tomorrow {hhmm}"),
+        _ => {
+            let local = local_secs(epoch_secs, utc_offset_at).max(0) as u64;
+            let (y, mo, d, _, _, _) = unix_secs_to_utc_parts(local);
+            format!("{y:04}-{mo:02}-{d:02} {hhmm}")
+        }
+    }
+}
+
+/// Start of the minute containing `epoch_secs` (Swift `ScheduledCapture.minuteStart`).
+pub fn minute_start(epoch_secs: u64) -> u64 {
+    epoch_secs - epoch_secs % 60
+}
+
 /// A scheduled future screen recording (matches Swift's `ScheduledCapture`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledCapture {
@@ -1091,6 +1211,14 @@ impl ScheduledCapture {
             .map(|d| self.start_epoch_secs.saturating_add(d))
     }
 
+    /// Auto-stop limit (seconds after the recording starts at `started_epoch_secs`) that ends
+    /// the recording at its planned end, however late it started. `None` = until stopped.
+    /// Matches Swift `setAutoStop(after: max(1, end.timeIntervalSinceNow))`.
+    pub fn auto_stop_after_start(&self, started_epoch_secs: u64) -> Option<u64> {
+        self.end_epoch_secs()
+            .map(|end| end.saturating_sub(started_epoch_secs).max(1))
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
         let self_end = self.end_epoch_secs().unwrap_or(u64::MAX);
         let other_end = other.end_epoch_secs().unwrap_or(u64::MAX);
@@ -1098,30 +1226,33 @@ impl ScheduledCapture {
     }
 }
 
-/// Parses a 24-hour wall-clock `"HH:MM"` string into a delay in seconds from `now_epoch_secs`
-/// given `utc_offset_secs` (local seconds east of UTC). If the time has already passed today,
-/// schedules for the same clock time tomorrow.
+/// Parses a 24-hour wall-clock `"HH:MM"` string into a delay in seconds from `now_epoch_secs`.
+/// `utc_offset_at` gives the local offset east of UTC at an instant (e.g.
+/// [`crate::local_utc_offset_at`]), so a start across a daylight saving change still fires at
+/// that clock time. If the time has already passed today, schedules for the same clock time
+/// tomorrow.
 pub fn parse_wall_clock_hhmm_to_delay_secs(
     hhmm: &str,
     now_epoch_secs: u64,
-    utc_offset_secs: i64,
+    utc_offset_at: &dyn Fn(i64) -> i64,
 ) -> Option<u64> {
     let trimmed = hhmm.trim();
     let (h_str, m_str) = trimmed.split_once(':')?;
-    let h: u64 = h_str.trim().parse().ok()?;
-    let m: u64 = m_str.trim().parse().ok()?;
-    if h >= 24 || m >= 60 {
+    let h: i64 = h_str.trim().parse().ok()?;
+    let m: i64 = m_str.trim().parse().ok()?;
+    if !(0..24).contains(&h) || !(0..60).contains(&m) {
         return None;
     }
-    let target_tod = h * 3600 + m * 60;
-    let local_now = (now_epoch_secs as i64).saturating_add(utc_offset_secs);
-    let current_tod = local_now.rem_euclid(86_400) as u64;
-    let delay = if target_tod > current_tod {
-        target_tod - current_tod
-    } else {
-        86_400 - current_tod + target_tod
+    let now = now_epoch_secs as i64;
+    let today = local_secs(now_epoch_secs, utc_offset_at).div_euclid(86_400);
+    let start_on = |day: i64| {
+        crate::local_time::local_wall_to_utc(day * 86_400 + h * 3600 + m * 60, utc_offset_at)
     };
-    Some(delay.max(1))
+    let mut start = start_on(today);
+    if start <= now {
+        start = start_on(today + 1);
+    }
+    Some((start - now).max(1) as u64)
 }
 
 /// Ordered, non-overlapping queue of scheduled screen captures with disk persistence.
@@ -1186,6 +1317,20 @@ impl ScheduledCaptureQueue {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Start time for a new recording: the first whole minute at least five minutes from
+    /// now and after the last queued recording ends (Swift `suggestedStart`).
+    pub fn suggested_start(&self, now_epoch_secs: u64) -> u64 {
+        let mut earliest = now_epoch_secs.saturating_add(5 * 60);
+        // Entries never overlap, so the last one to start is also the last to end.
+        if let Some(last_end) = self.entries.last().and_then(|e| e.end_epoch_secs())
+            && last_end > earliest
+        {
+            earliest = last_end;
+        }
+        let minute = minute_start(earliest);
+        if minute < earliest { minute + 60 } else { minute }
     }
 
     /// Drops expired entries and pops the next due recording if `now_epoch_secs >= start`.
@@ -1302,6 +1447,109 @@ mod tests {
     }
 
     #[test]
+    fn formats_wall_clock_times_with_day() {
+        // 2027-01-01 00:00:00 UTC = 1798761600
+        let midnight = 1_798_761_600;
+        let utc = |_| 0;
+        assert_eq!(format_wall_clock_hhmm(midnight + 14 * 3600 + 30 * 60, &utc), "14:30");
+        assert_eq!(format_wall_clock_hhmm(midnight, &|_| 3600), "01:00");
+        assert_eq!(format_wall_clock_hhmm(midnight, &|_| -3600), "23:00");
+        let now = midnight + 10 * 3600;
+        assert_eq!(format_wall_clock_with_day(now + 3600, now, &utc), "11:00");
+        assert_eq!(format_wall_clock_with_day(now + 86_400, now, &utc), "tomorrow 10:00");
+        assert_eq!(format_wall_clock_with_day(now + 3 * 86_400, now, &utc), "2027-01-04 10:00");
+        // Local offset moves the day boundary: 23:30 UTC is the next day at UTC+1.
+        assert_eq!(
+            format_wall_clock_with_day(midnight + 23 * 3600 + 1800, now, &|_| 3600),
+            "tomorrow 00:30"
+        );
+        // Across the spring-forward change each instant uses its own offset: 2027-03-28
+        // 07:00 UTC is 09:00 CEST, though it is 23:30 CET when this is shown.
+        let oslo = crate::local_time::tests::oslo_2027;
+        let before_change = 1_806_186_600; // 2027-03-27 22:30 UTC = 23:30 CET
+        assert_eq!(
+            format_wall_clock_with_day(1_806_217_200, before_change, &oslo),
+            "tomorrow 09:00"
+        );
+    }
+
+    #[test]
+    fn wall_clock_start_across_a_dst_change_fires_at_that_clock_time() {
+        let oslo = crate::local_time::tests::oslo_2027;
+        // 2027-03-27 23:30 CET: "09:00" is 09:00 CEST the next morning, 8.5 h away.
+        let before_spring = 1_806_186_600;
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("09:00", before_spring, &oslo),
+            Some(8 * 3600 + 1800)
+        );
+        // Later the same evening is still today.
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("23:45", before_spring, &oslo),
+            Some(900)
+        );
+        // 2027-10-30 23:30 CEST: "09:00" is 09:00 CET, 10.5 h away.
+        let before_autumn = 1_824_931_800; // 2027-10-30 21:30 UTC
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("09:00", before_autumn, &oslo),
+            Some(10 * 3600 + 1800)
+        );
+        // The current minute has passed: the same time tomorrow.
+        assert_eq!(
+            parse_wall_clock_hhmm_to_delay_secs("10:00", 1_798_797_600, &|_| 0),
+            Some(86_400)
+        );
+    }
+
+    #[test]
+    fn suggested_start_follows_the_last_entry_on_a_whole_minute() {
+        let now = 1_700_000_030; // 50 s past a minute
+        let mut q = ScheduledCaptureQueue::default();
+        // Empty queue: first whole minute at least five minutes out.
+        assert_eq!(q.suggested_start(now), 1_700_000_340);
+        assert_eq!(minute_start(1_700_000_340), 1_700_000_340);
+        // After the last recording's end when that is later.
+        assert!(q.save(ScheduledCapture::new(now + 600, Some(1_800), "a")));
+        assert_eq!(q.suggested_start(now), minute_start(now + 2_400) + 60);
+        // An open-ended last entry leaves only the five-minute floor.
+        let mut open = ScheduledCaptureQueue::default();
+        assert!(open.save(ScheduledCapture::new(now + 60, None, "b")));
+        assert_eq!(open.suggested_start(now), 1_700_000_340);
+    }
+
+    #[test]
+    fn region_fits_locked_aspect_ratio_centred() {
+        let region = CaptureRegion { x: 100, y: 50, width: 1000, height: 1000 };
+        assert_eq!(region.fitted_to_aspect(CaptureAspectLock::Free), region);
+        // Too tall for 16:9: full width, centred vertically, even height.
+        let wide = region.fitted_to_aspect(CaptureAspectLock::Ratio16x9);
+        assert_eq!((wide.width, wide.height), (1000, 562));
+        assert_eq!((wide.x, wide.y), (100, 50 + 219));
+        // Too wide for 9:16: full height, centred horizontally.
+        let tall = region.fitted_to_aspect(CaptureAspectLock::Ratio9x16);
+        assert_eq!((tall.width, tall.height), (562, 1000));
+        assert_eq!((tall.x, tall.y), (100 + 219, 50));
+        let square = CaptureRegion { x: 0, y: 0, width: 1920, height: 1080 }
+            .fitted_to_aspect(CaptureAspectLock::Ratio1x1);
+        assert_eq!((square.x, square.width, square.height), (420, 1080, 1080));
+        assert_eq!(CaptureAspectLock::Ratio3x4.ratio(), Some((3, 4)));
+    }
+
+    #[test]
+    fn late_scheduled_start_still_stops_at_planned_end() {
+        let entry = ScheduledCapture::new(1000, Some(600), "Late");
+        // On time: the full duration.
+        assert_eq!(entry.auto_stop_after_start(1000), Some(600));
+        // Started 4 minutes late (app busy, previous recording overran): only the rest.
+        assert_eq!(entry.auto_stop_after_start(1240), Some(360));
+        // At or past the planned end: stop right away rather than record unbounded.
+        assert_eq!(entry.auto_stop_after_start(1600), Some(1));
+        assert_eq!(entry.auto_stop_after_start(5000), Some(1));
+        // "Until stopped" entries have no planned end.
+        let open = ScheduledCapture::new(1000, None, "Open");
+        assert_eq!(open.auto_stop_after_start(1240), None);
+    }
+
+    #[test]
     fn hdr_audio_codec_videotoolbox_quality_and_schedule_persistence() {
         let mut req = sample_request(CapturePreset::HevcGrowing, None);
         req.settings.color_space = CaptureColorSpace::HdrPqRec2020;
@@ -1323,8 +1571,8 @@ mod tests {
         assert!(!req.backend_warnings().is_empty());
 
         // Wall-clock HH:MM parser
-        assert_eq!(parse_wall_clock_hhmm_to_delay_secs("01:30", 3600, 0), Some(1800));
-        assert!(parse_wall_clock_hhmm_to_delay_secs("25:00", 3600, 0).is_none());
+        assert_eq!(parse_wall_clock_hhmm_to_delay_secs("01:30", 3600, &|_| 0), Some(1800));
+        assert!(parse_wall_clock_hhmm_to_delay_secs("25:00", 3600, &|_| 0).is_none());
 
         // ScheduledCaptureQueue disk persistence with settings snapshot
         let dir = tempfile::tempdir().unwrap();

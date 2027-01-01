@@ -54,7 +54,7 @@ impl ConverterAppView {
         if let Some(item) = self.find_item_mut(sel_id) {
             let mut adj = item.adjustments.clone().unwrap_or_default();
             f(&mut adj);
-            let next_adj = if adj.is_active() { Some(adj) } else { None };
+            let next_adj = if adj.should_keep() { Some(adj) } else { None };
             item.adjustments = next_adj.clone();
             self.mpv_preview.update(cx, |pv, _| {
                 pv.sync_adjustments(next_adj.as_ref());

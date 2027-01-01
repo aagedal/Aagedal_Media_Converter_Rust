@@ -1,6 +1,7 @@
 mod conversion;
 mod init;
 mod inspector;
+mod merge_clips;
 mod popovers;
 mod preview;
 mod queue;
@@ -27,7 +28,7 @@ use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
 };
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
-use crate::queue_card::{QueueCardCallbacks, render_queue_card};
+use crate::queue_card::{QueueCardCallbacks, QueueDownloadAction, render_queue_card};
 use crate::scene_encode_view::{SceneEncodeView, SceneEncodeViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
@@ -55,10 +56,10 @@ use amc_media::{
     QualityMetricsSelection, SubtitleEmbedTrack, WatchFolderScanner, WatchPollOptions,
     apply_preview_cache_policy, build_dcp_config, build_imf_config, capture_frame_screenshot,
     check_conversion_preflight, embed_subtitle_into_video, embed_subtitles_into_video,
-    execute_conversion_job_with_phase, extract_thumbnail_png, is_supported_media_file,
-    measure_path_bytes, measure_video_quality_with_selection, play_completion_sound, probe_file,
+    execute_conversion_job_with_phase, extract_thumbnail_png,
+    measure_path_bytes, measure_video_quality_with_selection, play_completion_sound,
     probe_file_native, probe_file_with_bmx, run_bitmap_subtitle_ocr,
-    run_conformance_merge_with_options, run_conversion, run_merge_with_options, run_transcription,
+    run_conformance_merge_with_options, run_conversion, run_merge_reporting, run_transcription,
     send_desktop_notification, write_metadata_sidecar_if_enabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -75,10 +76,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// Empty-queue workflow tips; `{CommandName}` placeholders show the current binding
+/// (`amc_core::shortcuts::expand_shortcut_placeholders`).
 const WORKFLOW_TIPS: &[&str] = &[
-    "Tip: Press Ctrl/Cmd+P to open the Preset Quick-Select overlay (1–9, 0 selects instantly).",
-    "Tip: Press Ctrl/Cmd+O to add files, and Ctrl/Cmd+Enter to start or cancel conversion.",
-    "Tip: Press Ctrl/Cmd+D to open the Quick Download URL overlay (auto-pastes clipboard URLs).",
+    "Tip: Press {TogglePresetQuickSelect} to open the Preset Quick-Select overlay (1–9, 0 selects instantly).",
+    "Tip: Press {OpenFiles} to add files, and {StartOrCancelConversion} to start or cancel conversion.",
+    "Tip: Press {OpenQuickUrlOverlay} to open the Quick Download URL overlay (auto-pastes clipboard URLs).",
     "Tip: Alt+Click Play on the toolbar to pick a one-off output folder and start encoding immediately.",
     "Tip: Alt+Click Reset to invert the 'Reset Clears Edits' setting for a single reset.",
     "Tip: In Preview, use J / K / L for reverse, pause, and fast-forward scrubbing (Alt+J / Alt+L for slow shuttle).",
@@ -91,7 +94,7 @@ const WORKFLOW_TIPS: &[&str] = &[
     "Tip: Toggle VU / FFT in the Preview audio meter to inspect live 24-band frequency spectrum.",
     "Tip: In Fullscreen Player, press A for Auto-Next and Ctrl/Cmd+L for Loop Queue across your playlist.",
     "Tip: Hold Alt while dragging the Fullscreen timeline for 10× precision scrubbing.",
-    "Tip: Press Alt+D (or Ctrl+D on macOS) to toggle the automatic Date Tag on the selected clip's metadata comment.",
+    "Tip: Press {ToggleDateTag} to toggle the automatic Date Tag on the selected clip's metadata comment.",
     "Tip: Click a queue card's comment field and press Tab / Shift+Tab to cycle comments across clips.",
     "Tip: Click 'Tags' on any queue card to open the tabbed Metadata Editor with per-field Write/Preserve controls.",
     "Tip: Double-click an output filename on a queue or group card to rename it inline.",
@@ -99,7 +102,7 @@ const WORKFLOW_TIPS: &[&str] = &[
     "Tip: Right-click any queue card or encoding group for quick actions, track pickers, and diagnostics.",
     "Tip: Multi-select queue cards with Shift+Click or Ctrl/Cmd+Click to batch-group, mute, tag, or compare metadata.",
     "Tip: Click Info on a completed queue item to automatically compare Source vs. Encoded metadata side by side.",
-    "Tip: Press Ctrl/Cmd+Shift+I, click the SD Card toolbar icon, or drop a Sony XAVC, Panasonic P2, or cinema camera folder to open Memory Card Import.",
+    "Tip: Press {ImportCameraCard}, click the SD Card toolbar icon, or drop a Sony XAVC, Panasonic P2, or cinema camera folder to open Memory Card Import.",
     "Tip: Drop a folder of numbered PNG/TIFF/EXR/DPX/JXL/J2K frames to automatically import it as an Image Sequence.",
     "Tip: Drag finished queue cards directly out into your NLE or file manager.",
     "Tip: In Merge & Timeline, click 'Conform & Merge' to transcode only mismatched clips and keep matching clips lossless.",
@@ -109,7 +112,10 @@ const WORKFLOW_TIPS: &[&str] = &[
     "Tip: Customize all Main, Preview, and Fullscreen shortcuts in Settings → Shortcuts (with .amckeys import/export).",
     "Tip: Set up a Watch Folder in Settings → Watch Folder to auto-import and convert incoming media files.",
     "Tip: Connect Claude Desktop, Claude Code, Codex, or OpenCode via Settings → Agent / MCP.",
-    "Tip: Press Ctrl/Cmd+R anytime to cycle to another tip.",
+    "Tip: Press {NextTip} to load a different tip here.",
+    "Tip: Press {NewEncodingGroup} to create an encoding group with its own preset and clip settings.",
+    "Tip: Press {ToggleMuteSelected} to toggle mute on the selected queue items.",
+    "Tip: Press {ShowShortcuts} to see all keyboard shortcuts.",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +306,15 @@ pub(super) struct UrlOverlayState {
     pub(super) input: Entity<InputState>,
     pub(super) clip_start: Entity<InputState>,
     pub(super) clip_end: Entity<InputState>,
+    /// Wall-clock "HH:MM" start for a scheduled download (Swift schedule date picker).
+    pub(super) schedule_time: Entity<InputState>,
+    /// Instagram carousel / X post picker (Swift post picker): the post URL and its videos
+    /// or the error listing them.
+    pub(super) post_videos: Option<(String, Result<Vec<amc_core::PostVideo>, String>)>,
+    /// The post URL whose videos are being listed; another URL in the input is not loading.
+    pub(super) post_loading_for: Option<String>,
+    /// Chosen video numbers (`PostVideo::index`).
+    pub(super) post_selected: HashSet<usize>,
 }
 
 /// Grouped selection and inline-edit state for the Audio & Subtitle Routing sheets.
@@ -307,6 +322,8 @@ pub(super) struct UrlOverlayState {
 pub(super) struct RoutingSheetState {
     pub(super) audio_selected_tracks: HashSet<usize>,
     pub(super) audio_last_clicked_track: Option<usize>,
+    /// Output-track gap (0 = before the first) under the pointer while dragging outputs.
+    pub(super) audio_drop_insertion: Option<usize>,
     pub(super) subtitle_selected_tracks: HashSet<usize>,
     pub(super) subtitle_last_clicked_track: Option<usize>,
     pub(super) subtitle_expanded_lang_track: Option<usize>,
@@ -413,6 +430,10 @@ pub struct ConverterAppView {
     p2_import_progress: Option<(f32, String)>,
     p2_import_failure_message: Option<String>,
     p2_import_cancel: Option<CancelFlag>,
+    /// Bumped when a P2 preparation starts, so a task only clears its own overlay state.
+    p2_import_generation: u64,
+    /// P2 drops waiting for the preparation in progress to end.
+    p2_pending_drops: std::collections::VecDeque<queue::PendingP2Drop>,
     group_created_toast: Option<(EncodingGroupId, String)>,
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,
@@ -428,6 +449,19 @@ pub struct ConverterAppView {
     syncing_output_input: bool,
     tip_index: usize,
     _subscriptions: Vec<Subscription>,
+    /// "Don't ask again" checkbox state of the quit-while-encoding dialog.
+    quit_dont_ask_again: bool,
+    /// Cancel flags of running post-conversion analytics, for the per-row cancel button.
+    item_analytics_cancel_flags: HashMap<QueueItemId, CancelFlag>,
+    /// Toolbar "Merge Clips" toggle (Swift `mergeClipsEnabled`, not persisted).
+    merge_clips_enabled: bool,
+    /// Open recursive encoding generations prompt (Swift row button).
+    recursive_prompt: Option<sheets::RecursiveEncodingPrompt>,
+    /// Conversion progress on the launcher icon (Swift Dock tile progress).
+    launcher_progress: crate::launcher_entry::LauncherProgress,
+    /// An old-encode cleanup pass is running; other requests are dropped until it ends
+    /// (Swift `OutputFolderCleanupService.cleanupTask`).
+    output_cleanup_running: bool,
 }
 
 impl Drop for ConverterAppView {
@@ -490,9 +524,11 @@ impl ConverterAppView {
             .map(|p| (p.id, p.name.clone()))
             .collect();
         let active_upload_profile_id = self.settings.rclone.active_profile_id;
+        let preset_options = self.settings.preset_options.clone();
         self.camera_card_view.update(cx, |cv, cx| {
             cv.sync_binaries(bins, cx);
             cv.sync_upload_profiles(card_upload_profiles, active_upload_profile_id, cx);
+            cv.sync_preset_options(preset_options, cx);
         });
     }
 
@@ -588,6 +624,9 @@ impl ConverterAppView {
                     .and_then(|m| m.primary_video())
                     .and_then(|v| v.frame_rate.as_ref())
                     .map(|f| f.as_f64()),
+                source_range: amc_core::QualitySourceRange::from_trim(i.trim.start, i.trim.end),
+                audio_streams: i.metadata.as_ref().map(|m| m.audio_streams.clone()).unwrap_or_default(),
+                auto_quality: i.analytics_quality.clone(),
             })
             .collect();
         let an_src_res = self.settings.analytics_comparison_use_source_res;
@@ -812,6 +851,7 @@ impl ConverterAppView {
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         let busy = self.is_converting || self.scene_encode_view.read(cx).is_running();
         if busy && self.settings.confirm_quit_while_encoding {
+            self.quit_dont_ask_again = false;
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
         } else {
@@ -824,6 +864,7 @@ impl ConverterAppView {
     pub fn should_block_window_close(&mut self, cx: &mut Context<Self>) -> bool {
         let busy = self.is_converting || self.scene_encode_view.read(cx).is_running();
         if busy && self.settings.confirm_quit_while_encoding {
+            self.quit_dont_ask_again = false;
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
             true

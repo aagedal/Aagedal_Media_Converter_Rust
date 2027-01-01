@@ -474,6 +474,68 @@ where
     })
 }
 
+/// `package_dir/jp2/`, the kept JPEG 2000 frames of a DCP export. Created empty, so
+/// frames from an earlier export into the same package (a longer trim, say) never mix
+/// with the new ones, and removed on drop unless `keep` was set after a successful
+/// export, so a failed or cancelled export leaves no frames behind.
+struct Jp2FramesDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Jp2FramesDir {
+    fn cleared(package_dir: &Path) -> Self {
+        let path = package_dir.join("jp2");
+        let _ = std::fs::remove_dir_all(&path);
+        Self { path, keep: false }
+    }
+}
+
+impl Drop for Jp2FramesDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Copies the JPEG 2000 codestreams out of a DCP picture MXF into `jp2_dir`
+/// (`frame_000001.j2c`, …) without re-encoding, so they can be used as an image sequence.
+fn extract_jp2_frames(
+    ffmpeg_path: &Path,
+    video_mxf: &Path,
+    jp2_dir: &Path,
+    eff_dur: f64,
+    cancel: &CancelFlag,
+) -> Result<(), ConversionError> {
+    std::fs::create_dir_all(jp2_dir)?;
+    let pattern = jp2_dir.join("frame_%06d.j2c");
+    let cmd = FfmpegCommand {
+        args: vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-stats_period".into(),
+            "0.25".into(),
+            "-i".into(),
+            video_mxf.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-c:v".into(),
+            "copy".into(),
+            "-f".into(),
+            "image2".into(),
+            pattern.to_string_lossy().into_owned(),
+        ],
+        output_path: pattern,
+        effective_duration: Some(eff_dur),
+        source_fps: None,
+    };
+    run_conversion(ffmpeg_path, &cmd, cancel.clone(), |_| {})
+}
+
 /// Generates a structured Digital Cinema Package (DCP) directory containing JPEG 2000 XYZ
 /// video MXF, 24-bit 48 kHz PCM audio MXF (when audio is present), and SMPTE XML manifests
 /// (`ASSETMAP.xml`, `VOLINDEX.xml`, `PKL_*.xml`, `CPL_*.xml`).
@@ -493,6 +555,7 @@ where
     F: FnMut(FfmpegProgress),
 {
     std::fs::create_dir_all(package_dir)?;
+    let mut jp2_frames = Jp2FramesDir::cleared(package_dir);
     let eff_dur = trim.effective_duration(source_duration).unwrap_or(1.0);
     let (w, h) = config.resolution.dimensions();
     let fps = config.fps.clamp(24, 48);
@@ -531,7 +594,8 @@ where
         "-an".into(),
         "-vf".into(),
         format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},{color_filter}"
+            "{},fps={fps},{color_filter}",
+            config.scaling_mode.scale_filter(w, h)
         ),
     ]);
     if has_libopenjpeg {
@@ -567,6 +631,13 @@ where
         p.finished = false;
         on_progress(p);
     }) {
+        let _ = std::fs::remove_file(&video_mxf);
+        return Err(err);
+    }
+    if config.keep_jp2_frames
+        && let Err(err) =
+            extract_jp2_frames(ffmpeg_path, &video_mxf, &jp2_frames.path, eff_dur, &cancel)
+    {
         let _ = std::fs::remove_file(&video_mxf);
         return Err(err);
     }
@@ -608,6 +679,7 @@ where
         &video_mxf,
         audio_mxf_opt.as_deref(),
     )?;
+    jp2_frames.keep = config.keep_jp2_frames;
 
     on_progress(FfmpegProgress {
         fraction: 1.0,
@@ -663,7 +735,7 @@ where
                 "-pix_fmt".into(),
                 "yuv422p10le".into(),
                 "-b:v".into(),
-                "200M".into(),
+                format!("{}M", config.j2k_bitrate_mbps.max(1)),
             ]);
         }
         ImfProfile::Rdd45ProResHq => {
@@ -686,7 +758,18 @@ where
                 "yuv444p10le".into(),
             ]);
         }
+        ImfProfile::Rdd45ProRes4444Xq => {
+            v_args.extend([
+                "-c:v".into(),
+                "prores_ks".into(),
+                "-profile:v".into(),
+                "5".into(),
+                "-pix_fmt".into(),
+                "yuv444p10le".into(),
+            ]);
+        }
     }
+    v_args.extend(config.video_output_args());
     v_args.extend([
         "-f".into(),
         "mxf".into(),
@@ -957,6 +1040,53 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn failed_dcp_export_removes_stale_jp2_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("Film_DCP");
+        let stale = package.join("jp2");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("frame_000099.j2c"), b"old").unwrap();
+        let cfg = DcpConfig {
+            keep_jp2_frames: true,
+            ..Default::default()
+        };
+        // No FFmpeg here, so the picture encode fails right away.
+        let result = run_dcp_package(
+            &dir.path().join("missing-ffmpeg"),
+            &dir.path().join("in.mov"),
+            &package,
+            &cfg,
+            &TrimPlan::default(),
+            false,
+            Some(1.0),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert!(!stale.exists(), "frames from the earlier export must not stay behind");
+    }
+
+    #[test]
+    fn jp2_frames_stay_only_when_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = Jp2FramesDir::cleared(dir.path());
+        std::fs::create_dir_all(&frames.path).unwrap();
+        let path = frames.path.clone();
+        drop(frames);
+        assert!(!path.exists());
+
+        let mut frames = Jp2FramesDir::cleared(dir.path());
+        std::fs::create_dir_all(&frames.path).unwrap();
+        std::fs::write(frames.path.join("frame_000001.j2c"), b"new").unwrap();
+        frames.keep = true;
+        drop(frames);
+        assert!(path.join("frame_000001.j2c").is_file());
+        // The next export starts from an empty folder.
+        let frames = Jp2FramesDir::cleared(dir.path());
+        assert!(!frames.path.exists());
+    }
+
+    #[test]
     fn exports_image_sequence_reimports_and_builds_dcp_and_imf_packages() {
         let bins = MediaBinaries::discover();
         let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
@@ -1035,6 +1165,8 @@ mod tests {
             fps: 24,
             max_bitrate_mbps: 100,
             content_title: "TestFilm_FTR".to_string(),
+            scaling_mode: amc_core::DcpScalingMode::Fill,
+            keep_jp2_frames: true,
             ..Default::default()
         };
         run_dcp_package(
@@ -1061,12 +1193,19 @@ mod tests {
         let dcp_report = amc_core::validate_dcp_directory(&dcp_dir, true);
         assert!(dcp_report.is_valid(), "{}", dcp_report.to_plain_text());
         assert_eq!(dcp_report.hashes_verified, 3);
+        let jp2_frames = std::fs::read_dir(dcp_dir.join("jp2")).unwrap().count();
+        assert_eq!(jp2_frames, 12, "0.5 s at 24 fps");
+        assert!(dcp_dir.join("jp2/frame_000001.j2c").is_file());
 
         // 3. Build SMPTE IMF RDD 45 ProRes HQ Package
         let imf_dir = dir.path().join("TestFilm_IMF");
         let imf_cfg = ImfConfig {
             profile: ImfProfile::Rdd45ProResHq,
             content_title: "TestFilm_IMF".to_string(),
+            resolution: amc_core::ImfResolution::Hd1080,
+            frame_rate: amc_core::ImfFrameRate::Fps25,
+            color: amc_core::ImfColorEncoding::Rec709,
+            scaling_mode: amc_core::DcpScalingMode::Fill,
             ..Default::default()
         };
         run_imf_package(
@@ -1091,5 +1230,10 @@ mod tests {
         assert!(imf_report.valid, "IMF validation issues: {:?}", imf_report.issues);
         assert_eq!(imf_report.descriptor_count, 2);
         assert_eq!(imf_report.hashes_verified, 3);
+        let imf_probe = crate::probe::probe_file_native(&imf_dir.join("video_imf.mxf")).unwrap();
+        let imf_video = imf_probe.primary_video().unwrap();
+        assert_eq!((imf_video.width, imf_video.height), (Some(1920), Some(1080)));
+        let imf_fps = imf_video.frame_rate.as_ref().map(|f| f.as_f64()).unwrap();
+        assert!((imf_fps - 25.0).abs() < 0.01, "IMF frame rate {imf_fps}");
     }
 }

@@ -1121,8 +1121,12 @@ pub struct AppSettings {
     /// Maximum sampled frames for SSIMULACRA2 quality analysis (5..500).
     #[serde(default = "default_ssimulacra2_max_frames")]
     pub analytics_ssimulacra2_max_frames: usize,
-    /// Selected VMAF model (`default`, `4k`, `phone`).
-    #[serde(default = "default_vmaf_model")]
+    /// Selected VMAF model as a libvmaf version string (see `VmafModel`); legacy
+    /// `default` / `4k` / `phone` keys are migrated on load.
+    #[serde(
+        default = "default_vmaf_model",
+        deserialize_with = "crate::analytics::deserialize_vmaf_model_key"
+    )]
     pub analytics_vmaf_model: String,
     /// Master enable toggle for output filename processing rules.
     #[serde(default = "crate::default_true")]
@@ -1205,6 +1209,21 @@ pub struct AppSettings {
     pub window_x: Option<f32>,
     #[serde(default)]
     pub window_y: Option<f32>,
+    /// Name of the active saved shortcut preset; `None` means the built-in defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_shortcut_preset: Option<String>,
+    /// Display-only waveform enlargement set by the trim timeline's volume line while export
+    /// volume is off, in dB (0…+24; Swift `waveformVisualScale`).
+    #[serde(default)]
+    pub trim_waveform_display_gain_db: f64,
+    /// When merged clips already contain chapters, replace them with chapters at each
+    /// clip boundary instead of keeping them. Off by default; Swift asks each time and
+    /// keeps them when nobody can answer.
+    #[serde(default)]
+    pub replace_existing_stitch_chapters: bool,
+    /// Last period picked in Encode Statistics (Swift `encodeStatisticsPeriod`, default 30 days).
+    #[serde(default = "default_statistics_period")]
+    pub statistics_period: crate::history::StatisticsPeriod,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1257,7 +1276,11 @@ fn default_ssimulacra2_max_frames() -> usize {
 }
 
 fn default_vmaf_model() -> String {
-    "default".to_string()
+    crate::analytics::VmafModel::default().version().to_string()
+}
+
+fn default_statistics_period() -> crate::history::StatisticsPeriod {
+    crate::history::StatisticsPeriod::Days30
 }
 
 fn default_watch_ledger_retention_days() -> u32 {
@@ -1409,6 +1432,10 @@ impl Default for AppSettings {
             window_height: None,
             window_x: None,
             window_y: None,
+            active_shortcut_preset: None,
+            trim_waveform_display_gain_db: 0.0,
+            replace_existing_stitch_chapters: false,
+            statistics_period: default_statistics_period(),
         }
     }
 }
@@ -1534,6 +1561,13 @@ impl AppSettings {
             .preset_options
             .hardware_accel
             .effective_for_current_platform();
+        self.preset_options.migrate_after_load();
+        crate::shortcuts::ShortcutPresetLibrary {
+            current: &mut self.shortcuts,
+            presets: &mut self.shortcut_presets,
+            active: &mut self.active_shortcut_preset,
+        }
+        .adopt_matching_preset();
         if self.whisper_max_line_length < 16 {
             self.whisper_max_line_length = default_whisper_max_line_length();
         }
@@ -1700,6 +1734,7 @@ impl AppSettings {
         self.mcp_enabled = local.mcp_enabled;
         self.mcp_approved_folders = local.mcp_approved_folders.clone();
         self.preset_options.hardware_accel = local.preset_options.hardware_accel;
+        self.preset_options.copy_web_codec_hardware_from(&local.preset_options);
         self.window_width = local.window_width;
         self.window_height = local.window_height;
         self.window_x = local.window_x;

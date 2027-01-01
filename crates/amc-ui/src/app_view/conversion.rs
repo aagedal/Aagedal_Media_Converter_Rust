@@ -238,17 +238,22 @@ impl ConverterAppView {
                     let _ = this.update(cx, |view, cx| {
                         view.watch_ingested_count += count;
                         view.watch_pending_count = pending_len;
-                        let existing_len = view.items.len();
-                        view.enqueue_paths(new_files, cx);
-                        let wait_ids: Vec<QueueItemId> = view
-                            .items
-                            .iter()
-                            .skip(existing_len)
-                            .map(|i| i.id)
-                            .collect();
-                        if auto_convert {
-                            view.schedule_auto_encode_after_probe(wait_ids, None, cx);
-                        }
+                        // P2 card files are added once rewrapped; encode what was added then.
+                        view.enqueue_paths_then(
+                            new_files,
+                            move |view, added, cx| {
+                                // Re-check at add time: a P2 rewrap can take minutes, and a
+                                // cancelled one adds nothing, which must not start the queue.
+                                if auto_convert
+                                    && !added.is_empty()
+                                    && view.settings.watch_folder_enabled
+                                    && view.settings.watch_folder_auto_convert
+                                {
+                                    view.schedule_auto_encode_after_probe(added, None, cx);
+                                }
+                            },
+                            cx,
+                        );
                         cx.notify();
                     });
                 } else if pending_changed {
@@ -263,6 +268,35 @@ impl ConverterAppView {
     }
 
     pub(super) fn open_watch_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        self.pick_watch_folder(false, cx);
+    }
+
+    /// Swift Watch Mode toggle (toolbar eye, ⌥W): turns watch mode on or off in one step.
+    /// With no usable watch folder it asks for one first, then starts watching.
+    pub(super) fn toggle_watch_mode_or_pick_folder(&mut self, cx: &mut Context<Self>) {
+        let has_folder = self
+            .settings
+            .watch_folder_path
+            .as_ref()
+            .is_some_and(|dir| dir.is_dir());
+        if self.settings.watch_folder_enabled || has_folder {
+            let was_enabled = self.settings.watch_folder_enabled;
+            self.toggle_watch_folder(cx);
+            if self.settings.watch_folder_enabled != was_enabled {
+                self.status_notice = Some(match &self.settings.watch_folder_path {
+                    Some(dir) if self.settings.watch_folder_enabled => {
+                        format!("Watching {}", dir.display())
+                    }
+                    _ => "Watch Mode off".to_string(),
+                });
+                cx.notify();
+            }
+        } else {
+            self.pick_watch_folder(true, cx);
+        }
+    }
+
+    fn pick_watch_folder(&mut self, enable_after: bool, cx: &mut Context<Self>) {
         let current = self.settings.watch_folder_path.clone();
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -280,6 +314,13 @@ impl ConverterAppView {
 
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
+                    if enable_after {
+                        // `toggle_watch_folder` seeds the scanner, saves and starts watching.
+                        view.settings.watch_folder_path = Some(dir);
+                        view.settings.watch_folder_enabled = false;
+                        view.toggle_watch_folder(cx);
+                        return;
+                    }
                     if let Ok(mut guard) = view.watch_scanner.lock() {
                         let opts = WatchPollOptions {
                             include_subfolders: view.settings.watch_folder_include_subfolders,
@@ -340,7 +381,16 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    /// Moves expired app-created outputs to Trash. A request while a pass is already
+    /// running (timer, "Clean Old Outputs Now", Retry) is dropped, like Swift's
+    /// `performCleanupIfNeeded`; the running pass reports to Settings when it ends.
     pub(super) fn run_output_folder_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.output_cleanup_running {
+            return;
+        }
+        self.output_cleanup_running = true;
+        self.settings_view
+            .update(cx, |sv, cx| sv.begin_output_cleanup(cx));
         let output_dir = self.settings.output_dir.clone();
         let days = self.settings.output_cleanup_days;
         let mut protected = std::collections::HashSet::new();
@@ -367,6 +417,12 @@ impl ConverterAppView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                view.output_cleanup_running = false;
+                let cleanup_error = report.errors.first().map(|first| {
+                    format!("Cleanup finished with {} error(s): {first}", report.errors.len())
+                });
+                view.settings_view
+                    .update(cx, |sv, cx| sv.finish_output_cleanup(cleanup_error, cx));
                 if !report.errors.is_empty() {
                     view.status_notice = Some(format!(
                         "Output cleanup finished with {} error(s): {}",
@@ -393,13 +449,29 @@ impl ConverterAppView {
         .detach();
     }
 
+    /// Per-row "Cancel analytics" (Swift `cancelAnalyticsButton`): stops the running
+    /// post-conversion analytics for `item_id`.
+    pub(super) fn cancel_item_analytics(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        if let Some(flag) = self.item_analytics_cancel_flags.remove(&item_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(item) = self.find_item_mut(item_id)
+            && matches!(item.analytics_status, FollowUpStatus::Running(_))
+        {
+            item.analytics_status = FollowUpStatus::Running("Cancelling...".into());
+            cx.notify();
+        }
+    }
+
     /// Runs configured post-conversion quality analytics (`PSNR`/`XPSNR`/`SSIM`/`VMAF`/`SSIMULACRA2`)
     /// comparing `source_path` against `output_path` and optionally writes an HTML sidecar report.
+    /// `source_range` is the encode's trim, so the source is compared from the matching frame.
     pub(super) fn spawn_post_conversion_analytics(
         &mut self,
         item_id: QueueItemId,
         source_path: PathBuf,
         output_path: PathBuf,
+        source_range: Option<amc_core::QualitySourceRange>,
         cx: &mut Context<Self>,
     ) {
         let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
@@ -415,8 +487,8 @@ impl ConverterAppView {
             self.settings.analytics_ssimulacra2_max_frames.clamp(1, 240),
         );
         selection.compare_at_source_res = self.settings.analytics_comparison_use_source_res;
-        selection.vmaf_model = (!self.settings.analytics_vmaf_model.trim().is_empty())
-            .then(|| self.settings.analytics_vmaf_model.clone());
+        selection.vmaf_model = amc_core::VmafModel::from_key(&self.settings.analytics_vmaf_model);
+        selection.source_range = source_range;
         let export_report = post.auto_analytics_export_report;
         let export_format = post.auto_analytics_export_format;
 
@@ -426,10 +498,12 @@ impl ConverterAppView {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_followups += 1;
         self.followup_cancel_flags.push(cancel.clone());
+        self.item_analytics_cancel_flags.insert(item_id, cancel.clone());
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_cancel = cancel.clone();
+        let measured_output = output_path.clone();
         std::thread::spawn(move || {
             let res = measure_video_quality_with_selection(
                 &ffmpeg,
@@ -487,7 +561,7 @@ impl ConverterAppView {
                     } else {
                         parts.join(" · ")
                     };
-                    Ok(summary)
+                    Ok((summary, metrics))
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -502,11 +576,24 @@ impl ConverterAppView {
                 match rx.try_recv() {
                     Ok(outcome) => {
                         let _ = this.update(cx, |view, cx| {
+                            let mut keep = None;
                             if let Some(item) = view.find_item_mut(item_id) {
                                 item.analytics_status = match outcome {
-                                    Ok(summary) => FollowUpStatus::Done(summary),
+                                    Ok((summary, metrics)) => {
+                                        // Keep the metrics on the item for the Analytics page.
+                                        item.analytics_quality =
+                                            Some((measured_output.clone(), metrics.clone()));
+                                        keep = Some((item.output_path.clone(), metrics));
+                                        FollowUpStatus::Done(summary)
+                                    }
                                     Err(err) => FollowUpStatus::Failed(err),
                                 };
+                            }
+                            if let Some((item_output, metrics)) = keep {
+                                let measured = measured_output.clone();
+                                view.analytics_view.update(cx, |av, cx| {
+                                    av.receive_auto_quality(item_id, item_output, measured, metrics, cx);
+                                });
                             }
                             view.finish_followup_task(&cancel, cx);
                         });
@@ -1053,8 +1140,61 @@ impl ConverterAppView {
         self.start_conversion_for(ConversionTarget::SingleItem(item_id), cx);
     }
 
+    /// Group encode button / context menu (user-initiated, so output folders are checked).
     pub(super) fn start_single_group_conversion(&mut self, group_id: EncodingGroupId, cx: &mut Context<Self>) {
-        self.start_conversion_for(ConversionTarget::SingleGroup(group_id), cx);
+        self.start_conversion_interactive(ConversionTarget::SingleGroup(group_id), cx);
+    }
+
+    fn target_has_waiting_work(&self, target: ConversionTarget) -> bool {
+        match target {
+            ConversionTarget::All => {
+                QueueState::has_waiting(&self.items)
+                    || self.groups.iter().any(|g| g.has_waiting_work())
+            }
+            ConversionTarget::SingleItem(id) => self
+                .find_item(id)
+                .is_some_and(|i| i.status == ConversionStatus::Waiting),
+            ConversionTarget::SingleGroup(gid) => self
+                .groups
+                .iter()
+                .find(|g| g.id == gid)
+                .is_some_and(|g| g.has_waiting_work()),
+        }
+    }
+
+    /// User-initiated start (toolbar, Ctrl/Cmd+Enter, row and group encode buttons), like
+    /// Swift `startConversionWithValidation`: checks that every output folder can be written
+    /// first, and asks for another folder when the global output folder can't be. Automatic
+    /// starts (watch folder, downloads) call `start_conversion_for` directly, as in Swift.
+    pub(super) fn start_conversion_interactive(
+        &mut self,
+        target: ConversionTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_converting || !self.target_has_waiting_work(target) {
+            return;
+        }
+        if let Some(bad_dir) = self
+            .output_dirs_for_target(target)
+            .into_iter()
+            .find(|dir| !output_dir_is_writable(dir))
+        {
+            if !self.settings.output_destination.save_next_to_original
+                && bad_dir == self.settings.output_dir
+            {
+                self.status_notice = Some(format!(
+                    "Can't write to the output folder {}. Choose another folder.",
+                    bad_dir.display()
+                ));
+                self.pick_output_folder_and_start_target(target, cx);
+            } else {
+                self.status_notice =
+                    Some(format!("Can't write to the output folder {}.", bad_dir.display()));
+            }
+            cx.notify();
+            return;
+        }
+        self.start_conversion_for(target, cx);
     }
 
     pub(super) fn start_conversion_for(&mut self, target: ConversionTarget, cx: &mut Context<Self>) {
@@ -1069,23 +1209,19 @@ impl ConverterAppView {
         };
         let bmxtranswrap_path = self.binaries.bmxtranswrap.clone();
         let avmenc_path = self.binaries.avmenc.clone();
-        let has_waiting_work = match target {
-            ConversionTarget::All => {
-                QueueState::has_waiting(&self.items)
-                    || self.groups.iter().any(|g| g.has_waiting_work())
-            }
-            ConversionTarget::SingleItem(id) => self
-                .find_item(id)
-                .is_some_and(|i| i.status == ConversionStatus::Waiting),
-            ConversionTarget::SingleGroup(gid) => self
-                .groups
-                .iter()
-                .find(|g| g.id == gid)
-                .is_some_and(|g| g.has_waiting_work()),
-        };
-        if !has_waiting_work {
+        if !self.target_has_waiting_work(target) {
             return;
         }
+        // Merge Clips toggle: Swift merges the ungrouped waiting clips on a
+        // whole-queue start only; single-item encodes never merge.
+        let merge_clip_ids = if target == ConversionTarget::All {
+            match self.prepare_merge_clips_for_start(cx) {
+                Ok(ids) => ids,
+                Err(()) => return,
+            }
+        } else {
+            None
+        };
 
         // Preflight dependency & adjustment compatibility check for targeted waiting items & groups
         for item in self.items.iter().filter(|i| {
@@ -1161,6 +1297,21 @@ impl ConverterAppView {
                 }
             }
         }
+        if let Some(ids) = merge_clip_ids {
+            // Merged clips use the queue preset, whatever their own override.
+            if let Err(reason) = check_conversion_preflight(
+                self.selected_preset,
+                &self.settings.preset_options,
+                &self.binaries,
+            ) {
+                self.status_notice = Some(format!("Preflight check failed: {reason}"));
+                cx.notify();
+                return;
+            }
+            self.bundle_merge_clips(&ids, cx);
+        }
+        // Swift turns the toggle off whenever a conversion runs.
+        self.merge_clips_enabled = false;
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel_flag.clone());
@@ -1168,6 +1319,9 @@ impl ConverterAppView {
         self.pending_auto_clear_done = false;
         self.pending_quit_after_followups = false;
         self.is_converting = true;
+        // The preset is locked while encoding (Swift `.disabled(isConverting)`).
+        self.show_preset_drawer = false;
+        self.show_preset_quick_select = false;
         self.batch_started_at = Some(std::time::Instant::now());
         self.batch_start_progress =
             QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0;
@@ -1327,6 +1481,7 @@ impl ConverterAppView {
                                 .settings
                                 .ignore_stitch_timecode_trim_offset,
                             markers: grp_markers.clone(),
+                            replace_existing_chapters: view.settings.replace_existing_stitch_chapters,
                         })
                         .unwrap_or_default();
                     let worker = cx.background_executor().spawn(async move {
@@ -1343,9 +1498,9 @@ impl ConverterAppView {
                                     let _ = tx.send(prog);
                                 },
                             )
-                            .map(|_| ())
+                            .map(|_| None)
                         } else {
-                            run_merge_with_options(
+                            run_merge_reporting(
                                 &ffmpeg_for_worker,
                                 bmx_for_worker.as_deref(),
                                 &plan,
@@ -1390,7 +1545,7 @@ impl ConverterAppView {
                     drop(poll_task);
                     let concat_elapsed = concat_started.elapsed().as_secs_f64();
                     match &result {
-                        Ok(()) => {
+                        Ok(_) => {
                             run_done += 1;
                             if let Some(parent) = out_path.parent() {
                                 last_completed_output_dir = Some(parent.to_path_buf());
@@ -1407,12 +1562,14 @@ impl ConverterAppView {
                     let _ = this.update(cx, |view, cx| {
                         let mut finished_out = None;
                         let (outcome, err_msg) = match result {
-                            Ok(()) => {
+                            Ok(merge_notice) => {
                                 if let Some(g) = view.groups.iter_mut().find(|g| g.id == gid) {
                                     g.status = ConversionStatus::Done;
                                     g.progress = 1.0;
                                     g.eta_label = None;
                                     g.output_path = Some(out_path.clone());
+                                    // Shown on the row like Swift's merge notice (C12).
+                                    g.error_message = merge_notice;
                                 }
                                 if out_path.is_file() {
                                     if let Ok(mut guard) = view.watch_scanner.lock() {
@@ -1483,6 +1640,7 @@ impl ConverterAppView {
                                     .and_then(|i| i.metadata.as_ref())
                                     .map(EncodeSourceFacts::from_metadata),
                                 recipe: None,
+                                group_name: view.groups.iter().find(|g| g.id == gid).map(|g| g.name.clone()),
                             });
                             if view.settings.history_retention_days > 0 {
                                 view.encode_history.prune_by_retention_days(
@@ -1520,6 +1678,7 @@ impl ConverterAppView {
                                         anchor_id,
                                         first_src.clone(),
                                         path.clone(),
+                                        None,
                                         cx,
                                     );
                                 }
@@ -1631,6 +1790,11 @@ impl ConverterAppView {
                             None
                         };
                         let filename_processing = view.settings.effective_filename_processing();
+                        let history_group_name = view
+                            .groups
+                            .iter()
+                            .find(|g| g.items.iter().any(|i| i.id == next_id))
+                            .map(|g| g.name.clone());
                         let item = view.find_item_mut(next_id)?;
                         if item.custom_counter_value.is_none() {
                             item.custom_counter_value = counter;
@@ -1753,6 +1917,7 @@ impl ConverterAppView {
                                 session_id: Some(view.app_session_id),
                                 source_facts: pending_facts,
                                 recipe: pending_recipe,
+                                group_name: history_group_name,
                             };
                             view.encode_history.begin_encode(pending_hist_entry);
                             let _ = view.encode_history.save();
@@ -2141,6 +2306,11 @@ impl ConverterAppView {
                                     .and_then(|i| i.metadata.as_ref())
                                     .map(EncodeSourceFacts::from_metadata),
                                 recipe: view.find_item(item_id).map(SavedQueueItem::from_queue_item),
+                                group_name: view
+                                    .groups
+                                    .iter()
+                                    .find(|g| g.items.iter().any(|i| i.id == item_id))
+                                    .map(|g| g.name.clone()),
                             },
                         );
                         if view.settings.history_retention_days > 0 {
@@ -2223,10 +2393,14 @@ impl ConverterAppView {
                             }
                         }
                         if eff_auto_analytics {
+                            let source_range = view.find_item(item_id).and_then(|i| {
+                                amc_core::QualitySourceRange::from_trim(i.trim.start, i.trim.end)
+                            });
                             view.spawn_post_conversion_analytics(
                                 item_id,
                                 source_path.clone(),
                                 out_path.clone(),
+                                source_range,
                                 cx,
                             );
                         }
@@ -2329,6 +2503,15 @@ impl ConverterAppView {
         .detach();
     }
 
+    /// Shows the batch progress on the launcher icon, or hides it when nothing is encoding.
+    /// `LauncherProgress` skips updates that don't change the whole percent.
+    pub(super) fn sync_launcher_progress(&mut self) {
+        let progress = self
+            .is_converting
+            .then(|| QueueState::overall_progress_with_groups(&self.items, &self.groups));
+        self.launcher_progress.set(progress);
+    }
+
     pub(crate) fn cancel_conversion(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
@@ -2364,6 +2547,27 @@ impl ConverterAppView {
         }
     }
 
+    /// Encodes running right now (Swift `EncodeHistoryStore.runningItemCount`): converting
+    /// clips, converting merged groups and an active Scene Optimizer job. At least 1 while busy.
+    pub(super) fn running_encode_count(&self, cx: &App) -> usize {
+        let converting = |i: &QueueItem| i.status == ConversionStatus::Converting;
+        let clips = self.items.iter().filter(|i| converting(i)).count();
+        let groups: usize = self
+            .groups
+            .iter()
+            .map(|g| {
+                if g.concat_enabled {
+                    usize::from(g.status == ConversionStatus::Converting)
+                } else {
+                    g.items.iter().filter(|i| converting(i)).count()
+                }
+            })
+            .sum();
+        let scene = usize::from(self.scene_encode_view.read(cx).is_running());
+        let total = clips + groups + scene;
+        if total == 0 && self.is_converting { 1 } else { total }
+    }
+
     pub(super) fn reset_all_items_with_policy(&mut self, clear_edits: bool, cx: &mut Context<Self>) {
         for item in &mut self.items {
             if item.status.is_terminal() {
@@ -2394,6 +2598,54 @@ impl ConverterAppView {
     }
 
     pub(super) fn pick_output_folder_and_start_conversion(&mut self, cx: &mut Context<Self>) {
+        self.pick_output_folder_and_start_target(ConversionTarget::All, cx);
+    }
+
+    /// Output folders the waiting clips of `target` will be written to: the global output
+    /// folder, or each clip's own folder with "Save Next to Original".
+    fn output_dirs_for_target(&self, target: ConversionTarget) -> Vec<PathBuf> {
+        if !self.settings.output_destination.save_next_to_original {
+            return vec![self.settings.output_dir.clone()];
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut push = |dir: PathBuf| {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        };
+        for item in self.items.iter().filter(|i| {
+            i.status == ConversionStatus::Waiting
+                && match target {
+                    ConversionTarget::All => true,
+                    ConversionTarget::SingleItem(id) => i.id == id,
+                    ConversionTarget::SingleGroup(_) => false,
+                }
+        }) {
+            let preset = item.effective_preset(self.selected_preset);
+            push(self.settings.resolved_output_dir_for(&item.source_path, preset));
+        }
+        for grp in self.groups.iter().filter(|g| {
+            g.has_waiting_work()
+                && match target {
+                    ConversionTarget::All => true,
+                    ConversionTarget::SingleGroup(gid) => g.id == gid,
+                    ConversionTarget::SingleItem(id) => g.items.iter().any(|i| i.id == id),
+                }
+        }) {
+            let grp_preset = grp.effective_preset(self.selected_preset);
+            for item in &grp.items {
+                let preset = item.effective_preset(grp_preset);
+                push(self.settings.resolved_output_dir_for(&item.source_path, preset));
+            }
+        }
+        dirs
+    }
+
+    fn pick_output_folder_and_start_target(
+        &mut self,
+        target: ConversionTarget,
+        cx: &mut Context<Self>,
+    ) {
         let current = self.settings.output_dir.clone();
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -2407,11 +2659,18 @@ impl ConverterAppView {
                 .await;
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
+                    if !output_dir_is_writable(&dir) {
+                        // Swift gives up quietly if the new folder isn't writable either.
+                        view.status_notice =
+                            Some(format!("Can't write to the output folder {}.", dir.display()));
+                        cx.notify();
+                        return;
+                    }
                     view.settings.output_dir = dir;
                     view.persisted_output_dir_before_cli = None;
                     view.save_settings_safely();
                     view.sync_all_child_views(cx);
-                    view.start_conversion(cx);
+                    view.start_conversion_for(target, cx);
                     cx.notify();
                 });
             }
@@ -2419,4 +2678,24 @@ impl ConverterAppView {
         .detach();
     }
 
+}
+
+/// Swift `isOutputFolderWritable`: creates `dir` if it's missing, then checks that a file
+/// can be created in it (a probe file is more reliable than permission bits on Linux).
+pub(super) fn output_dir_is_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() || !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".amc-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(err) => err.kind() == std::io::ErrorKind::AlreadyExists,
+    }
 }

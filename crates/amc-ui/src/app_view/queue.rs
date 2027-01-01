@@ -93,15 +93,16 @@ impl ConverterAppView {
         group.items.iter().any(|i| self.item_matches_queue_search(i))
     }
 
+    /// Clips in the order the queue shows them: expanded groups' clips first
+    /// (groups render above single clips), then the single clips. Arrow keys,
+    /// Shift-click ranges and Select All follow this order.
     pub(super) fn visible_queue_item_ids(&self) -> Vec<QueueItemId> {
-        let mut out: Vec<QueueItemId> = self
-            .items
-            .iter()
-            .filter(|i| self.queue_filter.matches(i.status) && self.item_matches_queue_search(i))
-            .map(|i| i.id)
-            .collect();
+        let mut out: Vec<QueueItemId> = Vec::new();
         for g in &self.groups {
-            if g.is_expanded && self.group_matches_queue_search(g) {
+            if g.is_expanded
+                && self.queue_filter.matches(g.effective_status())
+                && self.group_matches_queue_search(g)
+            {
                 for child in &g.items {
                     if self.queue_filter.matches(child.status)
                         && self.item_matches_queue_search(child)
@@ -111,6 +112,14 @@ impl ConverterAppView {
                 }
             }
         }
+        out.extend(
+            self.items
+                .iter()
+                .filter(|i| {
+                    self.queue_filter.matches(i.status) && self.item_matches_queue_search(i)
+                })
+                .map(|i| i.id),
+        );
         out
     }
 
@@ -434,8 +443,185 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    /// Swift `RandomTips.randomTip(excluding:)` (⌃R): shows a different, random tip.
+    pub(super) fn show_random_tip(&mut self, cx: &mut Context<Self>) {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let seed = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        self.tip_index = random_tip_index(self.tip_index, WORKFLOW_TIPS.len(), seed);
+        cx.notify();
+    }
+
+    /// Swift `handleMetadataShortcut` / "Show Metadata": several selected clips
+    /// open the comparison, one opens its metadata, none opens the empty viewer.
+    pub(super) fn open_metadata_for_selection(&mut self, cx: &mut Context<Self>) {
+        self.close_active_sheet_if_open(cx);
+        let all_meta_items: Vec<QueueItem> = self
+            .items
+            .iter()
+            .chain(self.groups.iter().flat_map(|g| g.items.iter()))
+            .cloned()
+            .collect();
+        let selected = self.selected_queue_item_ids();
+        let ordered: Vec<QueueItemId> = all_meta_items
+            .iter()
+            .map(|i| i.id)
+            .filter(|id| selected.contains(id))
+            .collect();
+        if ordered.is_empty() {
+            self.metadata_view.open = true;
+        } else {
+            self.metadata_view.open_for_selection(&ordered, &all_meta_items);
+        }
+        self.active_page = ActivePage::Metadata;
+        cx.notify();
+    }
+
+    /// Opens (or leaves) the Capture page, like the toolbar capture button (Swift ⌘⇧C).
+    pub(super) fn open_capture_page(&mut self, cx: &mut Context<Self>) {
+        self.show_tools_menu = false;
+        if self.active_page == ActivePage::Capture {
+            self.active_page = ActivePage::Queue;
+        } else {
+            self.close_active_sheet_if_open(cx);
+            let bins = self.binaries.clone();
+            let cap_cfg = self.settings.capture.clone();
+            self.capture_view.update(cx, |cv, cx| {
+                cv.sync_config(bins, cap_cfg, cx);
+                cv.refresh_devices(cx);
+            });
+            self.active_page = ActivePage::Capture;
+        }
+        cx.notify();
+    }
+
+    /// Clips the queue keyboard commands act on (Swift `selection`): the multi-selection
+    /// when two or more clips are selected (as the batch bar shows), otherwise the primary
+    /// selected clip, if any.
+    pub(super) fn selected_queue_item_ids(&self) -> Vec<QueueItemId> {
+        if self.selected_item_ids.len() >= 2 {
+            self.selected_item_ids.iter().copied().collect()
+        } else {
+            self.selected_item_id.into_iter().collect()
+        }
+    }
+
+    /// Swift queue drag: dragging a clip that is part of a multi-selection
+    /// carries the whole selection, in queue order (groups first, as shown).
+    pub(super) fn dragged_queue_item_ids(&self, dragged: QueueItemId) -> Vec<QueueItemId> {
+        let selection = self.selected_queue_item_ids();
+        if selection.len() < 2 || !selection.contains(&dragged) {
+            return vec![dragged];
+        }
+        self.groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(|i| i.id))
+            .chain(self.items.iter().map(|i| i.id))
+            .filter(|id| selection.contains(id))
+            .collect()
+    }
+
+    /// Swift drop on a group header: moves the dragged clips (and the rest of
+    /// the selection) into the group and clears their own presets, since
+    /// grouped clips follow the group's preset.
+    pub(super) fn drop_queue_items_into_group(
+        &mut self,
+        gid: EncodingGroupId,
+        dragged: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .groups
+            .iter()
+            .any(|g| g.id == gid && g.effective_status() != ConversionStatus::Converting)
+        {
+            return;
+        }
+        let ids = self.dragged_queue_item_ids(dragged);
+        let snapshot = (self.items.clone(), self.groups.clone());
+        let mut moved =
+            take_dragged_queue_items(&mut self.items, &mut self.groups, &ids, Some(gid));
+        if moved.is_empty() {
+            return;
+        }
+        if !self.is_converting {
+            self.push_queue_undo_state(snapshot);
+        }
+        for item in &mut moved {
+            item.preset_override = None;
+        }
+        let moved_ids: Vec<QueueItemId> = moved.iter().map(|i| i.id).collect();
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+            g.items.extend(moved);
+            if g.sequential_naming_enabled {
+                g.normalize_sequential_naming();
+            }
+        }
+        self.selected_item_ids.retain(|id| !moved_ids.contains(id));
+        if self.selected_item_id.is_some_and(|id| moved_ids.contains(&id)) {
+            self.selected_item_id = None;
+            self.clear_inspector_inputs(window, cx);
+        }
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift drop between rows: moves the dragged clips (and the rest of the
+    /// selection) next to `target`. Clips dragged out of a group become
+    /// ungrouped. `target` of `None` means the end of the queue.
+    pub(super) fn drop_queue_items_on_item(
+        &mut self,
+        dragged: QueueItemId,
+        target: Option<QueueItemId>,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.dragged_queue_item_ids(dragged);
+        if target.is_some_and(|t| ids.contains(&t)) {
+            return;
+        }
+        let target_pos = match target {
+            Some(t) => match self.items.iter().position(|i| i.id == t) {
+                Some(pos) => Some(pos),
+                None => return,
+            },
+            None => None,
+        };
+        // Like the single-card reorder: a block coming from above the target
+        // lands after it, anything else lands before it.
+        let first_from = ids
+            .iter()
+            .filter_map(|id| self.items.iter().position(|i| i.id == *id))
+            .min();
+        let after = matches!((first_from, target_pos), (Some(f), Some(t)) if f < t);
+        let moves_out_of_groups = ids
+            .iter()
+            .any(|id| !self.items.iter().any(|i| i.id == *id));
+        let snapshot = (self.items.clone(), self.groups.clone());
+        let moved = take_dragged_queue_items(&mut self.items, &mut self.groups, &ids, None);
+        if moved.is_empty() {
+            return;
+        }
+        if moves_out_of_groups && !self.is_converting {
+            self.push_queue_undo_state(snapshot);
+        }
+        let insert_at = match target.and_then(|t| self.items.iter().position(|i| i.id == t)) {
+            Some(pos) if after => pos + 1,
+            Some(pos) => pos,
+            None => self.items.len(),
+        };
+        self.items.splice(insert_at..insert_at, moved);
+        self.persist_last_session();
+        cx.notify();
+    }
+
     pub(super) fn batch_toggle_mute_selected(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<QueueItemId> = self.selected_item_ids.iter().copied().collect();
+        let ids = self.selected_queue_item_ids();
+        if ids.len() == 1 {
+            self.toggle_mute_for_item(ids[0], cx);
+            return;
+        }
         if ids.is_empty() {
             return;
         }
@@ -463,6 +649,7 @@ impl ConverterAppView {
             if next_muted { "Muted" } else { "Unmuted" },
             ids.len()
         ));
+        self.persist_last_session();
         cx.notify();
     }
 
@@ -490,11 +677,13 @@ impl ConverterAppView {
 
     pub(super) fn batch_reset_selected(&mut self, cx: &mut Context<Self>) {
         let clear_edits = self.settings.reset_clears_edits;
-        let ids: Vec<QueueItemId> = self.selected_item_ids.iter().copied().collect();
+        let ids = self.selected_queue_item_ids();
         let mut reset_count = 0usize;
         for id in ids {
+            // Swift `handleFileReset` leaves waiting and converting clips alone, so the
+            // clear-edits policy never wipes the trim/crop of a clip that hasn't run yet.
             if let Some(item) = self.find_item_mut(id)
-                && item.status != ConversionStatus::Converting
+                && item.status.is_terminal()
             {
                 Self::reset_item_with_policy(item, clear_edits);
                 reset_count += 1;
@@ -502,8 +691,139 @@ impl ConverterAppView {
         }
         if reset_count > 0 {
             self.status_notice = Some(format!("Reset {reset_count} selected clip(s)."));
+            self.persist_last_session();
             cx.notify();
         }
+    }
+
+    /// Swift `handleToggleUploadShortcut` (⌘U): flips upload on the selected clips; turning
+    /// it off also clears source-file upload. Does nothing until upload is configured.
+    pub(super) fn toggle_upload_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_queue_item_ids();
+        if ids.is_empty() || !self.upload_configured_or_notice(cx) {
+            return;
+        }
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                item.auto_upload = !item.auto_upload;
+                if !item.auto_upload {
+                    item.upload_source_file = false;
+                }
+            }
+        }
+        self.notice_for_selection_toggle("Upload", &ids, |i| i.auto_upload);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift `handleToggleSourceUploadShortcut` (⌘⌥U): flips source-file upload on the
+    /// selected clips; turning it on also turns upload on.
+    pub(super) fn toggle_source_upload_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_queue_item_ids();
+        if ids.is_empty() || !self.upload_configured_or_notice(cx) {
+            return;
+        }
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                item.upload_source_file = !item.upload_source_file;
+                if item.upload_source_file {
+                    item.auto_upload = true;
+                }
+            }
+        }
+        self.notice_for_selection_toggle("Source file upload", &ids, |i| i.upload_source_file);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift `handleToggleSubtitlesShortcut` (⌘⌥T): flips post-encode transcription.
+    pub(super) fn toggle_transcription_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_queue_item_ids();
+        if ids.is_empty() {
+            return;
+        }
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                item.auto_transcribe = !item.auto_transcribe;
+            }
+        }
+        self.notice_for_selection_toggle("Transcription", &ids, |i| i.auto_transcribe);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Swift `handleToggleAutoEncodeShortcut` (⌘E): flips auto-encode-after-download on the
+    /// selected clips that are still downloading or scheduled.
+    pub(super) fn toggle_auto_encode_selected(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(QueueItemId, uuid::Uuid)> = self
+            .selected_queue_item_ids()
+            .into_iter()
+            .filter_map(|id| self.find_item(id))
+            .filter(|i| i.is_downloading())
+            .filter_map(|i| i.download.as_ref().map(|d| (i.id, d.job_id)))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut states = Vec::new();
+        for (item_id, job_id) in targets {
+            if let Some(on) = self
+                .download_view
+                .update(cx, |dv, cx| dv.toggle_job_auto_encode(job_id, cx))
+            {
+                // The row's button and tooltip read the queue item, as after a click on it.
+                if let Some(d) = self.find_item_mut(item_id).and_then(|i| i.download.as_mut()) {
+                    d.auto_encode = on;
+                }
+                states.push(on);
+            }
+        }
+        if let Some(&first) = states.first() {
+            self.persist_last_session();
+            self.status_notice = Some(if states.len() == 1 {
+                format!("Auto-encode {} for this download.", if first { "on" } else { "off" })
+            } else {
+                format!("Toggled auto-encode for {} downloads.", states.len())
+            });
+            cx.notify();
+        }
+    }
+
+    /// Swift `onDeselectAll` (⌥D): clears the queue selection.
+    pub(super) fn deselect_all_queue_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_item_ids.clear();
+        self.selected_item_id = None;
+        self.selected_group_id = None;
+        self.inline_comment_item_id = None;
+        self.clear_inspector_inputs(window, cx);
+        cx.notify();
+    }
+
+    fn upload_configured_or_notice(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.rclone.is_ready() && self.binaries.rclone.is_some() {
+            return true;
+        }
+        self.status_notice =
+            Some("Upload isn't configured. Set it up in Settings › Upload.".to_string());
+        cx.notify();
+        false
+    }
+
+    fn notice_for_selection_toggle(
+        &mut self,
+        what: &str,
+        ids: &[QueueItemId],
+        flag: impl Fn(&QueueItem) -> bool,
+    ) {
+        let on = ids
+            .iter()
+            .filter(|id| self.find_item(**id).is_some_and(&flag))
+            .count();
+        self.status_notice = Some(if ids.len() == 1 {
+            format!("{what} {}.", if on == 1 { "on" } else { "off" })
+        } else {
+            format!("{what} on for {on} of {} selected clips.", ids.len())
+        });
     }
 
     pub fn enqueue_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -519,9 +839,20 @@ impl ConverterAppView {
         opts: crate::CliLaunchOptions,
         cx: &mut Context<Self>,
     ) {
-        if let Some(preset) = opts.preset_override {
-            self.select_preset(preset, cx);
-        }
+        let had_new_files = !opts.initial_files.is_empty();
+        let preset_for_new_items = match forwarded_preset_target(
+            opts.preset_override,
+            self.selected_preset,
+            self.is_converting,
+            had_new_files,
+        ) {
+            ForwardedPreset::Queue(preset) => {
+                self.select_preset(preset, cx);
+                None
+            }
+            ForwardedPreset::NewItems(preset) => Some(preset),
+            ForwardedPreset::Unchanged => None,
+        };
         let mut settings_changed = false;
         if let Some(out_dir) = opts.output_dir_override {
             if self.persisted_output_dir_before_cli.is_none() {
@@ -543,40 +874,7 @@ impl ConverterAppView {
         if opts.quit_on_complete {
             self.quit_on_complete = true;
         }
-        let had_new_files = !opts.initial_files.is_empty();
-        if had_new_files {
-            self.enqueue_paths(opts.initial_files, cx);
-        }
-        if opts.auto_start {
-            if self.is_converting {
-                self.pending_auto_encode_all = true;
-            } else if !self.items.is_empty() {
-                if had_new_files {
-                    // Allow async ffprobe tasks on newly enqueued files to complete before encoding.
-                    cx.spawn(async move |this, cx| {
-                        for _ in 0..25 {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(60))
-                                .await;
-                            let ready = this
-                                .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
-                                .unwrap_or(true);
-                            if ready {
-                                break;
-                            }
-                        }
-                        let _ = this.update(cx, |v, cx| {
-                            if !v.is_converting && !v.items.is_empty() {
-                                v.start_conversion(cx);
-                            }
-                        });
-                    })
-                    .detach();
-                } else {
-                    self.start_conversion(cx);
-                }
-            }
-        }
+        self.enqueue_cli_files(opts.initial_files, opts.auto_start, preset_for_new_items, cx);
         cx.activate(true);
         cx.notify();
     }
@@ -631,8 +929,12 @@ impl ConverterAppView {
     }
 
     pub(super) fn push_queue_undo_snapshot(&mut self) {
-        self.queue_undo_stack
-            .push((self.items.clone(), self.groups.clone()));
+        self.push_queue_undo_state((self.items.clone(), self.groups.clone()));
+    }
+
+    /// Records a queue state taken earlier (e.g. before a drag moved clips).
+    fn push_queue_undo_state(&mut self, state: (Vec<QueueItem>, Vec<EncodingGroup>)) {
+        self.queue_undo_stack.push(state);
         if self.queue_undo_stack.len() > 20 {
             self.queue_undo_stack.remove(0);
         }
@@ -861,6 +1163,79 @@ impl ConverterAppView {
             }
         })
         .detach();
+    }
+
+    /// Removes the selected clips (or asks before deleting the selected group). Returns
+    /// whether anything was handled (Swift `removeSelected`, ⌫ / ⌘⌫).
+    pub(super) fn remove_selected_from_queue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.selected_item_ids.len() > 1 {
+            self.batch_remove_selected(window, cx);
+            return true;
+        } else if let Some(gid) = self.selected_group_id {
+            self.confirm_action = Some(ConfirmAction::DeleteGroup(gid));
+            cx.notify();
+            return true;
+        } else if let Some(sel_id) = self.selected_item_id {
+            if let Some(pos) = self.items.iter().position(|i| i.id == sel_id)
+                && self.items[pos].status != ConversionStatus::Converting
+            {
+                self.push_queue_undo_snapshot();
+                let removed = self.items.remove(pos);
+                if let Some(dl) = removed.download {
+                    self.download_view
+                        .update(cx, |dv, cx| dv.cancel_job_or_scheduled(dl.job_id, cx));
+                }
+                self.thumbnails.remove(&sel_id);
+                self.selected_item_ids.remove(&sel_id);
+                if self.inline_comment_item_id == Some(sel_id) {
+                    self.inline_comment_item_id = None;
+                    self.inline_rename_item_id = None;
+                    self.inline_rename_group_id = None;
+                    self.context_menu = None;
+                    self.confirm_action = None;
+                    self.tc_sheet_error = None;
+                }
+                self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                let next_id = self
+                    .items
+                    .get(pos)
+                    .or_else(|| self.items.last())
+                    .map(|i| i.id);
+                if let Some(nid) = next_id {
+                    self.selected_item_ids.insert(nid);
+                    self.select_item(nid, window, cx);
+                } else {
+                    self.selected_item_id = None;
+                    self.clear_inspector_inputs(window, cx);
+                }
+                self.persist_last_session();
+                cx.notify();
+                return true;
+            } else if let Some(g_idx) = self
+                .groups
+                .iter()
+                .position(|g| g.items.iter().any(|c| c.id == sel_id))
+                && self.groups[g_idx].effective_status() != ConversionStatus::Converting
+            {
+                self.push_queue_undo_snapshot();
+                self.groups[g_idx].items.retain(|c| c.id != sel_id);
+                self.thumbnails.remove(&sel_id);
+                self.selected_item_ids.remove(&sel_id);
+                self.selected_item_id = None;
+                if self.mpv_preview.read(cx).active_item_id() == Some(sel_id) {
+                    self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                }
+                self.clear_inspector_inputs(window, cx);
+                self.persist_last_session();
+                cx.notify();
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn batch_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1247,130 +1622,126 @@ impl ConverterAppView {
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        fn is_hidden_or_package(path: &std::path::Path) -> bool {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
-            if name.starts_with('.') {
-                return true;
-            }
-            if path.is_dir() {
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".app")
-                    || lower.ends_with(".bundle")
-                    || lower.ends_with(".photoslibrary")
-                    || lower.ends_with(".fcpbundle")
-                {
-                    return true;
-                }
-            }
-            false
-        }
+        self.enqueue_paths_then(paths, |_, _, _| {}, cx);
+    }
 
-        // Expand dropped folders into supported media files (up to depth 6), skipping hidden/package
-        // entries, recognizing numbered image-sequence folders, and auto-importing IMF packages
-        // with CPL virtual track display stems (Swift IMFPackageImporter parity).
+    /// [`Self::enqueue_paths`], then `on_added` with the ids of the items it added once
+    /// they're in the queue: right away, or after P2 card files are rewrapped, which
+    /// happens in the background. Follow-up work on the new items belongs in `on_added`.
+    pub(super) fn enqueue_paths_then(
+        &mut self,
+        paths: Vec<PathBuf>,
+        on_added: impl FnOnce(&mut Self, Vec<QueueItemId>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        // Expand dropped folders into supported media files (Swift FolderImportScanner parity):
+        // natural import order, image sequences beside other media, IMF packages with CPL
+        // virtual track display stems. See `amc_media::camera_card::expand_dropped_paths`.
         fn collect_media_paths(
-            path: PathBuf,
-            depth: usize,
+            paths: &[PathBuf],
             out: &mut Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
             imf_notes: &mut Vec<String>,
         ) {
-            if depth > 0 && is_hidden_or_package(&path) {
-                return;
-            }
-            if path.is_file() {
-                let seq = detect_image_sequence(&path);
-                out.push((path, seq, None));
-            } else if path.is_dir() && depth < 6 {
-                // Auto-detect SMPTE IMF package folders (ASSETMAP + CPL) on drag-drop
-                if let Ok(imf) = amc_core::parse_imf_package(&path)
-                    && !imf.essence_files.is_empty()
-                {
-                    let title_clean = amc_core::sanitize_output_stem(&imf.title)
-                        .unwrap_or_else(|| "IMF".to_string());
-                    let mut track_counts: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    let mut track_names_by_path: std::collections::HashMap<PathBuf, String> =
-                        std::collections::HashMap::new();
-                    for trk in &imf.tracks {
-                        let count = track_counts.entry(trk.kind.clone()).or_insert(0);
-                        *count += 1;
-                        let label = format!("{title_clean}_{}_{}", trk.kind, *count);
-                        track_names_by_path
-                            .entry(trk.file_path.clone())
-                            .or_insert(label);
-                    }
-                    let count = imf.essence_files.len();
-                    for ess in imf.essence_files {
-                        let stem_override = track_names_by_path.get(&ess).cloned();
-                        out.push((ess, None, stem_override));
-                    }
-                    imf_notes.push(format!("Imported IMF \"{}\" ({count} essence track(s))", imf.title));
-                    return;
-                }
-                let Ok(entries) = std::fs::read_dir(&path) else {
-                    return;
-                };
-                let mut children: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| !is_hidden_or_package(p))
-                    .collect();
-                children.sort();
-
-                // Check if this folder holds a numbered image sequence (e.g. PNG/EXR/DPX/TIFF/JPG frames)
-                if let Some(first_seq_frame) = children.iter().find(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| {
-                                matches!(
-                                    e.to_ascii_lowercase().as_str(),
-                                    "png"
-                                        | "jpg"
-                                        | "jpeg"
-                                        | "tif"
-                                        | "tiff"
-                                        | "webp"
-                                        | "exr"
-                                        | "dpx"
-                                        | "bmp"
-                                        | "tga"
-                                        | "sgi"
-                                        | "jxl"
-                                        | "jp2"
-                                        | "j2k"
-                                        | "j2c"
-                                )
-                            })
-                }) && let Some(seq) = detect_image_sequence(first_seq_frame)
-                    && seq.frame_count >= 2
-                {
-                    out.push((first_seq_frame.clone(), Some(seq), None));
-                    // Still recurse into subdirectories if any exist
-                    for child in children.into_iter().filter(|c| c.is_dir()) {
-                        collect_media_paths(child, depth + 1, out, imf_notes);
-                    }
-                    return;
-                }
-
-                for child in children {
-                    if child.is_dir() {
-                        collect_media_paths(child, depth + 1, out, imf_notes);
-                    } else if child.is_file() && is_supported_media_file(&child) {
-                        out.push((child, None, None));
-                    }
-                }
-            }
+            let dropped = amc_media::camera_card::expand_dropped_paths(paths);
+            out.extend(
+                dropped
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.path, e.image_sequence, e.custom_stem)),
+            );
+            imf_notes.extend(dropped.imf_notes);
         }
 
         let mut expanded = Vec::new();
         let mut imf_notes = Vec::new();
-        for path in paths {
-            collect_media_paths(path, 0, &mut expanded, &mut imf_notes);
-        }
+        collect_media_paths(&paths, &mut expanded, &mut imf_notes);
 
+        // Files on P2 cards become one rewrapped file per shot first (Swift P2CardImporter).
+        let expanded_paths: Vec<PathBuf> = expanded.iter().map(|(p, _, _)| p.clone()).collect();
+        if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
+            self.resolve_p2_drop(
+                plan,
+                move |this, resolved, cx| {
+                    let mut by_path: HashMap<PathBuf, (Option<amc_core::ImageSequenceImport>, Option<String>)> =
+                        expanded.into_iter().map(|(p, seq, stem)| (p, (seq, stem))).collect();
+                    let entries = resolved
+                        .into_iter()
+                        .map(|p| {
+                            let (seq, stem) = by_path.remove(&p).unwrap_or_default();
+                            (p, seq, stem)
+                        })
+                        .collect();
+                    let added = this.enqueue_expanded_paths(entries, imf_notes, cx);
+                    on_added(this, added, cx);
+                },
+                cx,
+            );
+            return;
+        }
+        let added = self.enqueue_expanded_paths(expanded, imf_notes, cx);
+        on_added(self, added, cx);
+    }
+
+    /// Adds files given on the command line (or forwarded from a second launch) and, with
+    /// `auto_start`, encodes once they're in the queue and probed.
+    /// `preset_for_new_items` becomes a preset override on the clips this adds (a forwarded
+    /// `--preset` while the queue preset is locked by an encode).
+    pub(super) fn enqueue_cli_files(
+        &mut self,
+        files: Vec<PathBuf>,
+        auto_start: bool,
+        preset_for_new_items: Option<ExportPreset>,
+        cx: &mut Context<Self>,
+    ) {
+        if files.is_empty() {
+            if auto_start {
+                if self.is_converting {
+                    self.pending_auto_encode_all = true;
+                } else if !self.items.is_empty() {
+                    self.start_conversion(cx);
+                }
+            }
+            return;
+        }
+        self.enqueue_paths_then(
+            files,
+            move |view, added, cx| {
+                if let Some(preset) = preset_for_new_items {
+                    if added.is_empty() {
+                        // Nothing new (already queued): say that the queue preset is locked
+                        // instead of dropping it silently.
+                        view.select_preset(preset, cx);
+                    } else {
+                        let global_preset = view.selected_preset;
+                        let mute_default = view.settings.videoloop_mute_by_default;
+                        for item in view.items.iter_mut().filter(|i| added.contains(&i.id)) {
+                            item.preset_override = Some(preset);
+                            Self::apply_videoloop_auto_mute_transition(
+                                item,
+                                global_preset,
+                                preset,
+                                mute_default,
+                            );
+                        }
+                        view.persist_last_session();
+                    }
+                }
+                if auto_start && !view.items.is_empty() {
+                    view.schedule_auto_encode_after_probe(added, None, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Adds expanded drop entries (path, image sequence, display stem) to the queue and
+    /// returns the ids of the items added (paths already queued are skipped).
+    fn enqueue_expanded_paths(
+        &mut self,
+        expanded: Vec<(PathBuf, Option<amc_core::ImageSequenceImport>, Option<String>)>,
+        imf_notes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<QueueItemId> {
         let mut added_ids = Vec::new();
         for (path, detected_seq, custom_stem) in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
@@ -1394,13 +1765,160 @@ impl ConverterAppView {
             self.selected_item_id = added_ids.first().copied();
         }
 
-        for id in added_ids {
+        for &id in &added_ids {
             self.spawn_probe_and_thumbnail(id, cx);
         }
 
         self.persist_last_session();
         self.status_notice = (!imf_notes.is_empty()).then(|| imf_notes.join(" · "));
         cx.notify();
+        added_ids
+    }
+
+    /// Rewraps the P2 shots of a drop one by one, with progress and Cancel in the P2 overlay
+    /// (Swift `P2CardImporter.resolveCards`), then hands the drop's paths, with rewrapped
+    /// shots in place of their card files, to `finish`. Problems show in the failure capsule.
+    /// One drop is prepared at a time; a drop made meanwhile (ordinary files and all) waits
+    /// for its turn, so nothing is lost, not even watch-folder files the scanner has marked.
+    fn resolve_p2_drop(
+        &mut self,
+        plan: amc_media::camera_card::P2DropPlan,
+        finish: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if plan.shots.is_empty() {
+            let notes = p2_plan_notes(&plan);
+            self.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+            finish(self, plan.resolve(&[]), cx);
+            return;
+        }
+        if self.p2_import_cancel.is_some() {
+            self.p2_pending_drops.push_back(PendingP2Drop {
+                plan,
+                finish: Box::new(finish),
+            });
+            self.status_notice =
+                Some("These P2 clips will be prepared when the ones in progress are done.".into());
+            cx.notify();
+            return;
+        }
+        self.start_p2_preparation(plan, Box::new(finish), cx);
+    }
+
+    /// The P2 overlay's Cancel: stops the preparation in progress (shots it finished and the
+    /// drop's other files are still added) and starts the next waiting drop.
+    pub(super) fn cancel_p2_preparation(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.p2_import_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.p2_import_progress = None;
+        self.start_next_p2_drop(cx);
+        cx.notify();
+    }
+
+    fn start_next_p2_drop(&mut self, cx: &mut Context<Self>) {
+        if self.p2_import_cancel.is_none()
+            && let Some(next) = self.p2_pending_drops.pop_front()
+        {
+            self.start_p2_preparation(next.plan, next.finish, cx);
+        }
+    }
+
+    fn start_p2_preparation(
+        &mut self,
+        plan: amc_media::camera_card::P2DropPlan,
+        finish: P2DropFinish,
+        cx: &mut Context<Self>,
+    ) {
+        // A cancelled task can still be winding down when the next one starts; the
+        // generation keeps it from clearing the new task's overlay when it ends.
+        self.p2_import_generation += 1;
+        let generation = self.p2_import_generation;
+        let mut notes = p2_plan_notes(&plan);
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        self.p2_import_cancel = Some(cancel.clone());
+        self.p2_import_progress = Some((0.0, "Preparing P2 clips…".into()));
+        cx.notify();
+        let binaries = self.binaries.clone();
+        let cache_dir = crate::camera_card_view::CameraCardImportView::p2_cache_dir();
+        cx.spawn(async move |this, cx| {
+            let shots: Vec<amc_core::P2Shot> = plan.shots.iter().map(|(_, shot)| shot.clone()).collect();
+            let (space_error, sizes) = {
+                let (shots, cache_dir, binaries) = (shots.clone(), cache_dir.clone(), binaries.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        let refs: Vec<&amc_core::P2Shot> = shots.iter().collect();
+                        let space = amc_media::camera_card::check_p2_rewrap_space(&refs, &cache_dir, &binaries)
+                            .err()
+                            .map(|e| e.to_string());
+                        let sizes: Vec<u64> = shots
+                            .iter()
+                            .map(|s| {
+                                s.source_paths()
+                                    .iter()
+                                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                                    .sum()
+                            })
+                            .collect();
+                        (space, sizes)
+                    })
+                    .await
+            };
+            let mut results: Vec<Option<PathBuf>> = vec![None; shots.len()];
+            let mut failures = Vec::new();
+            match space_error {
+                Some(err) => notes.push(err),
+                None => {
+                    let total = sizes.iter().sum::<u64>().max(1) as f32;
+                    let mut done = 0u64;
+                    for (idx, shot) in shots.iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let name = shot.name().to_string();
+                        let count = shots.len();
+                        let frac = done as f32 / total;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.p2_import_generation == generation && view.p2_import_progress.is_some() {
+                                view.p2_import_progress =
+                                    Some((frac, format!("Preparing P2 clip {} of {count} ({name})…", idx + 1)));
+                                cx.notify();
+                            }
+                        });
+                        let (shot_bg, dir, bins, flag) =
+                            (shot.clone(), cache_dir.clone(), binaries.clone(), cancel.clone());
+                        let prepared = cx
+                            .background_executor()
+                            .spawn(async move { amc_media::camera_card::prepare_p2_shot(&shot_bg, &dir, &bins, flag) })
+                            .await;
+                        match prepared {
+                            Ok(path) => results[idx] = Some(path),
+                            Err(amc_media::camera_card::CameraCardError::Cancelled) => break,
+                            Err(err) => failures.push(format!("{name} ({err})")),
+                        }
+                        done += sizes.get(idx).copied().unwrap_or(0);
+                    }
+                }
+            }
+            if !failures.is_empty() {
+                notes.push(format!("Couldn't prepare P2 clip(s): {}.", failures.join(", ")));
+            }
+            let _ = this.update(cx, |view, cx| {
+                let current = view.p2_import_generation == generation;
+                if current {
+                    view.p2_import_progress = None;
+                    view.p2_import_cancel = None;
+                }
+                if current || !notes.is_empty() {
+                    view.p2_import_failure_message = (!notes.is_empty()).then(|| notes.join(" "));
+                }
+                finish(view, plan.resolve(&results), cx);
+                if current {
+                    view.start_next_p2_drop(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn find_item(&self, id: QueueItemId) -> Option<&QueueItem> {
@@ -1440,6 +1958,65 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    /// New Encoding Group (Swift `.createEncodingGroup` without item IDs, ⌘N): appends an
+    /// empty group with the default group preset / merge / sequential-naming settings,
+    /// selects it and shows the "New group created" toast with a "Scroll to group" action.
+    pub(super) fn create_empty_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut grp = EncodingGroup::new("New Group", Vec::new());
+        grp.preset = self.settings.default_group_preset;
+        grp.concat_enabled = self.settings.default_group_merge;
+        grp.sequential_naming_enabled =
+            self.settings.default_group_sequential_naming && !grp.concat_enabled;
+        let gid = grp.id;
+        let name = grp.name.clone();
+        if !self.is_converting {
+            self.push_queue_undo_snapshot();
+        }
+        self.groups.push(grp);
+        self.selected_item_ids.clear();
+        self.inline_comment_item_id = None;
+        self.select_group(gid, window, cx);
+        self.show_group_created_toast(gid, name, cx);
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    /// Shows the bottom-right "New group created" toast; it dismisses itself after 5 s
+    /// like Swift's `GroupCreatedOverlay`.
+    pub(super) fn show_group_created_toast(
+        &mut self,
+        gid: EncodingGroupId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.group_created_toast = Some((gid, name));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.group_created_toast.as_ref().is_some_and(|(id, _)| *id == gid) {
+                    view.group_created_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Scrolls `queue-scroll-pane` so the card of group `gid` is visible.
+    pub(super) fn scroll_queue_to_group(&self, gid: EncodingGroupId) {
+        let mut child_idx = usize::from(self.selected_item_ids.len() >= 2);
+        for g in &self.groups {
+            if self.queue_filter.matches(g.effective_status()) && self.group_matches_queue_search(g)
+            {
+                if g.id == gid {
+                    self.queue_scroll_handle.scroll_to_item(child_idx);
+                    return;
+                }
+                child_idx += 1;
+            }
+        }
+    }
+
     pub(super) fn create_group_from_queue_or_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_converting {
             return;
@@ -1471,7 +2048,7 @@ impl ConverterAppView {
             let gid = grp.id;
             self.groups.push(grp);
             self.select_group(gid, window, cx);
-            self.group_created_toast = Some((gid, name.clone()));
+            self.show_group_created_toast(gid, name.clone(), cx);
             self.persist_last_session();
             self.status_notice = Some(format!(
                 "Created encoding group \"{name}\" from {waiting_count} waiting clip(s)."
@@ -1523,22 +2100,42 @@ impl ConverterAppView {
     }
 
     pub(super) fn add_paths_to_group(&mut self, gid: EncodingGroupId, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut expanded = Vec::new();
-        for p in paths {
-            if p.is_file() {
-                expanded.push(p);
-            } else if p.is_dir()
-                && let Ok(entries) = std::fs::read_dir(&p)
-            {
-                let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                kids.sort();
-                for k in kids {
-                    if k.is_file() && is_supported_media_file(&k) {
-                        expanded.push(k);
-                    }
-                }
-            }
+        // Same folder expansion as queue drops: recursive, natural order, image sequences.
+        let expanded = amc_media::camera_card::expand_dropped_paths(&paths).entries;
+        // Files on P2 cards become one rewrapped file per shot first (Swift P2CardImporter).
+        let expanded_paths: Vec<PathBuf> = expanded.iter().map(|e| e.path.clone()).collect();
+        if let Some(plan) = amc_media::camera_card::plan_p2_drop(&expanded_paths) {
+            self.resolve_p2_drop(
+                plan,
+                move |this, resolved, cx| {
+                    let mut by_path: HashMap<PathBuf, amc_media::camera_card::DroppedMediaEntry> =
+                        expanded.into_iter().map(|e| (e.path.clone(), e)).collect();
+                    let entries = resolved
+                        .into_iter()
+                        .map(|path| {
+                            by_path.remove(&path).unwrap_or(amc_media::camera_card::DroppedMediaEntry {
+                                path,
+                                image_sequence: None,
+                                custom_stem: None,
+                            })
+                        })
+                        .collect();
+                    this.add_entries_to_group(gid, entries, cx);
+                },
+                cx,
+            );
+            return;
         }
+        self.add_entries_to_group(gid, expanded, cx);
+    }
+
+    /// Adds expanded drop entries to a group.
+    fn add_entries_to_group(
+        &mut self,
+        gid: EncodingGroupId,
+        expanded: Vec<amc_media::camera_card::DroppedMediaEntry>,
+        cx: &mut Context<Self>,
+    ) {
         let mut added_ids = Vec::new();
         let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
         let default_auto_analytics = self.settings.post_conversion.auto_analytics_default;
@@ -1546,11 +2143,15 @@ impl ConverterAppView {
         let default_embed_subtitles = self.settings.post_conversion.embed_generated_subtitles;
         let default_auto_upload = self.settings.rclone.upload_default_enabled;
         if let Some(grp) = self.groups.iter_mut().find(|g| g.id == gid) {
-            for p in expanded {
-                if grp.items.iter().any(|i| i.source_path == p) {
+            for entry in expanded {
+                if grp.items.iter().any(|i| i.source_path == entry.path) {
                     continue;
                 }
-                let mut item = QueueItem::new(p);
+                let mut item = QueueItem::new(entry.path);
+                item.image_sequence = entry.image_sequence;
+                if let Some(stem) = entry.custom_stem {
+                    item.custom_output_stem = Some(stem);
+                }
                 item.include_date_tag = default_date_tag;
                 item.auto_analytics = default_auto_analytics;
                 item.auto_transcribe = default_auto_transcribe;
@@ -1595,6 +2196,20 @@ impl ConverterAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.groups.iter().any(|g| g.id == gid) {
+            return;
+        }
+        // Unsaved edits from an earlier open: the editor asks Save / Discard / Cancel first
+        // and reopens the group once answered.
+        if !self
+            .merge_view
+            .update(cx, |mv, cx| mv.request_leave(crate::merge_view::LeaveIntent::Reopen(gid), cx))
+        {
+            self.active_page = ActivePage::Merge;
+            self.merge_view.update(cx, |mv, cx| mv.focus_view(window, cx));
+            cx.notify();
+            return;
+        }
         let Some(grp) = self.groups.iter().find(|g| g.id == gid) else {
             return;
         };
@@ -1613,6 +2228,20 @@ impl ConverterAppView {
         } else {
             preset
         };
+        let locked = amc_core::merge::group_timeline_locked(grp);
+        let merges_clips = grp.concat_enabled;
+        let output_names =
+            crate::merge_view::GroupOutputNames::for_group(grp, &self.settings, self.selected_preset);
+        let app = cx.entity().downgrade();
+        let lock_probe: crate::merge_view::GroupLockProbe = std::rc::Rc::new(move |cx: &App| {
+            app.upgrade().is_some_and(|app| {
+                app.read(cx)
+                    .groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .is_some_and(amc_core::merge::group_timeline_locked)
+            })
+        });
         let bins = self.binaries.clone();
         let out_dir = self.settings.output_dir.clone();
         let opts = self.settings.preset_options.clone();
@@ -1628,6 +2257,9 @@ impl ConverterAppView {
                 window,
                 cx,
             );
+            mv.set_group_lock_probe(locked, Some(lock_probe), cx);
+            mv.set_merges_clips(merges_clips, cx);
+            mv.set_group_output_names(output_names, cx);
             mv.focus_view(window, cx);
         });
         self.active_page = ActivePage::Merge;
@@ -1831,6 +2463,16 @@ impl ConverterAppView {
     }
 
     pub(super) fn select_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
+        // Swift disables the toolbar preset picker while encoding
+        // (`ConversionToolbarView` `.disabled(isConverting)`); block every entry point here.
+        if self.is_converting {
+            if preset != self.selected_preset {
+                self.status_notice =
+                    Some("The preset can't be changed while encoding.".to_string());
+                cx.notify();
+            }
+            return;
+        }
         let prev = self.selected_preset;
         self.selected_preset = preset;
         self.settings.default_preset = preset;
@@ -2210,4 +2852,116 @@ impl ConverterAppView {
         cx.notify();
     }
 
+}
+
+/// Adds a P2 drop's resolved paths to the queue or a group.
+type P2DropFinish = Box<dyn FnOnce(&mut ConverterAppView, Vec<PathBuf>, &mut Context<ConverterAppView>)>;
+
+/// A P2 drop waiting for the preparation in progress to end (see `resolve_p2_drop`).
+pub(super) struct PendingP2Drop {
+    plan: amc_media::camera_card::P2DropPlan,
+    finish: P2DropFinish,
+}
+
+/// Notes for the P2 failure capsule about a drop's unreadable and incomplete shots.
+fn p2_plan_notes(plan: &amc_media::camera_card::P2DropPlan) -> Vec<String> {
+    let mut notes = Vec::new();
+    if plan.has_unread_files() {
+        notes.push("Some P2 clip metadata couldn't be read. Those files were added as they are.".to_string());
+    }
+    match plan.incomplete.as_slice() {
+        [] => {}
+        [one] => notes.push(format!(
+            "P2 clip {one} is missing part of its recording. Import all of its cards together to join it."
+        )),
+        many => notes.push(format!(
+            "P2 clips {} are missing parts of their recordings. Import all of their cards together to join them.",
+            many.join(", ")
+        )),
+    }
+    notes
+}
+
+/// Takes the dragged clips out of the ungrouped queue and their groups, in
+/// order. Clips that are encoding or downloading stay put unless they only
+/// move within the ungrouped queue; clips already in `target_group` and clips
+/// in a group that is encoding stay too.
+pub(super) fn take_dragged_queue_items(
+    items: &mut Vec<QueueItem>,
+    groups: &mut [EncodingGroup],
+    ids: &[QueueItemId],
+    target_group: Option<EncodingGroupId>,
+) -> Vec<QueueItem> {
+    let mut moved = Vec::new();
+    for &id in ids {
+        if let Some(pos) = items.iter().position(|i| i.id == id) {
+            let busy = items[pos].status == ConversionStatus::Converting || items[pos].is_downloading();
+            if target_group.is_some() && busy {
+                continue;
+            }
+            moved.push(items.remove(pos));
+            continue;
+        }
+        let Some(g) = groups.iter_mut().find(|g| g.items.iter().any(|i| i.id == id)) else {
+            continue;
+        };
+        if Some(g.id) == target_group || g.effective_status() == ConversionStatus::Converting {
+            continue;
+        }
+        let Some(pos) = g.items.iter().position(|i| {
+            i.id == id && i.status != ConversionStatus::Converting && !i.is_downloading()
+        }) else {
+            continue;
+        };
+        let mut item = g.items.remove(pos);
+        // Swift `clearGroupOutputNameIndex`: group naming no longer applies, though a
+        // finished clip keeps the `_2` name its output already has.
+        if g.sequential_naming_enabled {
+            item.custom_output_stem = None;
+            g.normalize_sequential_naming();
+        }
+        if item.status != ConversionStatus::Done {
+            item.output_name_index = None;
+        }
+        moved.push(item);
+    }
+    moved
+}
+
+/// Picks a tip index other than `current` from `seed` (Swift `randomTip(excluding:)`).
+pub(super) fn random_tip_index(current: usize, len: usize, seed: u64) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let offset = 1 + (seed % (len as u64 - 1)) as usize;
+    (current % len + offset) % len
+}
+
+/// Where a `--preset` forwarded from a second launch goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForwardedPreset {
+    /// Becomes the queue preset.
+    Queue(ExportPreset),
+    /// Becomes a preset override on the clips that launch adds, because the queue
+    /// preset is locked while encoding (Swift `.disabled(isConverting)`).
+    NewItems(ExportPreset),
+    /// Nothing to change.
+    Unchanged,
+}
+
+/// Decides where a forwarded `--preset` applies. While encoding, it goes to the clips
+/// the same launch adds; with no clips added, it goes through `select_preset`, which
+/// keeps the queue preset and says why.
+pub(super) fn forwarded_preset_target(
+    preset: Option<ExportPreset>,
+    queue_preset: ExportPreset,
+    is_converting: bool,
+    adds_files: bool,
+) -> ForwardedPreset {
+    match preset {
+        None => ForwardedPreset::Unchanged,
+        Some(p) if !is_converting || !adds_files => ForwardedPreset::Queue(p),
+        Some(p) if p == queue_preset => ForwardedPreset::Unchanged,
+        Some(p) => ForwardedPreset::NewItems(p),
+    }
 }

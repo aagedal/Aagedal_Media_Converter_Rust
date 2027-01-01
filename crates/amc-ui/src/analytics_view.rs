@@ -2,21 +2,23 @@ use crate::design;
 use crate::mpv_preview::png_bytes_to_render_image;
 use amc_core::{
     AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, CombinedAnalyticsReport,
-    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QueueItemId, SilenceInterval,
-    VideoEventKind, VideoEventReport, VideoQualityMetrics, format_bitrate, format_duration,
-    format_timecode, suggest_non_silent_trim,
+    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QualitySourceRange, QueueItemId,
+    SilenceInterval, VideoEventKind, VideoEventReport, VideoQualityMetrics, VmafModel,
+    format_bitrate, format_duration, format_timecode, suggest_non_silent_trim,
 };
+use amc_core::{automatic_bitrate_window, bitrate_window_choices, format_bytes};
+use amc_core::{AnalysisPresentation, audio_peak_report_json, loudness_report_json, silence_report_json};
 use amc_media::{
-    AnalyticsError, CancelFlag, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
-    analyze_audio_phase, analyze_bitrate_stream, analyze_loudness, detect_silence,
-    detect_video_events_with_options, extract_frame_png_at, ffmpeg_supports_filter,
-    measure_video_quality_with_selection,
+    AnalyticsError, CancelFlag, LoudnessAudioSelector, MediaBinaries, QualityMetricsSelection,
+    analyze_audio_peaks_with_options, analyze_audio_phase_with_selector, analyze_bitrate_stream,
+    analyze_loudness_with_selector, detect_silence_with_selector, detect_video_events_with_thumbnails,
+    extract_frame_png_at, ffmpeg_supports_filter, measure_video_quality_with_selection,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,6 +30,209 @@ pub struct AnalyticsItemOption {
     pub output_path: Option<PathBuf>,
     pub duration: Option<f64>,
     pub fps: Option<f64>,
+    /// The encode's trim, applied to the source in quality comparisons.
+    pub source_range: Option<QualitySourceRange>,
+    /// The source's audio streams, in FFmpeg `0:a:N` order, for the Analyze pickers.
+    pub audio_streams: Vec<amc_core::AudioStream>,
+    /// Post-conversion auto-analytics metrics and the encoded file they measured
+    /// (Swift `VideoItem.analyticsResults`).
+    pub auto_quality: Option<(PathBuf, VideoQualityMetrics)>,
+}
+
+/// One clip's analysis results, cached while another clip is shown so switching back restores
+/// them, and so a job that finishes after a switch still lands on its clip.
+#[derive(Debug, Clone, Default)]
+struct AnalyticsResultSet {
+    loudness_result: Option<LoudnessMeasurement>,
+    loudness_reports: Vec<(String, LoudnessMeasurement)>,
+    loudness_active: usize,
+    silence_results: Option<Vec<SilenceInterval>>,
+    quality_result: Option<VideoQualityMetrics>,
+    quality_result_pair: Option<(PathBuf, PathBuf)>,
+    bitrate_result: Option<BitrateAnalysisReport>,
+    bitrate_encoded_result: Option<BitrateAnalysisReport>,
+    bitrate_result_is_audio: bool,
+    audio_peak_result: Option<AudioPeakReport>,
+    audio_phase_result: Option<AudioPhaseReport>,
+    video_events_result: Option<VideoEventReport>,
+    scene_cut_thumbnails: Vec<Option<Arc<RenderImage>>>,
+    report_contexts: ReportContexts,
+}
+
+/// What a finished audio analysis measured, for its versioned JSON export (Swift
+/// `AnalyticsExporter`): the file, when, and which programs.
+#[derive(Debug, Clone)]
+struct ReportContext {
+    file_name: String,
+    file_stem: String,
+    timestamp_secs: u64,
+    /// One per measured program (one per loudness card; one for silence and peaks).
+    presentations: Vec<AnalysisPresentation>,
+    /// Silence threshold (dBFS) and minimum duration (s) used for the scan.
+    silence_settings: Option<(f64, f64)>,
+}
+
+impl ReportContext {
+    fn new(path: &Path, presentations: Vec<AnalysisPresentation>) -> Self {
+        let name = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        Self {
+            file_name: name(path.file_name()),
+            file_stem: name(path.file_stem()),
+            timestamp_secs: amc_core::now_utc_secs(),
+            presentations,
+            silence_settings: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReportContexts {
+    loudness: Option<ReportContext>,
+    silence: Option<ReportContext>,
+    peaks: Option<ReportContext>,
+}
+
+/// Which per-analysis JSON report to export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnalysisReportKind {
+    Loudness,
+    Silence,
+    Peaks,
+}
+
+/// The program a selector reads. The default stream is reported as track 0 (the first audio
+/// stream), which is what `[0:a]` and single-stream files use.
+fn selector_presentation(selector: &LoudnessAudioSelector) -> AnalysisPresentation {
+    match selector {
+        LoudnessAudioSelector::Default => AnalysisPresentation::Track(0),
+        LoudnessAudioSelector::StreamIndex(i) => AnalysisPresentation::Track(*i),
+        LoudnessAudioSelector::MonoPair(l, r) => AnalysisPresentation::Stereo([*l, *r]),
+        LoudnessAudioSelector::Surround51(six) => AnalysisPresentation::Surround51(*six),
+    }
+}
+
+impl AnalyticsResultSet {
+    fn is_empty(&self) -> bool {
+        self.loudness_result.is_none()
+            && self.silence_results.is_none()
+            && self.quality_result.is_none()
+            && self.bitrate_result.is_none()
+            && self.audio_peak_result.is_none()
+            && self.audio_phase_result.is_none()
+            && self.video_events_result.is_none()
+    }
+}
+
+/// What an audio analysis reads (Swift `AudioAnalysisConfiguration.Kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioTargetKind {
+    Track,
+    MonoPair,
+    Surround51,
+}
+
+impl AudioTargetKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Track => "Audio track",
+            Self::MonoPair => "Mono pair",
+            Self::Surround51 => "5.1 multi-mono",
+        }
+    }
+
+    fn roles(self) -> &'static [&'static str] {
+        match self {
+            Self::Track => &["Track"],
+            Self::MonoPair => &["Left", "Right"],
+            Self::Surround51 => &["Left", "Right", "Center", "LFE", "Left surround", "Right surround"],
+        }
+    }
+}
+
+/// Analyze picker state for one audio analysis: a whole track, or mono tracks per channel role.
+#[derive(Debug, Clone, PartialEq)]
+struct AudioTargetPicker {
+    kind: AudioTargetKind,
+    /// Audio-relative stream index for `Track`.
+    track: usize,
+    /// Audio-relative mono stream index per channel role (pair uses the first two).
+    mono: [usize; 6],
+}
+
+impl AudioTargetPicker {
+    /// Swift defaults: the first track (the first stereo track for phase, or a mono pair when
+    /// there is none) and the mono tracks in stream order.
+    fn defaults(channels: &[Option<u32>], stereo_only: bool) -> Self {
+        let mono: Vec<usize> = (0..channels.len()).filter(|&i| channels[i] == Some(1)).collect();
+        let mut roles = [mono.first().copied().unwrap_or(0); 6];
+        for (slot, idx) in mono.iter().take(6).enumerate() {
+            roles[slot] = *idx;
+        }
+        let first_stereo = (0..channels.len()).find(|&i| channels[i] == Some(2));
+        let kind = if stereo_only && first_stereo.is_none() && mono.len() >= 2 {
+            AudioTargetKind::MonoPair
+        } else {
+            AudioTargetKind::Track
+        };
+        let track = if stereo_only { first_stereo.unwrap_or(0) } else { 0 };
+        Self { kind, track, mono: roles }
+    }
+
+    /// This picker switched to `selector` (the roles it doesn't set keep their tracks).
+    fn with_selector(&self, selector: &LoudnessAudioSelector) -> Self {
+        let mut p = self.clone();
+        match selector {
+            LoudnessAudioSelector::Default => {}
+            LoudnessAudioSelector::StreamIndex(i) => {
+                p.kind = AudioTargetKind::Track;
+                p.track = *i;
+            }
+            LoudnessAudioSelector::MonoPair(a, b) => {
+                p.kind = AudioTargetKind::MonoPair;
+                p.mono[0] = *a;
+                p.mono[1] = *b;
+            }
+            LoudnessAudioSelector::Surround51(ids) => {
+                p.kind = AudioTargetKind::Surround51;
+                p.mono = *ids;
+            }
+        }
+        p
+    }
+
+    fn selector(&self) -> LoudnessAudioSelector {
+        match self.kind {
+            AudioTargetKind::Track => LoudnessAudioSelector::StreamIndex(self.track),
+            AudioTargetKind::MonoPair => LoudnessAudioSelector::MonoPair(self.mono[0], self.mono[1]),
+            AudioTargetKind::Surround51 => LoudnessAudioSelector::Surround51(self.mono),
+        }
+    }
+}
+
+/// Which audio analysis an Analyze picker belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioSlot {
+    Silence,
+    Peaks,
+    Phase,
+    /// One of the loudness "Audio analyses" cards.
+    Loudness(usize),
+}
+
+impl AudioSlot {
+    fn id(self) -> String {
+        match self {
+            Self::Silence => "silence".into(),
+            Self::Peaks => "peaks".into(),
+            Self::Phase => "phase".into(),
+            Self::Loudness(i) => format!("loud{i}"),
+        }
+    }
+
+    /// Phase needs two channels: a stereo track or a mono pair.
+    fn stereo_only(self) -> bool {
+        self == Self::Phase
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +274,51 @@ impl QualityChartMetric {
     }
 }
 
+/// Quality metrics that can be run individually (Swift "Additional Metrics").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityMetricKind {
+    Vmaf,
+    Psnr,
+    Xpsnr,
+    Ssim,
+    Ssimulacra2,
+}
+
+impl QualityMetricKind {
+    const ALL: [Self; 5] = [Self::Vmaf, Self::Psnr, Self::Xpsnr, Self::Ssim, Self::Ssimulacra2];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vmaf => "VMAF",
+            Self::Psnr => "PSNR",
+            Self::Xpsnr => "XPSNR",
+            Self::Ssim => "SSIM",
+            Self::Ssimulacra2 => "SSIMULACRA2",
+        }
+    }
+
+    /// Swift `QualityMetric.description` (SSIM is Rust-only).
+    fn description(self) -> &'static str {
+        match self {
+            Self::Vmaf => "Video Multi-Method Assessment Fusion. Perceptual quality metric developed by Netflix. Scale: 0-100.",
+            Self::Psnr => "Peak Signal-to-Noise Ratio. Traditional mathematical quality metric measured in dB.",
+            Self::Xpsnr => "Extended PSNR by Fraunhofer HHI. Perceptually weighted PSNR metric measured in dB.",
+            Self::Ssim => "Structural Similarity Index. Compares luminance, contrast and structure; 1.0 is identical.",
+            Self::Ssimulacra2 => "Perceptual image quality metric by Cloudinary. A perfect match scores 100; severe distortion can produce negative scores.",
+        }
+    }
+
+    fn is_measured(self, q: &VideoQualityMetrics) -> bool {
+        match self {
+            Self::Vmaf => q.vmaf.is_some(),
+            Self::Psnr => q.psnr_avg.is_some(),
+            Self::Xpsnr => q.xpsnr.is_some(),
+            Self::Ssim => q.ssim_all.is_some(),
+            Self::Ssimulacra2 => q.ssimulacra2.is_some(),
+        }
+    }
+}
+
 pub struct AnalyticsView {
     binaries: MediaBinaries,
     vmaf_available: bool,
@@ -79,7 +329,13 @@ pub struct AnalyticsView {
     // Loudness state
     target_preset: LoudnessTarget,
     loudness_use_encoded: bool,
+    /// The report shown in the meter (the active one of `loudness_reports`).
     loudness_result: Option<LoudnessMeasurement>,
+    /// One report per "Audio analyses" card, labelled (Swift `LoudnessResults`).
+    loudness_reports: Vec<(String, LoudnessMeasurement)>,
+    loudness_active: usize,
+    /// "Audio analyses" cards: each measures a track, mono pair or 5.1 group as one program.
+    loudness_audio: Vec<AudioTargetPicker>,
 
     // Silence detection state
     silence_noise_db: f64,
@@ -95,9 +351,12 @@ pub struct AnalyticsView {
     include_vmaf: bool,
     include_ssimulacra2: bool,
     compare_at_source_res: bool,
-    vmaf_model: String,
+    vmaf_model: VmafModel,
     ssimulacra2_max_frames: usize,
     quality_result: Option<VideoQualityMetrics>,
+    /// Reference/encoded pair `quality_result` was measured on (extra metrics merge only
+    /// into results for the same pair).
+    quality_result_pair: Option<(PathBuf, PathBuf)>,
     quality_chart_metric: QualityChartMetric,
     // Inline paused-frame preview (works for both queue items & custom files)
     preview_frame: Option<(f64, Arc<RenderImage>)>,
@@ -105,15 +364,39 @@ pub struct AnalyticsView {
 
     // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
     bitrate_audio_stream: bool,
+    /// Averaging window in seconds; zero picks the automatic window.
     bitrate_bucket_secs: f64,
     bitrate_result: Option<BitrateAnalysisReport>,
     bitrate_encoded_result: Option<BitrateAnalysisReport>,
     bitrate_show_keyframes: bool,
+    /// Selected chart bar (not bucket) index.
     bitrate_selected_bucket: Option<usize>,
+    /// Whether the loaded bitrate reports are for the audio stream.
+    bitrate_result_is_audio: bool,
     audio_peak_threshold_dbfs: f64,
+    /// Peak markers from the 4× oversampled estimate instead of sample peaks (Swift
+    /// "Estimated true peak").
+    audio_peak_true_peak: bool,
+    audio_peak_tp_threshold: f64,
+    /// Channel RMS difference that counts as imbalanced (Swift default 6 dB).
+    audio_peak_imbalance_threshold: f64,
     audio_peak_result: Option<AudioPeakReport>,
+    /// Export context of the visible Loudness, Silence and Peaks results.
+    report_contexts: ReportContexts,
     audio_phase_result: Option<AudioPhaseReport>,
+    /// Analyze pickers for Silence, Peaks and Phase.
+    silence_audio: AudioTargetPicker,
+    peak_audio: AudioTargetPicker,
+    phase_audio: AudioTargetPicker,
+    /// Selected item and its audio stream count the pickers were last reset for.
+    audio_targets_key: Option<(QueueItemId, usize)>,
+    /// Results of clips that aren't shown right now.
+    result_cache: std::collections::HashMap<QueueItemId, AnalyticsResultSet>,
+    /// Clip the running job analyzes (it keeps running if the view switches clips).
+    running_item: Option<QueueItemId>,
     video_events_result: Option<VideoEventReport>,
+    /// Decoded scene-cut thumbnails, in scene-cut order (Swift `SceneCutAnalysisOutput`).
+    scene_cut_thumbnails: Vec<Option<Arc<RenderImage>>>,
     video_event_filter: Option<VideoEventKind>,
     video_event_black_min_dur: f64,
     video_event_black_pic_th: f64,
@@ -178,6 +461,9 @@ impl AnalyticsView {
             target_preset: LoudnessTarget::EbuR128,
             loudness_use_encoded: false,
             loudness_result: None,
+            loudness_reports: Vec::new(),
+            loudness_active: 0,
+            loudness_audio: vec![AudioTargetPicker::defaults(&[], false)],
             silence_noise_db: -40.0,
             silence_min_duration: 0.5,
             silence_results: None,
@@ -189,22 +475,35 @@ impl AnalyticsView {
             include_vmaf: false,
             include_ssimulacra2: false,
             compare_at_source_res: true,
-            vmaf_model: String::new(),
+            vmaf_model: VmafModel::default(),
             ssimulacra2_max_frames: 30,
             quality_result: None,
+            quality_result_pair: None,
             quality_chart_metric: QualityChartMetric::Auto,
             preview_frame: None,
             preview_frame_loading: false,
             bitrate_audio_stream: false,
-            bitrate_bucket_secs: 1.0,
+            bitrate_bucket_secs: 0.0,
             bitrate_result: None,
             bitrate_encoded_result: None,
             bitrate_show_keyframes: true,
             bitrate_selected_bucket: None,
+            bitrate_result_is_audio: false,
             audio_peak_threshold_dbfs: -0.5,
+            audio_peak_true_peak: false,
+            audio_peak_tp_threshold: -1.0,
+            audio_peak_imbalance_threshold: 6.0,
             audio_peak_result: None,
+            report_contexts: ReportContexts::default(),
             audio_phase_result: None,
+            silence_audio: AudioTargetPicker::defaults(&[], false),
+            peak_audio: AudioTargetPicker::defaults(&[], false),
+            phase_audio: AudioTargetPicker::defaults(&[], true),
+            audio_targets_key: None,
+            result_cache: std::collections::HashMap::new(),
+            running_item: None,
             video_events_result: None,
+            scene_cut_thumbnails: Vec::new(),
             video_event_filter: None,
             video_event_black_min_dur: 0.5,
             video_event_black_pic_th: 0.98,
@@ -289,7 +588,7 @@ impl AnalyticsView {
         cx: &mut Context<Self>,
     ) {
         self.compare_at_source_res = use_source_res;
-        self.vmaf_model = vmaf_model;
+        self.vmaf_model = VmafModel::from_key(&vmaf_model);
         self.ssimulacra2_max_frames = ssimulacra2_max_frames.clamp(1, 240);
         cx.notify();
     }
@@ -300,7 +599,7 @@ impl AnalyticsView {
         distorted: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_active_job();
+        self.stash_results();
         self.custom_file_path = Some(reference.clone());
         self.quality_ref_override = Some(reference);
         self.quality_dist_override = Some(distorted);
@@ -337,18 +636,21 @@ impl AnalyticsView {
             .detach();
         }
         self.items = items;
+        let items = &self.items;
+        self.result_cache.retain(|id, _| items.iter().any(|i| i.id == *id));
 
         if let Some(target_id) = focus_item_id
             && self.items.iter().any(|i| i.id == target_id)
         {
             if self.selected_item_id != Some(target_id) || self.custom_file_path.is_some() {
-                self.cancel_active_job();
+                self.stash_results();
                 self.selected_item_id = Some(target_id);
                 self.custom_file_path = None;
                 self.quality_ref_override = None;
                 self.quality_dist_override = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.clear_results();
+                self.restore_results();
             }
         } else if self.custom_file_path.is_none()
             && self
@@ -357,38 +659,322 @@ impl AnalyticsView {
         {
             let next_id = self.items.first().map(|i| i.id);
             if self.selected_item_id != next_id {
-                self.cancel_active_job();
+                self.stash_results();
                 self.selected_item_id = next_id;
                 self.quality_ref_override = None;
                 self.quality_dist_override = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.clear_results();
+                self.restore_results();
             }
         }
+        self.refresh_audio_targets();
+        self.seed_auto_quality();
         cx.notify();
-    }
-
-    fn cancel_active_job(&mut self) {
-        if let Some(flag) = self.cancel_flag.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        self.is_running = false;
-        self.running_label.clear();
     }
 
     fn clear_results(&mut self) {
         self.loudness_result = None;
+        self.loudness_reports.clear();
+        self.loudness_active = 0;
         self.silence_results = None;
         self.quality_result = None;
+        self.quality_result_pair = None;
         self.bitrate_result = None;
         self.bitrate_encoded_result = None;
         self.bitrate_selected_bucket = None;
         self.audio_peak_result = None;
+        self.report_contexts = ReportContexts::default();
         self.audio_phase_result = None;
         self.video_events_result = None;
+        self.scene_cut_thumbnails.clear();
         self.preview_frame = None;
         self.preview_frame_loading = false;
         self.notice = None;
+        self.refresh_audio_targets();
+    }
+
+    /// The clip the visible results belong to; `None` for a picked file.
+    fn results_owner(&self) -> Option<QueueItemId> {
+        self.selected_item_id.filter(|_| self.custom_file_path.is_none())
+    }
+
+    fn take_results(&mut self) -> AnalyticsResultSet {
+        AnalyticsResultSet {
+            loudness_result: self.loudness_result.take(),
+            loudness_reports: std::mem::take(&mut self.loudness_reports),
+            loudness_active: self.loudness_active,
+            silence_results: self.silence_results.take(),
+            quality_result: self.quality_result.take(),
+            quality_result_pair: self.quality_result_pair.take(),
+            bitrate_result: self.bitrate_result.take(),
+            bitrate_encoded_result: self.bitrate_encoded_result.take(),
+            bitrate_result_is_audio: self.bitrate_result_is_audio,
+            audio_peak_result: self.audio_peak_result.take(),
+            audio_phase_result: self.audio_phase_result.take(),
+            video_events_result: self.video_events_result.take(),
+            scene_cut_thumbnails: std::mem::take(&mut self.scene_cut_thumbnails),
+            report_contexts: std::mem::take(&mut self.report_contexts),
+        }
+    }
+
+    fn put_results(&mut self, set: AnalyticsResultSet) {
+        self.loudness_result = set.loudness_result;
+        self.loudness_reports = set.loudness_reports;
+        self.loudness_active = set.loudness_active;
+        self.silence_results = set.silence_results;
+        self.quality_result = set.quality_result;
+        self.quality_result_pair = set.quality_result_pair;
+        self.bitrate_result = set.bitrate_result;
+        self.bitrate_encoded_result = set.bitrate_encoded_result;
+        self.bitrate_result_is_audio = set.bitrate_result_is_audio;
+        self.audio_peak_result = set.audio_peak_result;
+        self.audio_phase_result = set.audio_phase_result;
+        self.video_events_result = set.video_events_result;
+        self.scene_cut_thumbnails = set.scene_cut_thumbnails;
+        self.report_contexts = set.report_contexts;
+    }
+
+    /// Moves the visible results into the cache of the clip they belong to. Call before the
+    /// selection changes.
+    fn stash_results(&mut self) {
+        let Some(id) = self.results_owner() else {
+            return;
+        };
+        let set = self.take_results();
+        if set.is_empty() {
+            self.result_cache.remove(&id);
+        } else {
+            self.result_cache.insert(id, set);
+        }
+    }
+
+    /// Shows the newly selected clip's cached results, or its auto-analytics quality metrics
+    /// when they measured the clip's current output. Call after the selection changed.
+    fn restore_results(&mut self) {
+        let Some(id) = self.results_owner() else {
+            return;
+        };
+        if let Some(set) = self.result_cache.remove(&id) {
+            self.put_results(set);
+        }
+        self.seed_auto_quality();
+        self.apply_bitrate_window();
+    }
+
+    /// Shows the clip's auto-analytics metrics when it has no quality result of its own and
+    /// they measured its current output.
+    fn seed_auto_quality(&mut self) {
+        if self.quality_result.is_some() || self.results_owner().is_none() {
+            return;
+        }
+        let seeded = self.selected_item().and_then(|item| {
+            let out = item.output_path.as_ref()?;
+            let (measured, metrics) = item.auto_quality.as_ref()?;
+            (out == measured).then(|| ((item.source_path.clone(), out.clone()), metrics.clone()))
+        });
+        if let Some((pair, metrics)) = seeded {
+            self.quality_result_pair = Some(pair);
+            self.quality_result = Some(metrics);
+        }
+    }
+
+    /// Finishes the running job and gives its result set to `apply`: the visible one when the
+    /// job's clip is still shown, otherwise that clip's cached set. Returns whether the result
+    /// is visible, so callers only post notices for the clip on screen.
+    fn finish_job(
+        &mut self,
+        run_gen: u64,
+        run_item: Option<QueueItemId>,
+        apply: impl FnOnce(&mut AnalyticsResultSet),
+    ) -> bool {
+        self.is_running = false;
+        self.cancel_flag = None;
+        self.running_item = None;
+        // The generation changes on every selection change, so also match by clip: leaving
+        // the clip and coming back while the job runs must still show its result.
+        let shown = self.generation == run_gen
+            || run_item.is_some_and(|id| self.results_owner() == Some(id));
+        if shown {
+            let mut set = self.take_results();
+            apply(&mut set);
+            self.put_results(set);
+            true
+        } else {
+            if let Some(id) = run_item {
+                apply(self.result_cache.entry(id).or_default());
+            }
+            false
+        }
+    }
+
+    /// Stores auto-analytics metrics that finished after the view was synced (with the item's
+    /// current output, which the view may not know yet), and shows them when that clip is on
+    /// screen without a quality result of its own.
+    pub fn receive_auto_quality(
+        &mut self,
+        item_id: QueueItemId,
+        item_output: Option<PathBuf>,
+        encoded: PathBuf,
+        metrics: VideoQualityMetrics,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) else {
+            return;
+        };
+        item.output_path = item_output;
+        item.auto_quality = Some((encoded, metrics));
+        self.seed_auto_quality();
+        cx.notify();
+    }
+
+    /// The running job's label, naming its clip when another clip is shown.
+    fn running_label_with_clip(&self) -> String {
+        match self.running_item {
+            Some(id) if self.results_owner() != Some(id) => {
+                let clip = self
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.label.as_str())
+                    .unwrap_or("another clip");
+                format!("{} ({clip})", self.running_label)
+            }
+            _ => self.running_label.clone(),
+        }
+    }
+
+    /// Audio streams of the analyzed file, in `0:a:N` order; empty for a picked file.
+    fn audio_streams(&self) -> Vec<amc_core::AudioStream> {
+        if self.custom_file_path.is_some() {
+            return Vec::new();
+        }
+        self.selected_item().map(|i| i.audio_streams.clone()).unwrap_or_default()
+    }
+
+    /// Audio channel counts of the analyzed file, in `0:a:N` order. Empty for a picked file,
+    /// which has no probed streams; its analyses use FFmpeg's default audio stream.
+    fn audio_channels(&self) -> Vec<Option<u32>> {
+        if self.custom_file_path.is_some() {
+            return Vec::new();
+        }
+        self.selected_item()
+            .map(|i| i.audio_streams.iter().map(|a| a.channels).collect())
+            .unwrap_or_default()
+    }
+
+    /// Resets the Analyze pickers when the selected item or its stream list changes
+    /// (metadata can arrive after the item is first listed).
+    fn refresh_audio_targets(&mut self) {
+        let channels = self.audio_channels();
+        let key = self
+            .selected_item_id
+            .filter(|_| self.custom_file_path.is_none())
+            .map(|id| (id, channels.len()));
+        if key == self.audio_targets_key {
+            return;
+        }
+        self.audio_targets_key = key;
+        self.silence_audio = AudioTargetPicker::defaults(&channels, false);
+        self.peak_audio = AudioTargetPicker::defaults(&channels, false);
+        self.phase_audio = AudioTargetPicker::defaults(&channels, true);
+        self.loudness_audio = vec![AudioTargetPicker::defaults(&channels, false)];
+    }
+
+    /// Swift "Add Analysis": the next suggested track, pair or 5.1 group not already chosen.
+    fn add_loudness_analysis(&mut self) {
+        let channels = self.audio_channels();
+        let chosen: Vec<LoudnessAudioSelector> =
+            self.loudness_audio.iter().map(AudioTargetPicker::selector).collect();
+        let base = AudioTargetPicker::defaults(&channels, false);
+        let next = LoudnessAudioSelector::presets(&channels)
+            .into_iter()
+            .find(|p| !chosen.contains(p))
+            .map_or_else(|| base.clone(), |p| base.with_selector(&p));
+        self.loudness_audio.push(next);
+        self.clear_loudness_reports();
+    }
+
+    fn remove_loudness_analysis(&mut self, index: usize) {
+        if self.loudness_audio.len() > 1 && index < self.loudness_audio.len() {
+            self.loudness_audio.remove(index);
+            self.clear_loudness_reports();
+        }
+    }
+
+    /// The chosen programs changed, so the reports no longer match (Swift clears them too).
+    fn clear_loudness_reports(&mut self) {
+        self.loudness_reports.clear();
+        self.loudness_active = 0;
+        self.loudness_result = None;
+    }
+
+    fn audio_picker(&self, slot: AudioSlot) -> &AudioTargetPicker {
+        match slot {
+            AudioSlot::Silence => &self.silence_audio,
+            AudioSlot::Peaks => &self.peak_audio,
+            AudioSlot::Phase => &self.phase_audio,
+            AudioSlot::Loudness(i) => self
+                .loudness_audio
+                .get(i)
+                .or(self.loudness_audio.first())
+                .unwrap_or(&self.silence_audio),
+        }
+    }
+
+    /// Changes an Analyze picker and drops that analysis's result, which no longer matches.
+    fn update_audio_picker(&mut self, slot: AudioSlot, f: impl FnOnce(&mut AudioTargetPicker)) {
+        let picker = match slot {
+            AudioSlot::Silence => &mut self.silence_audio,
+            AudioSlot::Peaks => &mut self.peak_audio,
+            AudioSlot::Phase => &mut self.phase_audio,
+            AudioSlot::Loudness(i) => match self.loudness_audio.get_mut(i) {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        let before = picker.clone();
+        f(picker);
+        if *picker == before {
+            return;
+        }
+        match slot {
+            AudioSlot::Silence => self.silence_results = None,
+            AudioSlot::Peaks => self.audio_peak_result = None,
+            AudioSlot::Phase => self.audio_phase_result = None,
+            AudioSlot::Loudness(_) => self.clear_loudness_reports(),
+        }
+    }
+
+    /// The selector an analysis should use, or `Err` with a reason when the picker is invalid.
+    /// Files without probed streams use the default audio stream.
+    fn audio_selector(&self, slot: AudioSlot) -> Result<LoudnessAudioSelector, &'static str> {
+        let channels = self.audio_channels();
+        if channels.len() < 2 && !(slot.stereo_only() && channels.first() == Some(&Some(1))) {
+            return Ok(LoudnessAudioSelector::Default);
+        }
+        let picker = self.audio_picker(slot);
+        let selector = picker.selector();
+        if slot.stereo_only()
+            && picker.kind == AudioTargetKind::Track
+            && channels.get(picker.track).copied().flatten() != Some(2)
+        {
+            return Err("Choose a stereo track or two distinct mono tracks.");
+        }
+        if slot.stereo_only() && picker.kind == AudioTargetKind::Surround51 {
+            return Err("Choose a stereo track or two distinct mono tracks.");
+        }
+        if !selector.is_valid_for(&channels) {
+            return Err("Choose a different mono track for each channel.");
+        }
+        if let AudioSlot::Loudness(i) = slot
+            && self.loudness_audio[..i.min(self.loudness_audio.len())]
+                .iter()
+                .any(|p| p.selector() == selector)
+        {
+            return Err("These tracks are already included in another analysis.");
+        }
+        Ok(selector)
     }
 
     fn selected_item(&self) -> Option<&AnalyticsItemOption> {
@@ -445,11 +1031,47 @@ impl AnalyticsView {
             return;
         };
 
+        // One program per "Audio analyses" card; the encoded output and single-stream files use
+        // the default audio stream (the cards describe the source's streams).
+        let streams = self.audio_streams();
+        let programs: Vec<(String, LoudnessAudioSelector)> = if self.loudness_use_encoded || streams.len() < 2 {
+            vec![(String::new(), LoudnessAudioSelector::Default)]
+        } else {
+            let mut programs = Vec::new();
+            for i in 0..self.loudness_audio.len() {
+                match self.audio_selector(AudioSlot::Loudness(i)) {
+                    Ok(sel) => {
+                        let label = match &sel {
+                            LoudnessAudioSelector::StreamIndex(t) if *t < streams.len() => {
+                                audio_track_label(*t, &streams[*t])
+                            }
+                            other => other.short_label(),
+                        };
+                        programs.push((label, sel));
+                    }
+                    Err(reason) => {
+                        self.notice = Some(format!("Analysis {}: {reason}", i + 1));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            programs
+        };
         let cfg = LoudnessConfig::for_target(self.target_preset);
+        let report_path = path.clone();
+        let presentations: Vec<AnalysisPresentation> =
+            programs.iter().map(|(_, sel)| selector_presentation(sel)).collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
-        self.running_label = "Measuring EBU R128 loudness & True Peak…".to_string();
+        self.running_item = run_item;
+        self.running_label = if programs.len() > 1 {
+            format!("Measuring EBU R128 loudness & True Peak for {} programs…", programs.len())
+        } else {
+            "Measuring EBU R128 loudness & True Peak…".to_string()
+        };
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -457,26 +1079,38 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_loudness(&ffmpeg, &path, &cfg, None, cancel) })
+                .spawn(async move {
+                    let mut reports = Vec::with_capacity(programs.len());
+                    for (label, selector) in programs {
+                        let m = analyze_loudness_with_selector(
+                            &ffmpeg,
+                            &path,
+                            &cfg,
+                            None,
+                            &selector,
+                            cancel.clone(),
+                        )?;
+                        reports.push((label, m));
+                    }
+                    Ok::<_, AnalyticsError>(reports)
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(m) => {
-                        view.loudness_result = Some(m);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(reports) => (Some(reports), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Loudness measurement cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(reports) = value {
+                        r.loudness_result = reports.first().map(|(_, m)| m.clone());
+                        r.loudness_reports = reports;
+                        r.loudness_active = 0;
+                        r.report_contexts.loudness = Some(ReportContext::new(&report_path, presentations));
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Loudness measurement cancelled.".into());
-                    }
-                    Err(err) => {
-                        view.notice = Some(err.to_string());
-                    }
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -499,12 +1133,24 @@ impl AnalyticsView {
             return;
         };
 
+        let selector = match self.audio_selector(AudioSlot::Silence) {
+            Ok(sel) => sel,
+            Err(reason) => {
+                self.notice = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         let noise_db = self.silence_noise_db;
         let min_dur = self.silence_min_duration;
+        let mut context = ReportContext::new(&path, vec![selector_presentation(&selector)]);
+        context.silence_settings = Some((noise_db, min_dur));
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
-        self.running_label = format!("Scanning silence below {noise_db:.0} dB…");
+        self.running_item = run_item;
+        self.running_label = format!("Scanning silence below {noise_db:.0} dB{}…", audio_target_suffix(&selector));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -512,26 +1158,25 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { detect_silence(&ffmpeg, &path, noise_db, min_dur, cancel) })
+                .spawn(async move {
+                    detect_silence_with_selector(&ffmpeg, &path, noise_db, min_dur, &selector, cancel)
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(intervals) => {
-                        view.silence_results = Some(intervals);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(intervals) => (Some(intervals), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Silence scan cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(intervals) = value {
+                        r.silence_results = Some(intervals);
+                        context.timestamp_secs = amc_core::now_utc_secs();
+                        r.report_contexts.silence = Some(context);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Silence scan cancelled.".into());
-                    }
-                    Err(err) => {
-                        view.notice = Some(err.to_string());
-                    }
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -539,7 +1184,45 @@ impl AnalyticsView {
         .detach();
     }
 
+    /// The encode's trim, when the comparison uses the selected clip's own source and output.
+    fn quality_source_range(&self) -> Option<QualitySourceRange> {
+        if self.quality_ref_override.is_some() || self.quality_dist_override.is_some() {
+            return None;
+        }
+        self.selected_item().and_then(|i| i.source_range)
+    }
+
+    fn metric_available(&self, kind: QualityMetricKind) -> bool {
+        match kind {
+            QualityMetricKind::Vmaf => self.vmaf_available,
+            QualityMetricKind::Ssimulacra2 => self.binaries.ssimulacra2.is_some(),
+            _ => true,
+        }
+    }
+
     fn run_quality_check(&mut self, cx: &mut Context<Self>) {
+        let mut kinds = Vec::new();
+        if self.include_psnr {
+            kinds.push(QualityMetricKind::Psnr);
+        }
+        if self.include_xpsnr {
+            kinds.push(QualityMetricKind::Xpsnr);
+        }
+        if self.include_ssim {
+            kinds.push(QualityMetricKind::Ssim);
+        }
+        if self.include_vmaf {
+            kinds.push(QualityMetricKind::Vmaf);
+        }
+        if self.include_ssimulacra2 {
+            kinds.push(QualityMetricKind::Ssimulacra2);
+        }
+        self.start_quality_run(kinds, false, cx);
+    }
+
+    /// Runs `kinds`; with `merge`, adds them to the existing results for the same pair
+    /// (Swift "Additional Metrics" Run / Run All) instead of replacing them.
+    fn start_quality_run(&mut self, kinds: Vec<QualityMetricKind>, merge: bool, cx: &mut Context<Self>) {
         if self.is_running {
             return;
         }
@@ -557,28 +1240,44 @@ impl AnalyticsView {
             return;
         };
 
-        let include_vmaf = self.include_vmaf && self.vmaf_available;
+        let has = |k: QualityMetricKind| kinds.contains(&k);
+        let include_vmaf = has(QualityMetricKind::Vmaf) && self.vmaf_available;
         let ssim2_bin = self.binaries.ssimulacra2.clone();
-        let include_ssim2 = self.include_ssimulacra2 && ssim2_bin.is_some();
+        let include_ssim2 = has(QualityMetricKind::Ssimulacra2) && ssim2_bin.is_some();
         let selection = QualityMetricsSelection {
-            psnr: self.include_psnr,
-            xpsnr: self.include_xpsnr,
-            ssim: self.include_ssim,
+            psnr: has(QualityMetricKind::Psnr),
+            xpsnr: has(QualityMetricKind::Xpsnr),
+            ssim: has(QualityMetricKind::Ssim),
             vmaf: include_vmaf,
             ssimulacra2: include_ssim2,
             ssimulacra2_max_frames: self.ssimulacra2_max_frames.clamp(1, 240),
             compare_at_source_res: self.compare_at_source_res,
-            vmaf_model: (!self.vmaf_model.trim().is_empty()).then(|| self.vmaf_model.clone()),
+            vmaf_model: self.vmaf_model,
+            source_range: self.quality_source_range(),
         };
+        if !(selection.psnr || selection.xpsnr || selection.ssim || selection.vmaf || selection.ssimulacra2) {
+            self.notice = Some("Turn on at least one quality metric.".into());
+            cx.notify();
+            return;
+        }
+        let names: Vec<&str> = QualityMetricKind::ALL
+            .into_iter()
+            .filter(|k| match k {
+                QualityMetricKind::Vmaf => selection.vmaf,
+                QualityMetricKind::Psnr => selection.psnr,
+                QualityMetricKind::Xpsnr => selection.xpsnr,
+                QualityMetricKind::Ssim => selection.ssim,
+                QualityMetricKind::Ssimulacra2 => selection.ssimulacra2,
+            })
+            .map(QualityMetricKind::label)
+            .collect();
+        let pair = (ref_path.clone(), dist_path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
-        self.running_label = match (include_vmaf, include_ssim2) {
-            (true, true) => "Computing PSNR, SSIM, XPSNR, VMAF, and SSIMULACRA2…".to_string(),
-            (true, false) => "Computing PSNR, SSIM, XPSNR, and VMAF…".to_string(),
-            (false, true) => "Computing PSNR, SSIM, XPSNR, and SSIMULACRA2…".to_string(),
-            (false, false) => "Computing PSNR, SSIM, and XPSNR…".to_string(),
-        };
+        self.running_item = run_item;
+        self.running_label = format!("Computing {}…", names.join(", "));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -599,22 +1298,22 @@ impl AnalyticsView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(metrics) => {
-                        view.quality_result = Some(metrics);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(metrics) => (Some(metrics), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Video quality check cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(metrics) = value {
+                        let same_pair = r.quality_result_pair.as_ref() == Some(&pair);
+                        match r.quality_result.as_mut() {
+                            Some(existing) if merge && same_pair => existing.merge_from(metrics),
+                            _ => r.quality_result = Some(metrics),
+                        }
+                        r.quality_result_pair = Some(pair);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Video quality check cancelled.".into());
-                    }
-                    Err(err) => {
-                        view.notice = Some(err.to_string());
-                    }
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -630,7 +1329,7 @@ impl AnalyticsView {
                 .await;
             if let Some(path) = picked {
                 let _ = this.update(cx, |view, cx| {
-                    view.cancel_active_job();
+                    view.stash_results();
                     view.custom_file_path = Some(path);
                     view.selected_item_id = None;
                     view.generation = view.generation.wrapping_add(1);
@@ -656,6 +1355,7 @@ impl AnalyticsView {
                         view.quality_dist_override = Some(path);
                     }
                     view.quality_result = None;
+                    view.quality_result_pair = None;
                     cx.notify();
                 });
             }
@@ -678,11 +1378,16 @@ impl AnalyticsView {
             return;
         };
 
-        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
-        let bucket_secs = self.bitrate_bucket_secs.clamp(0.25, 10.0);
+        // `V` skips attached pictures such as cover art.
+        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "V:0" };
+        // The window is applied once both reports are in, so they share one.
+        let bucket_secs = 0.0;
+        let audio_stream = self.bitrate_audio_stream;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = if self.bitrate_audio_stream {
             "Analyzing audio packet bitrate…".into()
         } else {
@@ -700,27 +1405,63 @@ impl AnalyticsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.bitrate_result = Some(report);
-                        view.bitrate_encoded_result = None;
-                        view.bitrate_selected_bucket = None;
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(report) => (Some(report), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Bitrate analysis cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(report) = value {
+                        r.bitrate_result = Some(report);
+                        r.bitrate_encoded_result = None;
+                        r.bitrate_result_is_audio = audio_stream;
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Bitrate analysis cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.apply_bitrate_window();
+                    view.notice = notice;
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Longest duration among the loaded bitrate reports; the chart's shared seconds axis.
+    fn bitrate_axis_secs(&self) -> f64 {
+        self.bitrate_result
+            .iter()
+            .chain(self.bitrate_encoded_result.iter())
+            .map(|r| r.duration_secs)
+            .fold(0.0, f64::max)
+    }
+
+    /// The chosen averaging window if it's offered for the loaded duration, else the automatic
+    /// one (Swift `BitrateAnalysisView.windowSize`).
+    fn effective_bitrate_window(&self) -> f64 {
+        let duration = self.bitrate_axis_secs();
+        let choice = self.bitrate_bucket_secs;
+        if choice > 0.0
+            && bitrate_window_choices(duration)
+                .iter()
+                .any(|w| (w - choice).abs() < 1e-9)
+        {
+            choice
+        } else {
+            automatic_bitrate_window(duration)
+        }
+    }
+
+    /// Re-buckets the loaded reports for the current window without rescanning.
+    fn apply_bitrate_window(&mut self) {
+        let window = self.effective_bitrate_window();
+        for report in self
+            .bitrate_result
+            .iter_mut()
+            .chain(self.bitrate_encoded_result.iter_mut())
+        {
+            report.set_window(window);
+        }
+        self.bitrate_selected_bucket = None;
     }
 
     fn run_bitrate_compare_analysis(&mut self, cx: &mut Context<Self>) {
@@ -747,11 +1488,16 @@ impl AnalyticsView {
             return;
         };
 
-        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
-        let bucket_secs = self.bitrate_bucket_secs.clamp(0.25, 10.0);
+        // `V` skips attached pictures such as cover art.
+        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "V:0" };
+        // The window is applied once both reports are in, so they share one.
+        let bucket_secs = 0.0;
+        let audio_stream = self.bitrate_audio_stream;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = "Comparing Source vs. Encoded packet bitrate…".into();
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -767,22 +1513,20 @@ impl AnalyticsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok((src_rep, enc_rep)) => {
-                        view.bitrate_result = Some(src_rep);
-                        view.bitrate_encoded_result = Some(enc_rep);
-                        view.bitrate_selected_bucket = None;
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(reports) => (Some(reports), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Bitrate comparison cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some((src_rep, enc_rep)) = value {
+                        r.bitrate_result = Some(src_rep);
+                        r.bitrate_encoded_result = Some(enc_rep);
+                        r.bitrate_result_is_audio = audio_stream;
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Bitrate comparison cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.apply_bitrate_window();
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -805,11 +1549,26 @@ impl AnalyticsView {
             return;
         };
 
+        let selector = match self.audio_selector(AudioSlot::Peaks) {
+            Ok(sel) => sel,
+            Err(reason) => {
+                self.notice = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         let peak_th = self.audio_peak_threshold_dbfs;
+        let true_peak_th = self.audio_peak_true_peak.then_some(self.audio_peak_tp_threshold);
+        let context = ReportContext::new(&path, vec![selector_presentation(&selector)]);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
-        self.running_label = format!("Scanning audio peaks (threshold {peak_th:.1} dBFS)…");
+        self.running_item = run_item;
+        self.running_label = format!(
+            "Scanning audio peaks (threshold {peak_th:.1} dBFS){}…",
+            audio_target_suffix(&selector)
+        );
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -817,23 +1576,23 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_audio_peaks(&ffmpeg, &path, peak_th, cancel) })
+                .spawn(async move {
+                    analyze_audio_peaks_with_options(&ffmpeg, &path, peak_th, &selector, true_peak_th, cancel)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.audio_peak_result = Some(report);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(report) => (Some(report), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Audio peak scan cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(report) = value {
+                        r.audio_peak_result = Some(report);
+                        r.report_contexts.peaks = Some(ReportContext { timestamp_secs: amc_core::now_utc_secs(), ..context });
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Audio peak scan cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -856,10 +1615,20 @@ impl AnalyticsView {
             return;
         };
 
+        let selector = match self.audio_selector(AudioSlot::Phase) {
+            Ok(sel) => sel,
+            Err(reason) => {
+                self.notice = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
-        self.running_label = "Measuring stereo phase correlation…".into();
+        self.running_item = run_item;
+        self.running_label = format!("Measuring stereo phase correlation{}…", audio_target_suffix(&selector));
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -867,23 +1636,22 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_audio_phase(&ffmpeg, &path, 0.0, cancel) })
+                .spawn(async move {
+                    analyze_audio_phase_with_selector(&ffmpeg, &path, 0.0, &selector, cancel)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.audio_phase_result = Some(report);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(report) => (Some(report), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Phase analysis cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some(report) = value {
+                        r.audio_phase_result = Some(report);
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Phase analysis cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -908,7 +1676,9 @@ impl AnalyticsView {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
+        let run_item = self.results_owner();
         self.is_running = true;
+        self.running_item = run_item;
         self.running_label = "Detecting black frames, freezes & scene cuts…".into();
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -923,7 +1693,7 @@ impl AnalyticsView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    detect_video_events_with_options(
+                    let mut report = detect_video_events_with_thumbnails(
                         &ffmpeg,
                         &path,
                         black_min,
@@ -931,25 +1701,30 @@ impl AnalyticsView {
                         black_pix,
                         freeze_min,
                         scene_th,
+                        true,
                         cancel,
-                    )
+                    )?;
+                    let thumbs: Vec<Option<Arc<RenderImage>>> =
+                        std::mem::take(&mut report.scene_cut_thumbnails)
+                            .iter()
+                            .map(|jpg| png_bytes_to_render_image(jpg))
+                            .collect();
+                    Ok::<_, AnalyticsError>((report, thumbs))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
-                view.is_running = false;
-                view.cancel_flag = None;
-                match result {
-                    Ok(report) => {
-                        view.video_events_result = Some(report);
-                        view.notice = None;
+                let (value, notice) = match result {
+                    Ok(found) => (Some(found), None),
+                    Err(AnalyticsError::Cancelled) => (None, Some("Video event scan cancelled.".to_string())),
+                    Err(err) => (None, Some(err.to_string())),
+                };
+                if view.finish_job(run_gen, run_item, |r| {
+                    if let Some((report, thumbs)) = value {
+                        r.video_events_result = Some(report);
+                        r.scene_cut_thumbnails = thumbs;
                     }
-                    Err(AnalyticsError::Cancelled) => {
-                        view.notice = Some("Video event scan cancelled.".into());
-                    }
-                    Err(err) => view.notice = Some(err.to_string()),
+                }) {
+                    view.notice = notice;
                 }
                 cx.notify();
             });
@@ -986,6 +1761,71 @@ impl AnalyticsView {
             audio_phase: if inc_audio_phase { self.audio_phase_result.clone() } else { None },
             video_events: if inc_video_events { self.video_events_result.clone() } else { None },
         }
+    }
+
+    /// Whether the card has a finished result with its export context.
+    fn can_export_report(&self, kind: AnalysisReportKind) -> bool {
+        match kind {
+            AnalysisReportKind::Loudness => {
+                self.report_contexts.loudness.as_ref().is_some_and(|c| c.presentations.len() == self.loudness_reports.len())
+                    && !self.loudness_reports.is_empty()
+            }
+            AnalysisReportKind::Silence => self.report_contexts.silence.is_some() && self.silence_results.is_some(),
+            AnalysisReportKind::Peaks => self.report_contexts.peaks.is_some() && self.audio_peak_result.is_some(),
+        }
+    }
+
+    /// Saves one analysis as Swift's versioned JSON report (`<file>_loudness.json`,
+    /// `<file>_audio_silence.json`, `<file>_audio_peaks.json`).
+    fn export_analysis_report(&mut self, kind: AnalysisReportKind, cx: &mut Context<Self>) {
+        let contexts = &self.report_contexts;
+        let built = match kind {
+            AnalysisReportKind::Loudness => contexts.loudness.as_ref().map(|c| {
+                let results: Vec<(AnalysisPresentation, &LoudnessMeasurement)> =
+                    c.presentations.iter().copied().zip(self.loudness_reports.iter().map(|(_, m)| m)).collect();
+                (format!("{}_loudness.json", c.file_stem), loudness_report_json(&results, &c.file_name, c.timestamp_secs))
+            }),
+            AnalysisReportKind::Silence => contexts.silence.as_ref().zip(self.silence_results.as_ref()).map(|(c, intervals)| {
+                let (threshold, min_dur) = c.silence_settings.unwrap_or((self.silence_noise_db, self.silence_min_duration));
+                let presentation = c.presentations.first().copied().unwrap_or(AnalysisPresentation::Track(0));
+                (
+                    format!("{}_audio_silence.json", c.file_stem),
+                    silence_report_json(presentation, threshold, min_dur, intervals, &c.file_name, c.timestamp_secs),
+                )
+            }),
+            AnalysisReportKind::Peaks => contexts.peaks.as_ref().zip(self.audio_peak_result.as_ref()).map(|(c, report)| {
+                let presentation = c.presentations.first().copied().unwrap_or(AnalysisPresentation::Track(0));
+                (
+                    format!("{}_audio_peaks.json", c.file_stem),
+                    audio_peak_report_json(report, presentation, self.audio_peak_imbalance_threshold, &c.file_name, c.timestamp_secs),
+                )
+            }),
+        };
+        match built {
+            Some((name, Ok(json))) => self.save_text_export(name, json, cx),
+            Some((_, Err(reason))) => {
+                self.notice = Some(format!("Export failed: {reason}"));
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    fn report_export_button(&self, kind: AnalysisReportKind, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = match kind {
+            AnalysisReportKind::Loudness => "an-report-loudness",
+            AnalysisReportKind::Silence => "an-report-silence",
+            AnalysisReportKind::Peaks => "an-report-peaks",
+        };
+        self.can_export_report(kind).then(|| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .label("Export JSON")
+                .tooltip("Save this analysis as a versioned JSON report")
+                .on_click(cx.listener(move |this, _, _, cx| this.export_analysis_report(kind, cx)))
+                .into_any_element()
+        })
     }
 
     fn save_text_export(&mut self, default_name: String, contents: String, cx: &mut Context<Self>) {
@@ -1047,6 +1887,1122 @@ impl AnalyticsView {
             )
             .child(div().text_xs().text_color(muted).child(sub))
             .into_any_element()
+    }
+
+    /// Comparison summary, timing warnings and the "Additional Metrics" list shown under the
+    /// quality results (Swift `AnalyticsResultsView` comparison + `missingMetricsSection`).
+    /// Swift's "Analyze" picker: a whole track, a mono pair, or six mono tracks as 5.1. Hidden
+    /// when the file has fewer than two audio streams (nothing to choose).
+    fn render_audio_target_picker(&self, slot: AudioSlot, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let streams = self.audio_streams();
+        if streams.len() < 2 {
+            return None;
+        }
+        let theme_muted = cx.theme().muted_foreground;
+        let picker = self.audio_picker(slot).clone();
+        let mono: Vec<usize> = (0..streams.len()).filter(|&i| streams[i].channels == Some(1)).collect();
+        let tracks: Vec<usize> = (0..streams.len())
+            .filter(|&i| !slot.stereo_only() || streams[i].channels == Some(2))
+            .collect();
+        let mut kinds = Vec::new();
+        if !tracks.is_empty() {
+            kinds.push(AudioTargetKind::Track);
+        }
+        if mono.len() >= 2 {
+            kinds.push(AudioTargetKind::MonoPair);
+        }
+        if mono.len() >= 6 && !slot.stereo_only() {
+            kinds.push(AudioTargetKind::Surround51);
+        }
+        let error = self.audio_selector(slot).err();
+        let sid = slot.id();
+
+        let kind_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(theme_muted).child("Analyze:"))
+            .children(kinds.into_iter().enumerate().map(|(k, kind)| {
+                let b = Button::new(SharedString::from(format!("an-{sid}-kind-{k}")))
+                    .xsmall()
+                    .label(kind.label());
+                let b = if picker.kind == kind { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_audio_picker(slot, |p| p.kind = kind);
+                    cx.notify();
+                }))
+            }));
+
+        let detail = if picker.kind == AudioTargetKind::Track {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .children(tracks.into_iter().map(|idx| {
+                    let b = Button::new(SharedString::from(format!("an-{sid}-track-{idx}")))
+                        .xsmall()
+                        .label(audio_track_label(idx, &streams[idx]));
+                    let b = if picker.track == idx { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_audio_picker(slot, |p| p.track = idx);
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(picker.kind.roles().iter().enumerate().map(|(role_idx, role)| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(96.0))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme_muted)
+                                .child(*role),
+                        )
+                        .children(mono.iter().copied().map(|idx| {
+                            let b = Button::new(SharedString::from(format!(
+                                "an-{sid}-role-{role_idx}-{idx}"
+                            )))
+                            .xsmall()
+                            .label(format!("A{}", idx + 1))
+                            .tooltip(audio_track_label(idx, &streams[idx]));
+                            let b = if picker.mono[role_idx] == idx { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_audio_picker(slot, |p| p.mono[role_idx] = idx);
+                                cx.notify();
+                            }))
+                        }))
+                }))
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(kind_row)
+                .child(detail)
+                .when_some(error, |el, reason| {
+                    el.child(div().text_xs().text_color(rgb(0xfbbf24)).child(reason))
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Swift's "Audio analyses" cards: each measures one track, mono pair or 5.1 group as a
+    /// program. Hidden for the encoded output and for files with fewer than two audio streams.
+    fn render_loudness_analyses(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.loudness_use_encoded || self.audio_streams().len() < 2 {
+            return None;
+        }
+        let theme_muted = cx.theme().muted_foreground;
+        let removable = self.loudness_audio.len() > 1;
+        let cards: Vec<AnyElement> = (0..self.loudness_audio.len())
+            .map(|i| {
+                let slot = AudioSlot::Loudness(i);
+                let valid = self.audio_selector(slot).is_ok();
+                let caption = if self.loudness_audio[i].kind == AudioTargetKind::Track {
+                    "Measures every channel in this track."
+                } else {
+                    "Measures these mono tracks together as one program."
+                };
+                div()
+                    .flex_1()
+                    .min_w(px(300.0))
+                    .p_3()
+                    .rounded(design::radius::MD)
+                    .bg(design::surface::SUBSURFACE)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Analysis {}", i + 1)),
+                            )
+                            .when(removable, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("an-loud-remove-{i}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Remove")
+                                        .tooltip("Remove this analysis")
+                                        .disabled(self.is_running)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_loudness_analysis(i);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .children(self.render_audio_target_picker(slot, cx))
+                    .when(valid, |el| {
+                        el.child(div().text_xs().text_color(theme_muted).child(caption))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Audio analyses"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme_muted)
+                                        .child("Add an analysis for each track or channel group you want to measure."),
+                                ),
+                        )
+                        .child(
+                            Button::new("an-loud-add")
+                                .outline()
+                                .xsmall()
+                                .label("Add Analysis")
+                                .disabled(self.is_running)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_loudness_analysis();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().flex().flex_wrap().gap_2().children(cards))
+                .into_any_element(),
+        )
+    }
+
+    /// Report picker and Presentation / Integrated / True peak table when several programs
+    /// were measured (Swift `LoudnessAnalysisView` results section).
+    fn render_loudness_reports(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.loudness_reports.len() < 2 {
+            return None;
+        }
+        let theme_muted = cx.theme().muted_foreground;
+        let cell = |w: f32, text: String, bold: bool| {
+            div()
+                .w(px(w))
+                .flex_shrink_0()
+                .text_xs()
+                .truncate()
+                .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(theme_muted))
+                .child(text)
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme_muted).child("Report:"))
+                        .children(self.loudness_reports.iter().enumerate().map(|(i, (label, _))| {
+                            let b = Button::new(SharedString::from(format!("an-loud-report-{i}")))
+                                .xsmall()
+                                .label(label.clone());
+                            let b = if self.loudness_active == i { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((_, m)) = this.loudness_reports.get(i) {
+                                    this.loudness_result = Some(m.clone());
+                                    this.loudness_active = i;
+                                }
+                                cx.notify();
+                            }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(cell(240.0, "Presentation".into(), true))
+                                .child(cell(110.0, "Integrated".into(), true))
+                                .child(cell(110.0, "True peak".into(), true)),
+                        )
+                        .children(self.loudness_reports.iter().map(|(label, m)| {
+                            let integrated = if m.input_i <= -70.0 {
+                                "Below gate".to_string()
+                            } else {
+                                format!("{:.1} LUFS", m.input_i)
+                            };
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(cell(240.0, label.clone(), false))
+                                .child(cell(110.0, integrated, false))
+                                .child(cell(110.0, format!("{:.1} dBTP", m.input_tp), false))
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_muted)
+                        .child("Integrated loudness is gated over each complete selected program; it is not an average of the graph."),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// "Audio levels over time": sample peak bars with an RMS tick per window, on a -90..0
+    /// dBFS scale (Swift `LoudnessTimelineView` second chart). Click a bar to seek.
+    fn render_audio_levels_chart(&self, levels: &[amc_core::AudioLevelSample], cx: &mut Context<Self>) -> AnyElement {
+        const FLOOR_DB: f64 = -90.0;
+        const MAX_BARS: usize = 120;
+        let theme_muted = cx.theme().muted_foreground;
+        let frac = |db: Option<f64>| {
+            db.map_or(0.0, |db| ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0) as f32)
+        };
+        let bars = amc_core::downsample_audio_levels(levels, MAX_BARS);
+        let last_time = levels.last().map_or(0.0, |s| s.time_secs + 0.1);
+        let max_peak = levels.iter().filter_map(|s| s.peak_dbfs).reduce(f64::max);
+        let seek_item_id = self.selected_item_id;
+        let swatch = |color: u32, text: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgb(color)))
+                .child(text)
+        };
+        div()
+            .mt_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme_muted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Audio levels over time"))
+                            .child(swatch(0xa855f7, "Sample peak"))
+                            .child(swatch(0x2dd4bf, "RMS")),
+                    )
+                    .child(format!(
+                        "Max {} · 0:00 – {}",
+                        max_peak.map_or("−∞ dBFS".into(), |db| format!("{db:.1} dBFS")),
+                        format_duration(last_time)
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(74.0))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(design::surface::WELL)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .flex()
+                    .items_end()
+                    .gap(px(1.5))
+                    .children(bars.into_iter().enumerate().map(|(i, s)| {
+                        let t = s.time_secs;
+                        let peak_h = frac(s.peak_dbfs);
+                        let rms_h = s.rms_dbfs.map(|db| frac(Some(db)));
+                        div()
+                            .id(SharedString::from(format!("an-level-bar-{i}")))
+                            .flex_1()
+                            .h_full()
+                            .relative()
+                            .flex()
+                            .items_end()
+                            .cursor_pointer()
+                            .when_some(seek_item_id, |el, id| {
+                                el.on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AnalyticsEvent::SeekPreview { item_id: id, time_secs: t });
+                                }))
+                            })
+                            .child(div().w_full().h(relative(peak_h)).rounded(px(1.5)).bg(rgba(0xa855f7bb)))
+                            .when_some(rms_h, |col, h| {
+                                col.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom(relative(h))
+                                        .h(px(2.5))
+                                        .rounded(px(1.0))
+                                        .bg(rgb(0x2dd4bf)),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme_muted)
+                    .child("-90 dBFS")
+                    .child("0 dBFS"),
+            )
+            .child(div().text_xs().text_color(theme_muted).child(
+                "Peak and RMS use 100 ms windows across the selected channels. Values below -90 dBFS are shown at the chart floor.",
+            ))
+            .into_any_element()
+    }
+
+    /// Whole-source phase scope: one dot per non-empty mid/side bin, brighter with more samples
+    /// (log scale), mid up and side across (Swift `AudioPhaseAnalysisView.phaseScope`).
+    fn render_phase_scope(&self, scope: &amc_core::AudioPhaseScope, cx: &mut Context<Self>) -> AnyElement {
+        const SIZE: f32 = 120.0;
+        const DOT: f32 = 4.0;
+        let theme_muted = cx.theme().muted_foreground;
+        let dim = scope.dimension.max(2);
+        let max = scope.bins.iter().copied().max().unwrap_or(0).max(1) as f64;
+        let step = SIZE / (dim - 1) as f32;
+        let dots = scope.bins.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| {
+            let (row, col) = (i / dim, i % dim);
+            let strength = ((*n as f64).ln_1p() / max.ln_1p()) as f32;
+            div()
+                .absolute()
+                .left(px(col as f32 * step - DOT / 2.0))
+                .top(px((dim - 1 - row) as f32 * step - DOT / 2.0))
+                .w(px(DOT))
+                .h(px(DOT))
+                .rounded_full()
+                .bg(hsla(217.0 / 360.0, 0.91, 0.6, 0.2 + 0.8 * strength))
+        });
+        let caption = |text: &'static str| div().text_xs().text_color(theme_muted).child(text);
+        div()
+            .mt_1()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(caption("Mid"))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(SIZE))
+                            .h(px(SIZE))
+                            .flex_shrink_0()
+                            .bg(design::surface::WELL)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .child(div().absolute().left_0().right_0().top(px(SIZE / 2.0)).h(px(1.0)).bg(rgba(0x9ca3af66)))
+                            .child(div().absolute().top_0().bottom_0().left(px(SIZE / 2.0)).w(px(1.0)).bg(rgba(0x9ca3af66)))
+                            .children(dots),
+                    )
+                    .child(caption("Side")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Whole-source phase scope"))
+                    .child(caption(
+                        "Each dot shows source-sample density: matching channels form a vertical line; opposite polarity forms a horizontal line. Fixed ±1 full-scale axes; samples outside the display are clamped to its edges.",
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme_muted)
+                            .child(format!("Clamped samples: {}", scope.clipped_samples)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Peak marker mode, its threshold, and the channel difference threshold (Swift
+    /// `AudioPeakAnalysisView.settings`).
+    fn render_peak_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme_muted = cx.theme().muted_foreground;
+        let label = |text: &'static str| div().text_xs().text_color(theme_muted).child(text);
+        let true_peak = self.audio_peak_true_peak;
+        let mode_btn = |id: &'static str, text: &'static str, on: bool| {
+            let b = Button::new(id).xsmall().label(text);
+            if on { b.primary() } else { b.ghost() }
+        };
+        let thresholds: Vec<AnyElement> = if true_peak {
+            [3.0f64, 0.0, -1.0, -3.0, -6.0, -12.0, -20.0]
+                .into_iter()
+                .map(|db| {
+                    let active = (self.audio_peak_tp_threshold - db).abs() < 0.05;
+                    let b = Button::new(SharedString::from(format!("an-pktp-{db}")))
+                        .xsmall()
+                        .label(format!("{db:.0} dBTP"));
+                    let b = if active { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.audio_peak_tp_threshold = db;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                })
+                .collect()
+        } else {
+            [0.0f64, -0.5, -1.0, -3.0, -6.0, -12.0, -20.0]
+                .into_iter()
+                .map(|db| {
+                    let active = (self.audio_peak_threshold_dbfs - db).abs() < 0.05;
+                    let b = Button::new(SharedString::from(format!("an-pkth-{db}")))
+                        .xsmall()
+                        .label(format!("{db:.1} dBFS"));
+                    let b = if active { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.audio_peak_threshold_dbfs = db;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                })
+                .collect()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(label("Peak markers:"))
+                    .child(mode_btn("an-pk-sample", "Sample peak", !true_peak).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.audio_peak_true_peak = false;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        mode_btn("an-pk-true", "Estimated true peak", true_peak)
+                            .tooltip("4× oversampled estimate; runs a second pass")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.audio_peak_true_peak = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(label(if true_peak { "True-peak threshold:" } else { "Clip Threshold:" }))
+                    .children(thresholds),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(label("Channel difference threshold:"))
+                    .children([1.0f64, 3.0, 6.0, 10.0, 20.0].into_iter().map(|db| {
+                        let active = (self.audio_peak_imbalance_threshold - db).abs() < 0.05;
+                        let b = Button::new(SharedString::from(format!("an-pkimb-{db}")))
+                            .xsmall()
+                            .label(format!("{db:.0} dB"));
+                        let b = if active { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.audio_peak_imbalance_threshold = db;
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Channel levels table, channel difference verdict, and the peak intervals (Swift
+    /// `AudioPeakAnalysisView.intervalList`).
+    fn render_peak_details(&self, p: &AudioPeakReport, cx: &mut Context<Self>) -> AnyElement {
+        const MAX_ROWS: usize = 25;
+        let theme_muted = cx.theme().muted_foreground;
+        let count = p.channels.len();
+        let tp = p.true_peak.as_ref();
+        let cell = |w: f32, text: String, header: bool| {
+            div()
+                .w(px(w))
+                .flex_shrink_0()
+                .text_xs()
+                .when(header, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(theme_muted))
+                .child(text)
+        };
+        let level = |db: f64, unit: &str| {
+            if db <= -119.9 { format!("−∞ {unit}") } else { format!("{db:.1} {unit}") }
+        };
+        let (intervals, unit) = match tp {
+            Some(t) => (&t.channel_intervals, "dBTP"),
+            None => (&p.channel_intervals, "dBFS"),
+        };
+        let seek_item = self.selected_item_id;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(count > 0, |el| {
+                el.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Channel levels"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(cell(120.0, "Channel".into(), true))
+                            .child(cell(
+                                130.0,
+                                if tp.is_some() { "Estimated true peak" } else { "Sample peak" }.into(),
+                                true,
+                            ))
+                            .child(cell(130.0, "Whole-track RMS".into(), true)),
+                    )
+                    .children(p.channels.iter().enumerate().map(|(i, ch)| {
+                        let peak = match tp.and_then(|t| t.channel_peaks_dbtp.get(i)) {
+                            Some(db) => level(*db, "dBTP"),
+                            None => level(ch.peak_dbfs, "dBFS"),
+                        };
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(cell(120.0, peak_channel_name(ch.channel, count), false))
+                            .child(cell(130.0, peak, false))
+                            .child(cell(130.0, level(ch.rms_dbfs, "dBFS"), false))
+                    }))
+            })
+            .child(match p.imbalance_db {
+                Some(diff) => {
+                    let over = diff >= self.audio_peak_imbalance_threshold;
+                    div()
+                        .text_xs()
+                        .text_color(if over { Hsla::from(rgb(0xfbbf24)) } else { theme_muted })
+                        .child(format!(
+                            "{} ({:.1} dB)",
+                            if over {
+                                "Channel difference exceeds threshold"
+                            } else {
+                                "Channel difference is within threshold"
+                            },
+                            diff
+                        ))
+                }
+                None => div().text_xs().text_color(theme_muted).child("Channel comparison unavailable"),
+            })
+            .child(div().text_xs().text_color(theme_muted).child(
+                "Channel balance compares unweighted whole-track RMS across all decoded channels. Surround and LFE differences may be intentional.",
+            ))
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(match tp {
+                Some(t) => format!(
+                    "Estimated true-peak intervals (4× oversampled, ≥ {:.0} dBTP): {}",
+                    t.threshold_dbtp,
+                    intervals.len()
+                ),
+                None => format!("Peak intervals (≥ {:.1} dBFS): {}", p.clip_threshold_dbfs, intervals.len()),
+            }))
+            .when(intervals.is_empty(), |el| {
+                el.child(div().text_xs().text_color(theme_muted).child(if tp.is_some() {
+                    "No estimated true peaks meet this threshold."
+                } else {
+                    "No sample peaks meet this threshold."
+                }))
+            })
+            .children(intervals.iter().take(MAX_ROWS).enumerate().map(|(i, iv)| {
+                let start = iv.start_secs;
+                div()
+                    .id(SharedString::from(format!("an-pk-iv-{i}")))
+                    .flex()
+                    .gap_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(item_id) = seek_item {
+                            cx.emit(AnalyticsEvent::SeekPreview { item_id, time_secs: start });
+                        }
+                    }))
+                    .child(cell(160.0, format!("{} – {}", format_duration(iv.start_secs), format_duration(iv.end_secs)), false))
+                    .child(cell(120.0, peak_channel_name(iv.channel, count), false))
+                    .child(cell(100.0, level(iv.peak_dbfs, unit), false))
+            }))
+            .when(intervals.len() > MAX_ROWS, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_muted)
+                        .child(format!("…and {} more", intervals.len() - MAX_ROWS)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// "Averaging window" picker: Automatic plus the windows offered for the loaded duration.
+    fn render_bitrate_window_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme_muted = cx.theme().muted_foreground;
+        let loaded = self.bitrate_result.is_some();
+        let duration = self.bitrate_axis_secs();
+        let effective = self.effective_bitrate_window();
+        let auto_active = self.bitrate_bucket_secs <= 0.0
+            || (loaded && (effective - self.bitrate_bucket_secs).abs() > 1e-9);
+        let auto_label = if loaded {
+            format!("Automatic ({})", bitrate_window_label(automatic_bitrate_window(duration)))
+        } else {
+            "Automatic".to_string()
+        };
+        let auto_btn = Button::new("an-br-win-auto")
+            .xsmall()
+            .label(auto_label)
+            .tooltip("Keeps the chart at or below 1,000 windows");
+        let auto_btn = if auto_active { auto_btn.primary() } else { auto_btn.ghost() };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(theme_muted).child("Averaging window:"))
+            .child(auto_btn.on_click(cx.listener(|this, _, _, cx| {
+                this.bitrate_bucket_secs = 0.0;
+                this.apply_bitrate_window();
+                cx.notify();
+            })))
+            .children(bitrate_window_choices(duration).into_iter().enumerate().map(|(widx, secs)| {
+                let active = !auto_active && (self.bitrate_bucket_secs - secs).abs() < 1e-9;
+                let b = Button::new(("an-br-win", widx))
+                    .xsmall()
+                    .label(bitrate_window_label(secs))
+                    .tooltip("Bitrate averaging window");
+                let b = if active { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    this.bitrate_bucket_secs = secs;
+                    this.apply_bitrate_window();
+                    cx.notify();
+                }))
+            }))
+            .into_any_element()
+    }
+
+    /// Bitrate chart on one seconds axis (each file from its own first frame) plus the
+    /// per-file summary table (Swift `BitrateChart` + `BitrateAnalysisView.summary`).
+    fn render_bitrate_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        const MAX_BARS: usize = 120;
+        struct Bar {
+            start_secs: f64,
+            src: Option<(u64, u32)>,
+            enc: Option<(u64, u32)>,
+        }
+        let Some(br) = self.bitrate_result.as_ref() else {
+            return div().into_any_element();
+        };
+        let theme_muted = cx.theme().muted_foreground;
+        let enc_opt = self.bitrate_encoded_result.as_ref();
+        let is_video = !self.bitrate_result_is_audio;
+        let axis = self.bitrate_axis_secs().max(0.001);
+        let window = if br.window_secs > 0.0 { br.window_secs } else { axis };
+        let total_windows = br
+            .buckets
+            .len()
+            .max(enc_opt.map_or(0, |e| e.buckets.len()))
+            .max(1);
+        // Both reports share the window, so bucket i covers the same seconds in each.
+        let per_bar = total_windows.div_ceil(MAX_BARS).max(1);
+        let bar_count = total_windows.div_ceil(per_bar);
+        let slot_secs = per_bar as f64 * window;
+        let peak_ref = (br.max_bps.max(enc_opt.map_or(0, |e| e.max_bps)).max(1) as f64 * 1.08) as f32;
+        let slot = |r: &BitrateAnalysisReport, i: usize| -> Option<(u64, u32)> {
+            let range = r.buckets.get(i * per_bar..((i + 1) * per_bar).min(r.buckets.len()))?;
+            (!range.is_empty()).then(|| {
+                (
+                    range.iter().map(|b| b.bitrate_bps).max().unwrap_or(0),
+                    range.iter().map(|b| b.keyframe_count).sum(),
+                )
+            })
+        };
+        let bars: Vec<Bar> = (0..bar_count)
+            .map(|i| Bar {
+                start_secs: i as f64 * slot_secs,
+                src: slot(br, i),
+                enc: enc_opt.and_then(|e| slot(e, i)),
+            })
+            .collect();
+        let height = |bps: u64| -> f32 {
+            let h = (bps as f32 / peak_ref).clamp(0.0, 1.0);
+            if bps > 0 { h.max(0.02) } else { 0.0 }
+        };
+        let show_kf = self.bitrate_show_keyframes && is_video;
+        let seek_item_id = self.selected_item_id;
+        let sel_idx = self.bitrate_selected_bucket.filter(|&i| i < bars.len());
+
+        let readout = sel_idx.map(|i| {
+            let bar = &bars[i];
+            let when = if per_bar == 1 {
+                format!("{:.2} s", bar.start_secs)
+            } else {
+                format!(
+                    "Peak window in {:.1}–{:.1} s",
+                    bar.start_secs,
+                    (bar.start_secs + slot_secs).min(axis)
+                )
+            };
+            let value = |v: Option<(u64, u32)>| v.map_or("—".to_string(), |(bps, _)| format_bitrate(bps));
+            let mut parts = vec![when, format!("Source: {}", value(bar.src))];
+            if enc_opt.is_some() {
+                parts.push(format!("Encoded: {}", value(bar.enc)));
+            }
+            if is_video {
+                parts.push(format!("{} KF", bar.src.map_or(0, |(_, k)| k)));
+            }
+            parts.join(" · ")
+        });
+        let legend = if enc_opt.is_some() {
+            "Blue = Source · Green = Encoded · Lines = averages · Amber = Keyframes · Click a bar to seek"
+        } else {
+            "Yellow line = Average bitrate · Amber = Keyframes · Click a bar to seek"
+        };
+        let mut range_label = format!(
+            "0:00 – {} · {} window",
+            format_duration(axis),
+            bitrate_window_label(window)
+        );
+        if per_bar > 1 {
+            range_label.push_str(&format!(" · {per_bar} windows per bar"));
+        }
+
+        let mut series: Vec<(&'static str, Rgba, &BitrateAnalysisReport)> =
+            vec![("Source", rgb(0x3b82f6), br)];
+        if let Some(enc) = enc_opt {
+            series.push(("Encoded", rgb(0x22c55e), enc));
+        }
+        let header = |w: f32, label: &'static str| {
+            div()
+                .w(px(w))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme_muted)
+                .child(label)
+        };
+        let cell = |w: f32, value: String| div().w(px(w)).flex_shrink_0().text_sm().child(value);
+        let table = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(header(96.0, "File"))
+                    .child(header(104.0, "Average"))
+                    .child(header(104.0, "Peak"))
+                    .child(header(104.0, "Lowest"))
+                    .when(is_video, |el| {
+                        el.child(header(118.0, "Keyframe interval"))
+                            .child(header(80.0, "Keyframes"))
+                    })
+                    .child(header(90.0, "Size")),
+            )
+            .children(series.iter().map(|(name, color, r)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(8.0)).rounded_full().bg(*color))
+                            .child(div().text_sm().child(*name)),
+                    )
+                    .child(cell(104.0, format_bitrate(r.average_bps)))
+                    .child(cell(104.0, format_bitrate(r.max_bps)))
+                    .child(cell(104.0, format_bitrate(r.min_bps)))
+                    .when(is_video, |el| {
+                        el.child(cell(118.0, r.keyframe_interval_label()))
+                            .child(cell(80.0, r.total_keyframes.to_string()))
+                    })
+                    .child(cell(90.0, format_bytes(r.total_bytes)))
+            }));
+        let ratio_note = enc_opt.filter(|_| br.average_bps > 0).map(|enc| {
+            format!(
+                "Encoded average is {:.1}% of the source average.",
+                enc.average_bps as f64 / br.average_bps as f64 * 100.0
+            )
+        });
+
+        let avg_line = |r: &BitrateAnalysisReport, color: u32| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(relative((r.average_bps as f32 / peak_ref).clamp(0.0, 0.98)))
+                .h(px(1.5))
+                .bg(rgba(color))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme_muted)
+                    .child(readout.unwrap_or_else(|| legend.to_string()))
+                    .child(range_label),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(82.0))
+                    .px_2()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .bg(design::surface::WELL)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .relative()
+                    .flex()
+                    .items_end()
+                    .gap(px(if bar_count > 96 { 1.0 } else { 2.0 }))
+                    .children(bars.into_iter().enumerate().map(|(i, bar)| {
+                        let is_sel = sel_idx == Some(i);
+                        let t = bar.start_secs;
+                        div()
+                            .id(SharedString::from(format!("an-br-bar-{i}")))
+                            .flex_1()
+                            .h_full()
+                            .relative()
+                            .flex()
+                            .items_end()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bitrate_selected_bucket = Some(i);
+                                if let Some(id) = seek_item_id {
+                                    cx.emit(AnalyticsEvent::SeekPreview {
+                                        item_id: id,
+                                        time_secs: t,
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                            .when_some(bar.src, |el, (bps, _)| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .h(relative(height(bps)))
+                                        .rounded(px(2.0))
+                                        .bg(if is_sel { rgb(0x60a5fa) } else { rgb(0x3b82f6) }),
+                                )
+                            })
+                            .when_some(bar.enc, |el, (bps, _)| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(relative(height(bps)))
+                                        .rounded(px(2.0))
+                                        .bg(rgba(0x22c55ecc)),
+                                )
+                            })
+                            .when(show_kf && bar.src.is_some_and(|(_, k)| k > 0), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(3.0))
+                                        .rounded(px(1.0))
+                                        .bg(rgba(0xfbbf24cc)),
+                                )
+                            })
+                            .when(show_kf && bar.enc.is_some_and(|(_, k)| k > 0), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.0))
+                                        .rounded(px(1.0))
+                                        .bg(rgba(0x86efacaa)),
+                                )
+                            })
+                    }))
+                    .child(avg_line(br, 0xfacc15aa))
+                    .when_some(enc_opt, |el, enc| el.child(avg_line(enc, 0x86efacaa))),
+            )
+            .child(table)
+            .when_some(ratio_note, |el, note| {
+                el.child(div().text_xs().text_color(theme_muted).child(note))
+            })
+            .when(enc_opt.is_some(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_muted)
+                        .child("Each file is plotted from its own first frame, so a trimmed output starts at its trim-in point."),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_quality_comparison(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(q) = self.quality_result.as_ref() else {
+            return Vec::new();
+        };
+        let muted = cx.theme().muted_foreground;
+        let mut out = Vec::new();
+        if let Some(c) = &q.comparison {
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("Comparison: {}", c.summary()))
+                    .into_any_element(),
+            );
+            for w in &c.warnings {
+                out.push(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xfbbf24))
+                        .child(format!("⚠ {w}"))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let missing: Vec<QualityMetricKind> = QualityMetricKind::ALL
+            .into_iter()
+            .filter(|k| !k.is_measured(q))
+            .collect();
+        if missing.is_empty() {
+            return out;
+        }
+        let runnable: Vec<QualityMetricKind> = missing
+            .iter()
+            .copied()
+            .filter(|k| self.metric_available(*k))
+            .collect();
+        let busy = self.is_running;
+        let mut section = div()
+            .mt_1()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("Additional Metrics"),
+            );
+        for kind in missing {
+            let available = self.metric_available(kind);
+            section = section.child(
+                div()
+                    .p_2()
+                    .rounded(design::radius::MD)
+                    .bg(design::surface::SUBSURFACE)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(kind.label()))
+                            .child(div().text_xs().text_color(muted).child(kind.description())),
+                    )
+                    .child(if available {
+                        Button::new(SharedString::from(format!("an-q-add-{}", kind.label())))
+                            .outline()
+                            .xsmall()
+                            .label("Run")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_quality_run(vec![kind], true, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Tool unavailable")
+                            .into_any_element()
+                    }),
+            );
+        }
+        if runnable.len() > 1 {
+            section = section.child(
+                div().child(
+                    Button::new("an-q-add-all")
+                        .outline()
+                        .xsmall()
+                        .label("Run All")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_quality_run(runnable.clone(), true, cx);
+                        })),
+                ),
+            );
+        }
+        out.push(section.into_any_element());
+        out
     }
 }
 
@@ -1196,7 +3152,7 @@ impl Render for AnalyticsView {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0x93c5fd))
-                                        .child(self.running_label.clone()),
+                                        .child(self.running_label_with_clip()),
                                 )
                                 .child(
                                     Button::new("analytics-cancel")
@@ -1256,16 +3212,20 @@ impl Render for AnalyticsView {
                                 self.custom_file_path.is_none() && selected_id == Some(id);
                             let btn = Button::new(SharedString::from(format!("an-clip-{id}")))
                                 .xsmall()
-                                .disabled(self.is_running)
                                 .label(item.label.clone());
                             let btn = if active { btn.primary() } else { btn.ghost() };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if active {
+                                    return;
+                                }
+                                this.stash_results();
                                 this.selected_item_id = Some(id);
                                 this.custom_file_path = None;
                                 this.quality_ref_override = None;
                                 this.quality_dist_override = None;
                                 this.generation = this.generation.wrapping_add(1);
                                 this.clear_results();
+                                this.restore_results();
                                 cx.notify();
                             }))
                         })),
@@ -1531,6 +3491,7 @@ impl Render for AnalyticsView {
                                                     })
                                                 },
                                             )
+                                            .children(self.report_export_button(AnalysisReportKind::Loudness, cx))
                                             .child(
                                                 Button::new("an-run-loudness")
                                                     .primary()
@@ -1545,6 +3506,7 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
+                            .children(self.render_loudness_analyses(cx))
                             // Target standard pills
                             .child(
                                 div()
@@ -1573,6 +3535,7 @@ impl Render for AnalyticsView {
                                         }))
                                     })),
                             )
+                            .children(self.render_loudness_reports(cx))
                             // Visual LUFS meter + metrics when available
                             .when_some(self.loudness_result.clone(), |el, m| {
                                 let meets = m.meets_target(&target_cfg, 1.0);
@@ -1810,6 +3773,9 @@ impl Render for AnalyticsView {
                                                         )
                                                     }),
                                             )
+                                        })
+                                        .when(!m.levels.is_empty(), |el| {
+                                            el.child(self.render_audio_levels_chart(&m.levels, cx))
                                         }),
                                 )
                             }),
@@ -1877,12 +3843,15 @@ impl Render for AnalyticsView {
                                                         )),
                                                 )
                                             })
+                                            .children(self.report_export_button(AnalysisReportKind::Silence, cx))
                                             .child(
                                                 Button::new("an-run-silence")
                                                     .primary()
                                                     .small()
                                                     .disabled(
-                                                        self.is_running || active_path.is_none(),
+                                                        self.is_running
+                                                            || active_path.is_none()
+                                                            || self.audio_selector(AudioSlot::Silence).is_err(),
                                                     )
                                                     .label("Scan Silence")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1891,6 +3860,7 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
+                            .children(self.render_audio_target_picker(AudioSlot::Silence, cx))
                             // Threshold + min duration pills
                             .child(
                                 div()
@@ -2374,6 +4344,21 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
+                            .when_some(self.quality_source_range(), |el, r| {
+                                let end = r
+                                    .end
+                                    .map(format_duration)
+                                    .unwrap_or_else(|| "end".to_string());
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme_muted)
+                                        .child(format!(
+                                            "Source range from the encode's trim: {} – {end}",
+                                            format_duration(r.start)
+                                        )),
+                                )
+                            })
                             // Results tiles
                             .when_some(self.quality_result.clone(), |el, q| {
                                 let psnr_str = match q.psnr_avg {
@@ -2489,6 +4474,12 @@ impl Render for AnalyticsView {
                                 )
                                 // Per-frame Quality Timeline Inspection (Swift QualityInspectionView parity)
                                 .when(!q.frame_samples.is_empty(), |el| {
+                                    // Chart times are encode-relative; the preview plays the source.
+                                    let seek_offset = q
+                                        .comparison
+                                        .as_ref()
+                                        .map(|c| c.source_range.start)
+                                        .unwrap_or(0.0);
                                     let has_vmaf = q.frame_samples.iter().any(|s| s.vmaf.is_some());
                                     let has_psnr = q.frame_samples.iter().any(|s| s.psnr.is_some());
                                     let has_ssim = q.frame_samples.iter().any(|s| s.ssim.is_some());
@@ -2709,7 +4700,7 @@ impl Render for AnalyticsView {
                                                                             .on_click(cx.listener(move |_, _, _, cx| {
                                                                                 cx.emit(AnalyticsEvent::SeekPreview {
                                                                                     item_id: id,
-                                                                                    time_secs: seek_t,
+                                                                                    time_secs: seek_t + seek_offset,
                                                                                 });
                                                                             })),
                                                                     )
@@ -2742,7 +4733,7 @@ impl Render for AnalyticsView {
                                                                 el.on_click(cx.listener(move |_, _, _, cx| {
                                                                     cx.emit(AnalyticsEvent::SeekPreview {
                                                                         item_id: id,
-                                                                        time_secs: t,
+                                                                        time_secs: t + seek_offset,
                                                                     });
                                                                 }))
                                                             })
@@ -2778,7 +4769,7 @@ impl Render for AnalyticsView {
                                                                     b.on_click(cx.listener(move |_, _, _, cx| {
                                                                         cx.emit(AnalyticsEvent::SeekPreview {
                                                                             item_id: id,
-                                                                            time_secs: t,
+                                                                            time_secs: t + seek_offset,
                                                                         });
                                                                     }))
                                                                 } else {
@@ -2790,7 +4781,8 @@ impl Render for AnalyticsView {
                                             }),
                                     )
                                 })
-                            }),
+                            })
+                            .children(self.render_quality_comparison(cx)),
                     )
                     // 4. Bitrate Profile & GOP Analysis
                     .child(
@@ -2824,7 +4816,7 @@ impl Render for AnalyticsView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme_muted)
-                                                    .child("Per-second video packet bitrate distribution, peaks, and keyframe cadence."),
+                                                    .child("Packet sizes are read from the container without decoding. Each bar is the average bitrate over one window."),
                                             ),
                                     )
                                     .child(
@@ -2854,23 +4846,6 @@ impl Render for AnalyticsView {
                                                     cx.notify();
                                                 }))
                                             })
-                                            .children(
-                                                [(0.5, "0.5s"), (1.0, "1s"), (2.0, "2s"), (5.0, "5s")]
-                                                    .into_iter()
-                                                    .enumerate()
-                                                    .map(|(widx, (secs, lbl))| {
-                                                        let active = (self.bitrate_bucket_secs - secs).abs() < 0.05;
-                                                        let b = Button::new(("an-br-win", widx))
-                                                            .xsmall()
-                                                            .label(lbl)
-                                                            .tooltip("Bitrate averaging window");
-                                                        let b = if active { b.primary() } else { b.ghost() };
-                                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.bitrate_bucket_secs = secs;
-                                                            cx.notify();
-                                                        }))
-                                                    }),
-                                            )
                                             .child({
                                                 let show_kf = self.bitrate_show_keyframes;
                                                 let b = Button::new("an-br-kf")
@@ -2911,200 +4886,9 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
-                            .when_some(self.bitrate_result.clone(), |el, br| {
-                                let enc_opt = self.bitrate_encoded_result.clone();
-                                let peak_ref = br
-                                    .max_bps
-                                    .max(enc_opt.as_ref().map(|e| e.max_bps).unwrap_or(0))
-                                    .max(1) as f32;
-                                let avg_line_bottom = (br.average_bps as f32 / peak_ref).clamp(0.05, 0.98);
-                                let bar_count = br.buckets.len().min(96);
-                                let step = (br.buckets.len() as f32 / bar_count.max(1) as f32).max(1.0);
-                                let show_kf = self.bitrate_show_keyframes;
-                                let seek_item_id = self.selected_item_id;
-                                let sel_idx = self.bitrate_selected_bucket;
-                                let bars: Vec<(usize, usize, f64, f32, Option<f32>, u32)> = (0..bar_count)
-                                    .map(|i| {
-                                        let idx = ((i as f32 * step).floor() as usize)
-                                            .min(br.buckets.len().saturating_sub(1));
-                                        let bucket = &br.buckets[idx];
-                                        let h = (bucket.bitrate_bps as f32 / peak_ref).clamp(0.05, 1.0);
-                                        let enc_h = enc_opt.as_ref().and_then(|enc| {
-                                            if enc.buckets.is_empty() {
-                                                return None;
-                                            }
-                                            let e_idx = ((i as f32 / bar_count.max(1) as f32) * enc.buckets.len() as f32)
-                                                .floor()
-                                                .min((enc.buckets.len() - 1) as f32) as usize;
-                                            Some((enc.buckets[e_idx].bitrate_bps as f32 / peak_ref).clamp(0.05, 1.0))
-                                        });
-                                        (i, idx, bucket.start_secs, h, enc_h, bucket.keyframe_count)
-                                    })
-                                    .collect();
-                                let selected_readout = sel_idx.and_then(|sel_i| br.buckets.get(sel_i).map(|b| (sel_i, b))).map(|(sel_i, b)| {
-                                    let enc_part = enc_opt
-                                        .as_ref()
-                                        .and_then(|enc| {
-                                            if enc.buckets.is_empty() || br.buckets.is_empty() {
-                                                return None;
-                                            }
-                                            let e_idx = ((sel_i as f64 / br.buckets.len() as f64)
-                                                * enc.buckets.len() as f64)
-                                                .floor()
-                                                .min((enc.buckets.len() - 1) as f64)
-                                                as usize;
-                                            enc.buckets
-                                                .get(e_idx)
-                                                .map(|eb| format!(" · Encoded: {}", format_bitrate(eb.bitrate_bps)))
-                                        })
-                                        .unwrap_or_default();
-                                    format!(
-                                        "Selected {} · Source: {}{enc_part} · {} KF",
-                                        format_duration(b.start_secs),
-                                        format_bitrate(b.bitrate_bps),
-                                        b.keyframe_count
-                                    )
-                                });
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .child(self.metric_tile(
-                                            if enc_opt.is_some() { "Source Avg Bitrate" } else { "Average Bitrate" },
-                                            format_bitrate(br.average_bps),
-                                            format!("{} packets", br.total_packets),
-                                            Some(rgb(0x93c5fd)),
-                                            cx,
-                                        ))
-                                        .when_some(enc_opt.clone(), |el, enc| {
-                                            let ratio = if br.average_bps > 0 {
-                                                (enc.average_bps as f64 / br.average_bps as f64) * 100.0
-                                            } else {
-                                                0.0
-                                            };
-                                            el.child(self.metric_tile(
-                                                "Encoded Avg Bitrate",
-                                                format_bitrate(enc.average_bps),
-                                                format!("{ratio:.1}% of source · Peak {}", format_bitrate(enc.max_bps)),
-                                                Some(rgb(0x4ade80)),
-                                                cx,
-                                            ))
-                                        })
-                                        .child(self.metric_tile(
-                                            "Peak 1s Window",
-                                            format_bitrate(br.max_bps),
-                                            format!("Min {}", format_bitrate(br.min_bps)),
-                                            Some(rgb(0xfbbf24)),
-                                            cx,
-                                        ))
-                                        .child(self.metric_tile(
-                                            "Keyframes / GOP",
-                                            format!("{} I-frames", br.total_keyframes),
-                                            br.average_gop_secs
-                                                .map(|g| format!("Avg GOP {g:.2}s"))
-                                                .unwrap_or_else(|| "Single GOP".into()),
-                                            Some(rgb(0x86efac)),
-                                            cx,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(theme_muted)
-                                        .child(selected_readout.unwrap_or_else(|| {
-                                            if enc_opt.is_some() {
-                                                "Blue = Source · Green = Encoded · Amber dots = Keyframes · Click any bar to seek".to_string()
-                                            } else {
-                                                "Yellow line = Average bitrate · Amber dots = Keyframes · Click any bar to seek".to_string()
-                                            }
-                                        }))
-                                        .child(format!("0:00 – {}", format_duration(br.duration_secs))),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(82.0))
-                                        .px_2()
-                                        .py_2()
-                                        .rounded(px(6.0))
-                                        .bg(design::surface::WELL)
-                                        .border(design::HAIRLINE)
-                                        .border_color(design::ring::SUBTLE)
-                                        .relative()
-                                        .flex()
-                                        .items_end()
-                                        .gap(px(2.0))
-                                        .children(bars.into_iter().map(|(i, orig_idx, t, h, enc_h, kfs)| {
-                                            let is_sel = sel_idx == Some(orig_idx);
-                                            div()
-                                                .id(SharedString::from(format!("an-br-bar-{i}")))
-                                                .flex_1()
-                                                .h_full()
-                                                .relative()
-                                                .flex()
-                                                .items_end()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.bitrate_selected_bucket = Some(orig_idx);
-                                                    if let Some(id) = seek_item_id {
-                                                        cx.emit(AnalyticsEvent::SeekPreview {
-                                                            item_id: id,
-                                                            time_secs: t,
-                                                        });
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(relative(h))
-                                                        .rounded(px(2.0))
-                                                        .bg(if is_sel {
-                                                            rgb(0x60a5fa)
-                                                        } else {
-                                                            rgb(0x3b82f6)
-                                                        }),
-                                                )
-                                                .when_some(enc_h, |el, eh| {
-                                                    el.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom_0()
-                                                            .left_0()
-                                                            .right_0()
-                                                            .h(relative(eh))
-                                                            .rounded(px(2.0))
-                                                            .bg(rgba(0x22c55ecc)),
-                                                    )
-                                                })
-                                                .when(show_kf && kfs > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .absolute()
-                                                            .top_0()
-                                                            .left_0()
-                                                            .right_0()
-                                                            .h(px(3.0))
-                                                            .rounded(px(1.0))
-                                                            .bg(rgba(0xfbbf24cc)),
-                                                    )
-                                                })
-                                        }))
-                                        // Average bitrate reference line
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .bottom(relative(avg_line_bottom))
-                                                .h(px(1.5))
-                                                .bg(rgba(0xfacc15aa)),
-                                        ),
-                                )
+                            .child(self.render_bitrate_window_picker(cx))
+                            .when(self.bitrate_result.is_some(), |el| {
+                                el.child(self.render_bitrate_results(cx))
                             }),
                     )
                     // 5. Audio Peak/Clipping & Stereo Phase Correlation
@@ -3139,46 +4923,25 @@ impl Render for AnalyticsView {
                                                     .child("Audio Peak & Clipping"),
                                             )
                                             .child(
+                                                div().flex().items_center().gap_1().children(
+                                                    self.report_export_button(AnalysisReportKind::Peaks, cx),
+                                                ).child(
                                                 Button::new("an-run-peak")
                                                     .primary()
                                                     .small()
-                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .disabled(
+                                                        self.is_running
+                                                            || active_path.is_none()
+                                                            || self.audio_selector(AudioSlot::Peaks).is_err(),
+                                                    )
                                                     .label("Scan Peaks")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.run_audio_peak_analysis(cx);
                                                     })),
-                                            ),
+                                            )),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme_muted)
-                                                    .child("Clip Threshold:"),
-                                            )
-                                            .children(
-                                                [0.0f64, -0.5, -1.0, -3.0, -6.0, -12.0, -20.0]
-                                                    .into_iter()
-                                                    .map(|db| {
-                                                        let active = (self.audio_peak_threshold_dbfs - db).abs() < 0.05;
-                                                        let b = Button::new(SharedString::from(
-                                                            format!("an-pkth-{db}"),
-                                                        ))
-                                                        .xsmall()
-                                                        .label(format!("{db:.1} dBFS"));
-                                                        let b = if active { b.primary() } else { b.ghost() };
-                                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.audio_peak_threshold_dbfs = db;
-                                                            cx.notify();
-                                                        }))
-                                                    }),
-                                            ),
-                                    )
+                                    .children(self.render_audio_target_picker(AudioSlot::Peaks, cx))
+                                    .child(self.render_peak_controls(cx))
                                     .when_some(self.audio_peak_result.clone(), |el, p| {
                                         let peak_bars = downsample_audio_peak_bars_timed(&p, 64);
                                         let sel_for_peak = self.selected_item_id;
@@ -3226,6 +4989,21 @@ impl Render for AnalyticsView {
                                                     }),
                                                     cx,
                                                 ))
+                                                .when_some(p.true_peak.clone(), |row, tp| {
+                                                    let over = !tp.channel_intervals.is_empty();
+                                                    row.child(self.metric_tile(
+                                                        "Est. True Peak",
+                                                        format!("{:.2} dBTP", tp.max_dbtp),
+                                                        format!(
+                                                            "{} intervals >= {:.0} dBTP ({} kHz)",
+                                                            tp.channel_intervals.len(),
+                                                            tp.threshold_dbtp,
+                                                            tp.measurement_sample_rate / 1000
+                                                        ),
+                                                        Some(if over { rgb(0xf87171) } else { rgb(0x86efac) }),
+                                                        cx,
+                                                    ))
+                                                })
                                                 .when_some(p.channel_balance_db, |row, bal| {
                                                     let sub = match (p.left_rms_dbfs, p.right_rms_dbfs) {
                                                         (Some(l), Some(r)) => {
@@ -3291,6 +5069,7 @@ impl Render for AnalyticsView {
                                                     )),
                                             )
                                         })
+                                        .child(self.render_peak_details(&p, cx))
                                     }),
                             )
                             .child(
@@ -3321,13 +5100,18 @@ impl Render for AnalyticsView {
                                                 Button::new("an-run-phase")
                                                     .primary()
                                                     .small()
-                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .disabled(
+                                                        self.is_running
+                                                            || active_path.is_none()
+                                                            || self.audio_selector(AudioSlot::Phase).is_err(),
+                                                    )
                                                     .label("Measure Phase")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.run_audio_phase_analysis(cx);
                                                     })),
                                             ),
                                     )
+                                    .children(self.render_audio_target_picker(AudioSlot::Phase, cx))
                                     .when_some(self.audio_phase_result.clone(), |el, ph| {
                                         let bad = ph.out_of_phase_percent > 1.0;
                                         let phase_bars = downsample_phase_bars_timed(&ph.samples, 64);
@@ -3522,6 +5306,9 @@ impl Render for AnalyticsView {
                                                     )),
                                             )
                                         })
+                                        .when_some(ph.scope.clone(), |col, scope| {
+                                            col.child(self.render_phase_scope(&scope, cx))
+                                        })
                                     }),
                             ),
                     )
@@ -3642,12 +5429,13 @@ impl Render for AnalyticsView {
                                                     .unwrap_or("source")
                                                     .to_string();
                                                 let src_name_cuts = src_name.clone();
-                                                let export_fps = self
-                                                    .selected_item_id
-                                                    .and_then(|id| self.items.iter().find(|i| i.id == id))
-                                                    .and_then(|i| i.fps)
-                                                    .filter(|f| f.is_finite() && *f > 0.0)
-                                                    .unwrap_or(25.0);
+                                                let export_fps = ev_edl.effective_fps(
+                                                    self.selected_item_id
+                                                        .and_then(|id| self.items.iter().find(|i| i.id == id))
+                                                        .and_then(|i| i.fps)
+                                                        .filter(|f| f.is_finite() && *f > 0.0)
+                                                        .unwrap_or(25.0),
+                                                );
                                                 let src_stem = active_path
                                                     .as_ref()
                                                     .and_then(|p| p.file_stem())
@@ -3852,6 +5640,15 @@ impl Render for AnalyticsView {
                                     })
                                     .cloned()
                                     .collect();
+                                let ev_report = &ev;
+                                // Scene cut start time → its thumbnail (thumbnails follow cut order).
+                                let cut_thumbs: std::collections::HashMap<u64, Arc<RenderImage>> = ev
+                                    .events
+                                    .iter()
+                                    .filter(|e| e.kind == VideoEventKind::SceneCut)
+                                    .zip(self.scene_cut_thumbnails.iter())
+                                    .filter_map(|(e, t)| t.clone().map(|t| (e.start_secs.to_bits(), t)))
+                                    .collect();
                                 el.child(
                                     div()
                                         .flex()
@@ -3990,14 +5787,17 @@ impl Render for AnalyticsView {
                                                         .selected_item()
                                                         .and_then(|i| i.fps)
                                                         .unwrap_or(25.0);
+                                                    let tc = |secs: f64| {
+                                                        ev_report.display_timecode(secs, ev_fps)
+                                                    };
                                                     let span = e
                                                         .end_secs
                                                         .map(|end| {
                                                             format!(
                                                                 "{} ({}) → {} ({}) · {:.2}s",
-                                                                format_timecode(e.start_secs, ev_fps),
+                                                                tc(e.start_secs),
                                                                 format_duration(e.start_secs),
-                                                                format_timecode(end, ev_fps),
+                                                                tc(end),
                                                                 format_duration(end),
                                                                 e.duration_secs()
                                                             )
@@ -4005,7 +5805,7 @@ impl Render for AnalyticsView {
                                                         .unwrap_or_else(|| {
                                                             format!(
                                                                 "{} ({})",
-                                                                format_timecode(e.start_secs, ev_fps),
+                                                                tc(e.start_secs),
                                                                 format_duration(e.start_secs)
                                                             )
                                                         });
@@ -4034,6 +5834,33 @@ impl Render for AnalyticsView {
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap_2()
+                                                                .when_some(
+                                                                    (e.kind == VideoEventKind::SceneCut)
+                                                                        .then(|| cut_thumbs.get(&e.start_secs.to_bits()).cloned())
+                                                                        .flatten(),
+                                                                    |row, thumb| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!("an-ev-thumb-{idx}")))
+                                                                                .w(px(80.0))
+                                                                                .h(px(45.0))
+                                                                                .flex_shrink_0()
+                                                                                .rounded(px(3.0))
+                                                                                .overflow_hidden()
+                                                                                .bg(rgb(0x000000))
+                                                                                .cursor_pointer()
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.inspect_frame_at(start_t, cx);
+                                                                                }))
+                                                                                .child(
+                                                                                    img(thumb)
+                                                                                        .w_full()
+                                                                                        .h_full()
+                                                                                        .object_fit(ObjectFit::Contain),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                )
                                                                 .child(
                                                                     div()
                                                                         .font_weight(FontWeight::MEDIUM)
@@ -4393,9 +6220,126 @@ fn downsample_phase_bars_timed(samples: &[(f64, f64)], max_bars: usize) -> Vec<(
         .collect()
 }
 
+/// Channel name in a peak report: Left/Right for two channels, 5.1 roles for six, otherwise
+/// "Channel N" (1-based).
+fn peak_channel_name(channel: usize, count: usize) -> String {
+    const STEREO: [&str; 2] = ["Left", "Right"];
+    const SURROUND: [&str; 6] = ["Left", "Right", "Center", "LFE", "Left surround", "Right surround"];
+    let named = match count {
+        2 => STEREO.get(channel.wrapping_sub(1)).copied(),
+        6 => SURROUND.get(channel.wrapping_sub(1)).copied(),
+        _ => None,
+    };
+    named.map_or_else(|| format!("Channel {channel}"), str::to_string)
+}
+
+/// " (A1 + A2)" for running labels, or nothing for the default audio stream.
+fn audio_target_suffix(selector: &LoudnessAudioSelector) -> String {
+    if matches!(selector, LoudnessAudioSelector::Default) {
+        String::new()
+    } else {
+        format!(" ({})", selector.short_label())
+    }
+}
+
+/// Picker label for an audio stream, e.g. "A2 · 2 ch · NOR · AAC".
+fn audio_track_label(index: usize, stream: &amc_core::AudioStream) -> String {
+    let mut parts = vec![format!("A{}", index + 1)];
+    if let Some(ch) = stream.channels {
+        parts.push(format!("{ch} ch"));
+    }
+    if let Some(lang) = stream.language.as_deref().filter(|l| !l.is_empty() && *l != "und") {
+        parts.push(lang.to_uppercase());
+    }
+    if let Some(title) = stream.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        parts.push(title.trim().to_string());
+    } else if let Some(codec) = stream.codec.as_deref() {
+        parts.push(codec.to_uppercase());
+    }
+    parts.join(" · ")
+}
+
+/// Window length label, e.g. "0.5 s" or "10 s" (Swift `BitrateAnalysisView.windowLabel`).
+fn bitrate_window_label(secs: f64) -> String {
+    if (secs - secs.round()).abs() < 1e-9 {
+        format!("{secs:.0} s")
+    } else {
+        format!("{secs:.1} s")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn audio_target_defaults_follow_swift() {
+        // Phase picks the first stereo track.
+        let p = AudioTargetPicker::defaults(&[Some(1), Some(1), Some(2)], true);
+        assert_eq!(p.kind, AudioTargetKind::Track);
+        assert_eq!(p.selector(), LoudnessAudioSelector::StreamIndex(2));
+        // No stereo track: phase falls back to the first mono pair.
+        let p = AudioTargetPicker::defaults(&[Some(6), Some(1), Some(1)], true);
+        assert_eq!(p.selector(), LoudnessAudioSelector::MonoPair(1, 2));
+        // Silence and Peaks start on the first track; roles take mono tracks in order.
+        let channels = [Some(2), Some(1), Some(1), Some(1), Some(1), Some(1), Some(1)];
+        let mut p = AudioTargetPicker::defaults(&channels, false);
+        assert_eq!(p.selector(), LoudnessAudioSelector::StreamIndex(0));
+        p.kind = AudioTargetKind::Surround51;
+        assert_eq!(p.selector(), LoudnessAudioSelector::Surround51([1, 2, 3, 4, 5, 6]));
+        assert!(p.selector().is_valid_for(&channels));
+        // With fewer mono tracks than roles, the rest repeat the first (invalid until changed).
+        let p = AudioTargetPicker::defaults(&[Some(1), Some(1)], false);
+        assert_eq!(p.mono, [0, 1, 0, 0, 0, 0]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn peak_channel_names_follow_layout() {
+        assert_eq!(peak_channel_name(1, 2), "Left");
+        assert_eq!(peak_channel_name(2, 2), "Right");
+        assert_eq!(peak_channel_name(4, 6), "LFE");
+        assert_eq!(peak_channel_name(6, 6), "Right surround");
+        assert_eq!(peak_channel_name(1, 1), "Channel 1");
+        assert_eq!(peak_channel_name(3, 8), "Channel 3");
+        assert_eq!(peak_channel_name(0, 2), "Channel 0");
+    }
+
+    #[::core::prelude::v1::test]
+    fn loudness_cards_take_suggested_programs() {
+        let channels = [Some(2), Some(1), Some(1)];
+        let base = AudioTargetPicker::defaults(&channels, false);
+        // "Add Analysis" picks the first suggestion not yet chosen: A2 after A1.
+        let chosen = [base.selector()];
+        let next = LoudnessAudioSelector::presets(&channels)
+            .into_iter()
+            .find(|p| !chosen.contains(p))
+            .unwrap();
+        assert_eq!(base.with_selector(&next).selector(), LoudnessAudioSelector::StreamIndex(1));
+        let pair = base.with_selector(&LoudnessAudioSelector::MonoPair(1, 2));
+        assert_eq!(pair.kind, AudioTargetKind::MonoPair);
+        assert_eq!(pair.selector(), LoudnessAudioSelector::MonoPair(1, 2));
+        assert_eq!(base.with_selector(&LoudnessAudioSelector::Default), base);
+    }
+
+    #[::core::prelude::v1::test]
+    fn audio_track_labels_are_compact() {
+        let stream = amc_core::AudioStream {
+            channels: Some(2),
+            language: Some("nor".into()),
+            codec: Some("aac".into()),
+            ..Default::default()
+        };
+        assert_eq!(audio_track_label(1, &stream), "A2 · 2 ch · NOR · AAC");
+        let titled = amc_core::AudioStream {
+            channels: Some(1),
+            language: Some("und".into()),
+            title: Some("Boom".into()),
+            ..Default::default()
+        };
+        assert_eq!(audio_track_label(0, &titled), "A1 · 1 ch · Boom");
+        assert_eq!(audio_target_suffix(&LoudnessAudioSelector::Default), "");
+        assert_eq!(audio_target_suffix(&LoudnessAudioSelector::StreamIndex(0)), " (A1)");
+    }
     use amc_core::AudioPeakSample;
 
     #[::core::prelude::v1::test]

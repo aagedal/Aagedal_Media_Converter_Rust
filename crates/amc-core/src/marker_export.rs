@@ -393,7 +393,7 @@ fn ffmetadata_escape(raw: &str) -> String {
     out
 }
 
-fn render_ffmetadata(markers: &[ExportMarkerRecord], title: &str, total_dur: f64) -> String {
+pub fn render_ffmetadata(markers: &[ExportMarkerRecord], title: &str, total_dur: f64) -> String {
     let mut out = format!(";FFMETADATA1\ntitle={}\n\n", ffmetadata_escape(title));
     for (idx, m) in markers.iter().enumerate() {
         let start_ms = (m.start_secs * 1000.0).round().max(0.0) as u64;
@@ -447,6 +447,7 @@ mod tests {
                 audio_sample_rate: Some(48000),
                 audio_channels: Some(2),
                 start_timecode: Some("01:00:00:00".into()),
+                pixel_aspect_ratio: None,
             },
             MergeClip {
                 id: Uuid::new_v4(),
@@ -463,6 +464,7 @@ mod tests {
                 audio_sample_rate: Some(48000),
                 audio_channels: Some(2),
                 start_timecode: Some("01:00:10:00".into()),
+                pixel_aspect_ratio: None,
             },
         ]
     }

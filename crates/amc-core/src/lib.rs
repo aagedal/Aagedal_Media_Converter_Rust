@@ -19,6 +19,7 @@ pub mod group;
 pub mod history;
 pub mod i18n;
 pub mod keyframes;
+pub mod local_time;
 pub mod loudness;
 pub mod marker_export;
 pub mod merge;
@@ -37,6 +38,7 @@ pub mod subtitle_ocr;
 pub mod subtitle_routing;
 pub mod subtitles;
 pub mod transcription;
+pub mod trim_editor;
 pub mod upload;
 pub mod waveform_render;
 pub mod ytdlp_router;
@@ -51,6 +53,19 @@ pub use analytics::{
     BitrateAnalysisReport, BitrateBucket, CombinedAnalyticsReport, VideoEvent, VideoEventKind,
     VideoEventReport, parse_audio_peak_output, parse_audio_phase_output,
     parse_bitrate_packets_json, parse_video_events_stderr,
+};
+pub use analytics::{
+    AudioChannelLevel, AudioTruePeakResult, BITRATE_WINDOW_CHOICES, BitratePacket,
+    automatic_bitrate_window, bitrate_window_choices,
+};
+pub use analytics::{
+    AnalysisPresentation, AudioChannelPeakInterval, audio_peak_report_json, format_utc_iso8601,
+    loudness_report_json, silence_report_json,
+};
+pub use analytics::{AudioPhaseScope, PhaseScopeAccumulator};
+pub use analytics::{
+    QualityComparison, QualitySourceRange, QualityTiming, VmafModel, canonical_vmaf_model_key,
+    quality_timing_warnings,
 };
 pub use audio_routing::{
     AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, AudioTrackMcaOverride,
@@ -84,6 +99,16 @@ pub use capture::{
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, generate_capture_output_path,
     generate_screenshot_output_path, parse_wall_clock_hhmm_to_delay_secs,
 };
+pub use capture::{
+    CaptureAspectLock, format_wall_clock_hhmm, format_wall_clock_with_day, minute_start,
+};
+pub use ytdlp_router::{STREAM_WAIT_KEEP_AWAKE_LEAD_SECS, download_keeps_system_awake};
+pub use ytdlp_router::{
+    PostVideo, TWITTER_VIDEO_INDEX_QUERY, instagram_playlist_index, is_instagram_post_url,
+    is_twitter_post_url, post_needs_picker, post_videos_from_json, twitter_has_attachment_index,
+    twitter_selected_index, twitter_source_url,
+};
+pub use cinema::{DcpScalingMode, ImfColorEncoding, ImfFrameRate, ImfResolution};
 pub use cinema::{
     DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
     ImageSequenceImport, ImfConfig, ImfContentKind, ImfCplParams, ImfItemMetadata, ImfProfile,
@@ -102,7 +127,7 @@ pub use command::{
     resolve_output_path_with_comment, resolve_output_path_with_processing,
     resolve_output_path_with_template, sanitize_ffmpeg_channel_layout, shell_quote_arg,
 };
-pub use crop::{CropAspectPreset, CropRect};
+pub use crop::{CropAspectPreset, CropEditor, CropHandle, CropRect, crop_output_size};
 pub use dcp_color::{
     DCI_GAMMA, DCI_NORMALIZATION, DEFAULT_LUT_SIZE, REC709_TO_XYZ, SOURCE_GAMMA,
     dcp_lut_filter_chain, ensure_dcp_lut_file, escape_ffmpeg_filter_path, generate_dcp_cube_lut,
@@ -125,6 +150,7 @@ pub use filename::{
     render_filename_stem, render_filename_stem_full, render_filename_stem_with_comment,
     sanitize_output_stem,
 };
+pub use filename::{DateTimeParts, format_date_pattern};
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
     CategoryStatsRow, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,
@@ -134,6 +160,7 @@ pub use history::{
 };
 pub use i18n::{UiKey, UiLanguage, tr};
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
+pub use local_time::{local_utc_offset_at, local_wall_to_utc};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, LoudnessTimelineSample,
     MediaAnalysisReport, PlaybackLoudnessMeter, PlaybackLoudnessSnapshot, PsnrSummary,
@@ -143,6 +170,10 @@ pub use loudness::{
     parse_silencedetect_stderr, parse_ssim_stats_file, parse_ssim_stderr,
     parse_ssimulacra2_score, parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr,
     suggest_non_silent_trim, summarize_ssimulacra2_scores,
+};
+pub use loudness::{
+    AudioLevelSample, LoudnessReading, downsample_audio_levels, parse_astats_level_log,
+    parse_loudness_readings,
 };
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
@@ -164,6 +195,10 @@ pub use metadata::{
     MediaMetadata, MetadataCompareRow, MetadataDiffRow, Ratio, SubtitleStream, VideoStream,
     format_bitrate, format_bytes, format_duration, format_timecode, pixel_format_has_alpha,
 };
+pub use metadata::{
+    audio_stream_summary, filter_comparison_rows, subtitle_stream_summary, video_stream_summary,
+};
+pub use metadata::language_name;
 pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, TimecodeMode, format_frames_to_timecode,
     is_drop_frame_rate, offset_timecode_by_seconds, parse_timecode_jump, parse_timecode_to_frames,
@@ -214,6 +249,7 @@ pub use preset::{
     Vp9Container, Vp9Speed, WavBitDepth, WaveformColor, WaveformResolution, WaveformStyle,
     XdcamAudioChannels, XdcamFormat, parse_hex_rgb, parse_preset_name, parse_shell_args,
 };
+pub use preset::{AudioOnlyMp4Codec, WAVEFORM_SHORT_EDGES, WaveformAspectRatio, WebCodecSettings};
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{
     ConversionStatus, FollowUpStatus, QueueDownloadState, QueueItem, QueueItemId,
@@ -246,6 +282,7 @@ pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutPreset, ShortcutScope,
     ShortcutSlot, map_non_latin_key_to_us, normalize_key,
 };
+pub use shortcuts::{BUILT_IN_SHORTCUT_PRESET_NAME, ShortcutCategory, ShortcutPresetLibrary};
 pub use spectrum::{
     AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,
 };
@@ -254,6 +291,7 @@ pub use subtitle_ocr::{
     SubtitleOcrParseError, cleanup_ocr_text, is_non_text_tesseract_model, parse_pgs_sup,
     parse_vobsub_idx_sub, tesseract_language_display_name,
 };
+pub use trim_editor::TrimEditor;
 pub use waveform_render::{
     BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState,
     render_simulated_waveform_preview_rgba, render_waveform_frame,

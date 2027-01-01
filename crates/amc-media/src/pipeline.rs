@@ -76,7 +76,7 @@ pub fn preset_supports_two_pass_loudness(preset: ExportPreset, mute_all: bool) -
 /// Builds a [`NativeWaveformRenderConfig`] from [`PresetOptions`], shared across UI, headless CLI,
 /// and MCP so native waveform video parameters never drift between surfaces.
 pub fn native_waveform_config_from_options(options: &PresetOptions) -> NativeWaveformRenderConfig {
-    let (w, h) = options.waveform_resolution.dimensions();
+    let (w, h) = options.waveform_dimensions();
     let (fr, fg, fb) = options.effective_waveform_fg_rgb();
     let (br, bg, bb) = options.effective_waveform_bg_rgb();
     NativeWaveformRenderConfig {
@@ -612,6 +612,8 @@ pub fn build_dcp_config(
         rating_label: resolved.rating_label,
         audio_language: resolved.audio_language,
         keep_intermediate_files: options.dcp_keep_intermediate_files,
+        scaling_mode: options.dcp_scaling_mode,
+        keep_jp2_frames: options.dcp_keep_jp2_frames,
     }
 }
 
@@ -631,6 +633,11 @@ pub fn build_imf_config(
         annotation: resolved.annotation,
         audio_language: resolved.audio_language,
         keep_intermediate_files: options.imf_keep_intermediate_files,
+        resolution: options.imf_resolution,
+        frame_rate: options.imf_frame_rate,
+        color: options.imf_color,
+        j2k_bitrate_mbps: options.imf_j2k_bitrate_mbps,
+        scaling_mode: options.imf_scaling_mode,
     }
 }
 
@@ -1185,6 +1192,7 @@ pub fn record_standalone_encode_outcome(rec: StandaloneHistoryRecord<'_>) {
         session_id: None,
         source_facts: None,
         recipe: None,
+        group_name: None,
     });
     if rec.history_retention_days > 0 {
         history.prune_by_retention_days(rec.history_retention_days, now_utc_secs());

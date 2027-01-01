@@ -2,11 +2,12 @@ use crate::mpv_preview::png_bytes_to_render_image;
 use crate::design;
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
-    CaptureAudioCodec, CaptureAudioDevice, CaptureBackend, CaptureColorSpace, CaptureDisplay,
+    CaptureAspectLock, CaptureAudioCodec, CaptureAudioDevice, CaptureBackend, CaptureColorSpace, CaptureDisplay,
     CaptureFrameRate, CapturePreset, CaptureQuality, CaptureRegion, CaptureRequest,
     CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, default_capture_dir, format_bytes,
-    format_duration, generate_capture_output_path, generate_screenshot_output_path,
-    parse_wall_clock_hhmm_to_delay_secs,
+    format_duration, format_wall_clock_hhmm, format_wall_clock_with_day,
+    generate_capture_output_path, generate_screenshot_output_path, local_utc_offset_at,
+    minute_start, parse_wall_clock_hhmm_to_delay_secs,
 };
 use amc_media::{
     CaptureCapabilities, MediaBinaries, ScreenCaptureSession, capture_preview_png,
@@ -33,6 +34,18 @@ pub enum CaptureEvent {
         elapsed_secs: f64,
     },
     Close,
+    /// The title-bar recording pill asked to show the Capture page.
+    ShowCapturePage,
+}
+
+/// Recording clock for the title-bar pill: "4:05", or "1:02:03" from an hour on.
+fn format_recording_clock(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    if total >= 3600 {
+        format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
+    } else {
+        format!("{}:{:02}", total / 60, total % 60)
+    }
 }
 
 #[derive(Clone)]
@@ -95,12 +108,20 @@ pub struct CaptureView {
     schedule_queue: ScheduledCaptureQueue,
     schedule_delay_secs: u64,
     schedule_duration_secs: Option<u64>,
+    /// Absolute start set by editing an entry, the HH:MM field or the suggested slot after
+    /// the last entry; `None` starts `schedule_delay_secs` from now.
+    schedule_start_pinned: Option<u64>,
+    /// Scheduled recording being edited (Swift `scheduleEditingID`).
+    schedule_editing_id: Option<Uuid>,
     schedule_time_input: Entity<InputState>,
     region_x_input: Entity<InputState>,
     region_y_input: Entity<InputState>,
     region_w_input: Entity<InputState>,
     region_h_input: Entity<InputState>,
     _schedule_guard: Option<amc_media::PowerAssertionGuard>,
+    /// Keeps the display awake and the session unlocked while recording (Swift
+    /// `recordingPowerAssertion`): a blanked or locked session stops delivering frames.
+    _recording_guard: Option<amc_media::PowerAssertionGuard>,
 
     // History of captures in this session
     recent_captures: Vec<CompletedCaptureItem>,
@@ -160,6 +181,8 @@ impl CaptureView {
                 .default_value(initial_reg.height.to_string())
         });
         let has_schedules = !loaded_queue.entries().is_empty();
+        let initial_schedule_start =
+            has_schedules.then(|| loaded_queue.suggested_start(now_epoch_secs()));
         let mut view = Self {
             binaries,
             caps: CaptureCapabilities::default(),
@@ -182,14 +205,19 @@ impl CaptureView {
             schedule_queue: loaded_queue,
             schedule_delay_secs: 300,
             schedule_duration_secs: Some(300),
+            schedule_start_pinned: initial_schedule_start,
+            schedule_editing_id: None,
             schedule_time_input,
             region_x_input,
             region_y_input,
             region_w_input,
             region_h_input,
             _schedule_guard: has_schedules.then(|| {
-                amc_media::PowerAssertionGuard::acquire("Waiting for scheduled screen recording")
+                amc_media::PowerAssertionGuard::acquire_display(
+                    "Waiting for scheduled screen recording",
+                )
             }),
+            _recording_guard: None,
             recent_captures: Vec::new(),
             notice: None,
             _tick_task: None,
@@ -230,6 +258,130 @@ impl CaptureView {
 
     pub fn elapsed_secs(&self) -> f64 {
         self.elapsed_secs
+    }
+
+    /// Stops the recording from outside the Capture page (title-bar pill).
+    pub fn request_stop(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
+        // Let the title bar show "Stopping…" while the container is finalised.
+        cx.emit(CaptureEvent::RecordingStateChanged {
+            is_recording: self.is_recording,
+            elapsed_secs: self.elapsed_secs,
+        });
+    }
+
+    /// Moves the auto-stop `add_secs` later, or starts one `add_secs` from now when none is
+    /// set (Swift `extendAutoStop(by:)`). Only while recording.
+    pub fn extend_auto_stop(&mut self, add_secs: u64, cx: &mut Context<Self>) {
+        if !self.is_recording || self.is_stopping {
+            return;
+        }
+        let base = self
+            .active_auto_stop_secs
+            .unwrap_or(self.elapsed_secs.ceil() as u64);
+        let next = base.saturating_add(add_secs);
+        self.active_auto_stop_secs = Some(next);
+        self.notice = Some(format!(
+            "Auto-stop updated to {}.",
+            format_duration(next as f64)
+        ));
+        cx.emit(CaptureEvent::RecordingStateChanged {
+            is_recording: true,
+            elapsed_secs: self.elapsed_secs,
+        });
+        cx.notify();
+    }
+
+    /// Title-bar recording status with elapsed time, Stop and Extend (Swift menu-bar status
+    /// item), for use outside the Capture page. Clicking the time opens the Capture page.
+    pub fn render_status_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::icons::{AmcIcon, icon};
+        let offset = &local_utc_offset_at;
+        let remaining = self
+            .active_auto_stop_secs
+            .map(|limit| (limit as f64 - self.elapsed_secs).max(0.0));
+        let label = if self.is_stopping {
+            "Stopping…".to_string()
+        } else {
+            match remaining {
+                Some(left) => format!(
+                    "REC {} · stops in {}",
+                    format_recording_clock(self.elapsed_secs),
+                    format_recording_clock(left)
+                ),
+                None => format!("REC {}", format_recording_clock(self.elapsed_secs)),
+            }
+        };
+        let tooltip = match remaining {
+            Some(left) => format!(
+                "Screen recording · auto-stop at {} · click to open Capture",
+                format_wall_clock_hhmm(now_epoch_secs() + left.ceil() as u64, offset)
+            ),
+            None => "Screen recording · click to open Capture".to_string(),
+        };
+        let stopping = self.is_stopping;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .pl_2()
+            .pr_1()
+            .py(px(2.0))
+            .rounded(design::radius::PILL)
+            .bg(design::chip::RED.bg)
+            .border(design::HAIRLINE)
+            .border_color(design::chip::RED.border)
+            .child(
+                div()
+                    .id("cap-status-open")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .tooltip(design::tooltip(tooltip))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CaptureEvent::ShowCapturePage)))
+                    .child(icon(AmcIcon::RecordCircle, 12.0, rgb(0xef4444)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(design::chip::RED.fg)
+                            .child(label),
+                    ),
+            )
+            .when(!stopping, |el| {
+                el.child(
+                    div()
+                        .id("cap-status-extend")
+                        .px_1()
+                        .rounded(design::radius::PILL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .text_xs()
+                        .text_color(design::chip::RED.fg)
+                        .tooltip(design::tooltip(
+                            "Extend auto-stop by 5 minutes (more options on the Capture page)",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.extend_auto_stop(300, cx)))
+                        .child("+5m"),
+                )
+                .child(
+                    div()
+                        .id("cap-status-stop")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(design::radius::PILL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(design::tooltip("Stop recording"))
+                        .on_click(cx.listener(|this, _, _, cx| this.request_stop(cx)))
+                        .child(icon(AmcIcon::StopCircle, 14.0, rgb(0xf87171))),
+                )
+            })
+            .into_any_element()
     }
 
     pub fn sync_config(
@@ -314,11 +466,18 @@ impl CaptureView {
         let h = self.region_h_input.read(cx).value().trim().parse::<u32>();
         match (x, y, w, h) {
             (Ok(x), Ok(y), Ok(width), Ok(height)) => {
-                let reg = CaptureRegion { x, y, width, height }.normalized();
+                let lock = self.settings.region_aspect_lock;
+                let reg = CaptureRegion { x, y, width, height }
+                    .normalized()
+                    .fitted_to_aspect(lock);
                 if reg.is_valid() {
                     self.settings.region_mode = true;
                     self.settings.region = Some(reg);
-                    self.notice = Some(format!("Manual region set: {}", reg.display()));
+                    self.notice = Some(if lock == CaptureAspectLock::Free {
+                        format!("Manual region set: {}", reg.display())
+                    } else {
+                        format!("Manual region set to {}: {}", lock.label(), reg.display())
+                    });
                     self.emit_settings(cx);
                     self.refresh_preview(cx);
                 } else {
@@ -335,9 +494,9 @@ impl CaptureView {
     fn apply_wall_clock_schedule(&mut self, cx: &mut Context<Self>) {
         let raw = self.schedule_time_input.read(cx).value().trim().to_string();
         let now = now_epoch_secs();
-        let offset = local_utc_offset_secs();
+        let offset = &local_utc_offset_at;
         if let Some(delay) = parse_wall_clock_hhmm_to_delay_secs(&raw, now, offset) {
-            self.schedule_delay_secs = delay;
+            self.schedule_start_pinned = Some(now + delay);
             self.notice = Some(format!(
                 "Start time set to {raw} (in {}).",
                 format_duration(delay as f64)
@@ -431,12 +590,16 @@ impl CaptureView {
         self.is_picking_region = true;
         self.notice = Some("Drag on your desktop to select a capture region (Esc to cancel)…".into());
         let caps = self.caps.clone();
+        let lock = self.settings.region_aspect_lock;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { pick_region_interactive(&caps) })
+                .spawn(async move {
+                    pick_region_interactive(&caps, lock.ratio())
+                        .map(|region| region.fitted_to_aspect(lock))
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
@@ -473,11 +636,32 @@ impl CaptureView {
             y: y.max(0),
             width: clamped_w,
             height: clamped_h,
-        };
+        }
+        .fitted_to_aspect(self.settings.region_aspect_lock);
         self.settings.region_mode = true;
         self.settings.region = Some(region);
         self.emit_settings(cx);
         self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// Locks the region to an aspect ratio (Swift region overlay menu) and fits the current
+    /// region to it.
+    fn set_region_aspect_lock(&mut self, lock: CaptureAspectLock, cx: &mut Context<Self>) {
+        self.settings.region_aspect_lock = lock;
+        if let Some(region) = self.settings.region.filter(|_| self.settings.region_mode) {
+            let fitted = region.fitted_to_aspect(lock);
+            if fitted != region {
+                self.settings.region = Some(fitted);
+                self.notice = Some(format!(
+                    "Region fitted to {}: {}",
+                    lock.label(),
+                    fitted.display()
+                ));
+                self.refresh_preview(cx);
+            }
+        }
+        self.emit_settings(cx);
         cx.notify();
     }
 
@@ -602,6 +786,8 @@ impl CaptureView {
 
         match ScreenCaptureSession::start(&self.caps, &request) {
             Ok(session) => {
+                self._recording_guard =
+                    Some(amc_media::PowerAssertionGuard::acquire_display("Screen recording"));
                 self.active_session = Some(Arc::new(Mutex::new(Some(session))));
                 self.active_output_path = Some(output_path);
                 self.active_auto_stop_secs = match auto_stop_override {
@@ -633,6 +819,7 @@ impl CaptureView {
         }
         let Some(slot) = self.active_session.take() else {
             self.is_recording = false;
+            self._recording_guard = None;
             cx.notify();
             return;
         };
@@ -659,6 +846,7 @@ impl CaptureView {
             let _ = this.update(cx, |view, cx| {
                 view.is_recording = false;
                 view.is_stopping = false;
+                view._recording_guard = None;
                 view.active_output_path = None;
                 view.active_auto_stop_secs = None;
                 cx.emit(CaptureEvent::RecordingStateChanged {
@@ -702,33 +890,104 @@ impl CaptureView {
         .detach();
     }
 
+    /// Start of the recording the schedule form would save.
+    fn schedule_form_start(&self, now: u64) -> u64 {
+        match self.schedule_start_pinned {
+            // Never in the past: the next whole minute at the earliest (Swift's picker bound).
+            Some(pinned) => pinned.max(minute_start(now) + 60),
+            None => now + self.schedule_delay_secs,
+        }
+    }
+
+    /// Start and length from the schedule form, under the edited entry's id so the overlap
+    /// check ignores the entry itself.
+    fn schedule_form_times(&self, now: u64) -> ScheduledCapture {
+        let mut entry = ScheduledCapture::new(
+            self.schedule_form_start(now),
+            self.schedule_duration_secs,
+            "Preview",
+        );
+        if let Some(id) = self.schedule_editing_id {
+            entry.id = id;
+        }
+        entry
+    }
+
+    /// Fills the schedule form from a queued recording (Swift `openScheduleForm(for:)`).
+    fn edit_scheduled_capture(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(entry) = self.schedule_queue.entries().iter().find(|e| e.id == id) else {
+            return;
+        };
+        let starts = format_wall_clock_with_day(
+            entry.start_epoch_secs,
+            now_epoch_secs(),
+            &local_utc_offset_at,
+        );
+        self.schedule_start_pinned = Some(entry.start_epoch_secs);
+        self.schedule_duration_secs = entry.duration_secs;
+        self.schedule_editing_id = Some(id);
+        self.notice = Some(format!(
+            "Editing the recording starting {starts}: change Start or Duration, then Save."
+        ));
+        cx.notify();
+    }
+
+    /// Leaves edit mode; a new recording defaults to the slot after the queued ones.
+    fn reset_schedule_form(&mut self) {
+        self.schedule_editing_id = None;
+        self.schedule_start_pinned = (!self.schedule_queue.entries().is_empty())
+            .then(|| self.schedule_queue.suggested_start(now_epoch_secs()));
+    }
+
     fn schedule_capture(&mut self, cx: &mut Context<Self>) {
         let now = now_epoch_secs();
-        let start = now + self.schedule_delay_secs;
-        let disp = self.current_display();
-        let label = format!(
-            "{} ({})",
-            self.settings.preset.short_label(),
-            disp.id
-        );
-        let entry = ScheduledCapture::with_snapshot(
-            start,
-            self.schedule_duration_secs,
-            label,
-            self.settings.clone(),
-            Some(disp.id),
-        );
+        let start = self.schedule_form_start(now);
+        let edited = self
+            .schedule_editing_id
+            .and_then(|id| self.schedule_queue.entries().iter().find(|e| e.id == id))
+            .cloned();
+        let is_edit = edited.is_some();
+        // Editing changes only the times; the entry keeps its settings snapshot.
+        let entry = match edited {
+            Some(mut entry) => {
+                entry.start_epoch_secs = start;
+                entry.duration_secs = self.schedule_duration_secs;
+                entry
+            }
+            None => {
+                let disp = self.current_display();
+                let label = format!("{} ({})", self.settings.preset.short_label(), disp.id);
+                ScheduledCapture::with_snapshot(
+                    start,
+                    self.schedule_duration_secs,
+                    label,
+                    self.settings.clone(),
+                    Some(disp.id),
+                )
+            }
+        };
+        let stops_at = entry.end_epoch_secs();
         if self.schedule_queue.save(entry) {
             self.schedule_queue.save_default();
             if self._schedule_guard.is_none() {
-                self._schedule_guard = Some(amc_media::PowerAssertionGuard::acquire(
+                self._schedule_guard = Some(amc_media::PowerAssertionGuard::acquire_display(
                     "Waiting for scheduled screen recording",
                 ));
             }
-            self.notice = Some(format!(
-                "Scheduled recording to start in {} (settings snapshot saved).",
-                format_duration(self.schedule_delay_secs as f64)
-            ));
+            self.reset_schedule_form();
+            let offset = &local_utc_offset_at;
+            let stop_text = stops_at
+                .map(|end| format!(", stops at {}", format_wall_clock_hhmm(end, offset)))
+                .unwrap_or_default();
+            let starts = format_wall_clock_with_day(start, now, offset);
+            self.notice = Some(if is_edit {
+                format!("Updated scheduled recording: starts {starts}{stop_text}.")
+            } else {
+                format!(
+                    "Scheduled recording: starts {starts} (in {}){stop_text}.",
+                    format_duration(start.saturating_sub(now) as f64)
+                )
+            });
         } else {
             self.notice = Some(
                 "Schedule conflict: overlaps with an existing scheduled recording.".into(),
@@ -778,15 +1037,23 @@ impl CaptureView {
                     {
                         if let Some(due) = view.schedule_queue.take_due(now) {
                             view.schedule_queue.save_default();
-                            if view.schedule_queue.entries().is_empty() {
-                                view._schedule_guard = None;
+                            if view.schedule_editing_id == Some(due.id) {
+                                view.reset_schedule_form();
                             }
+                            // Stop at the planned end, however late the start (Swift
+                            // `fireScheduledRecording`).
+                            let auto_stop = due.auto_stop_after_start(now);
                             view.start_recording_with_override(
-                                Some(due.duration_secs),
+                                Some(auto_stop),
                                 due.settings_snapshot,
                                 due.display_id,
                                 cx,
                             );
+                            // Released only after the recording took its own display
+                            // assertion, so the display can't sleep in between.
+                            if view.schedule_queue.entries().is_empty() {
+                                view._schedule_guard = None;
+                            }
                         } else {
                             // Refresh countdown labels
                             cx.notify();
@@ -805,86 +1072,28 @@ impl CaptureView {
     }
 }
 
+/// What "Show in Folder" reveals for the captures saved this session: the file itself when
+/// there is one, their shared folder when there are several (Swift selects them all in Finder,
+/// which Linux file managers can't do portably).
+fn session_reveal_target(paths: &[PathBuf]) -> Option<PathBuf> {
+    match paths {
+        [] => None,
+        [only] => Some(only.clone()),
+        [first, rest @ ..] => {
+            let folder = first.parent()?;
+            rest.iter()
+                .all(|p| p.parent() == Some(folder))
+                .then(|| folder.to_path_buf())
+                .or_else(|| Some(first.clone()))
+        }
+    }
+}
+
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn local_utc_offset_secs() -> i64 {
-    #[cfg(unix)]
-    {
-        #[repr(C)]
-        struct Tm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            tm_gmtoff: isize,
-            tm_zone: *const std::ffi::c_char,
-        }
-        unsafe extern "C" {
-            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
-        }
-        let now = now_epoch_secs() as i64;
-        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
-        let ptr = unsafe { localtime_r(&now, tm.as_mut_ptr()) };
-        if !ptr.is_null() {
-            let tm = unsafe { tm.assume_init() };
-            return tm.tm_gmtoff as i64;
-        }
-        0
-    }
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct SystemTime {
-            w_year: u16,
-            w_month: u16,
-            w_day_of_week: u16,
-            w_day: u16,
-            w_hour: u16,
-            w_minute: u16,
-            w_second: u16,
-            w_milliseconds: u16,
-        }
-        #[repr(C)]
-        struct TimeZoneInformation {
-            bias: i32,
-            standard_name: [u16; 32],
-            standard_date: SystemTime,
-            standard_bias: i32,
-            daylight_name: [u16; 32],
-            daylight_date: SystemTime,
-            daylight_bias: i32,
-        }
-        unsafe extern "system" {
-            fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
-        }
-        let mut tzi = std::mem::MaybeUninit::<TimeZoneInformation>::zeroed();
-        let mode = unsafe { GetTimeZoneInformation(tzi.as_mut_ptr()) };
-        if mode != u32::MAX {
-            let tzi = unsafe { tzi.assume_init() };
-            // Windows Bias is UTC = local + bias (minutes), so UTC offset = -(bias + extra_bias) * 60.
-            let extra = match mode {
-                1 => tzi.standard_bias,
-                2 => tzi.daylight_bias,
-                _ => 0,
-            };
-            return -(i64::from(tzi.bias) + i64::from(extra)) * 60;
-        }
-        0
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        0
-    }
 }
 
 impl Render for CaptureView {
@@ -1424,6 +1633,39 @@ impl Render for CaptureView {
                                         },
                                     ),
                             )
+                            // Region aspect-ratio lock (Swift region overlay aspect-ratio menu)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Aspect Lock:"),
+                                    )
+                                    .children(CaptureAspectLock::ALL.iter().copied().map(|lock| {
+                                        let active = self.settings.region_aspect_lock == lock;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "creg-aspect-{lock:?}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(lock.label())
+                                        .tooltip(if lock == CaptureAspectLock::Free {
+                                            "Select regions of any shape"
+                                        } else {
+                                            "Lock the region to this aspect ratio (selection, presets and manual region)"
+                                        });
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_region_aspect_lock(lock, cx);
+                                        }))
+                                    })),
+                            )
                             // Manual Region Coordinates (X / Y / W / H — works on macOS, X11, and Wayland)
                             .child(
                                 div()
@@ -1876,16 +2118,7 @@ impl Render for CaptureView {
                                                     .outline()
                                                     .label(lbl)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let base = this
-                                                            .active_auto_stop_secs
-                                                            .unwrap_or(this.elapsed_secs.ceil() as u64);
-                                                        let next = base.saturating_add(add_s);
-                                                        this.active_auto_stop_secs = Some(next);
-                                                        this.notice = Some(format!(
-                                                            "Auto-stop updated to {}.",
-                                                            format_duration(next as f64)
-                                                        ));
-                                                        cx.notify();
+                                                        this.extend_auto_stop(add_s, cx);
                                                     }))
                                                 }),
                                         )
@@ -2025,6 +2258,7 @@ impl Render for CaptureView {
                                                                 this.schedule_queue.remove(id);
                                                             }
                                                             this.schedule_queue.save_default();
+                                                            this.reset_schedule_form();
                                                             this.notice = Some(
                                                                 "Cancelled all scheduled recordings."
                                                                     .into(),
@@ -2036,17 +2270,23 @@ impl Render for CaptureView {
                                     ),
                             )
                             .child({
-                                let preview_start = now + self.schedule_delay_secs;
-                                let preview_entry = ScheduledCapture::new(
-                                    preview_start,
-                                    self.schedule_duration_secs,
-                                    "Preview",
-                                );
-                                let has_conflict = self
-                                    .schedule_queue
-                                    .entries()
-                                    .iter()
-                                    .any(|existing| existing.overlaps(&preview_entry));
+                                let preview_entry = self.schedule_form_times(now);
+                                let preview_start = preview_entry.start_epoch_secs;
+                                let has_conflict =
+                                    self.schedule_queue.conflict(&preview_entry).is_some();
+                                let is_editing = self.schedule_editing_id.is_some();
+                                let offset = &local_utc_offset_at;
+                                let form_times_text = match preview_entry.end_epoch_secs() {
+                                    Some(end) => format!(
+                                        "Starts {} · Stops at {}",
+                                        format_wall_clock_with_day(preview_start, now, offset),
+                                        format_wall_clock_hhmm(end, offset)
+                                    ),
+                                    None => format!(
+                                        "Starts {} · No stop time",
+                                        format_wall_clock_with_day(preview_start, now, offset)
+                                    ),
+                                };
                                 div()
                                     .flex()
                                     .flex_col()
@@ -2065,7 +2305,8 @@ impl Render for CaptureView {
                                             )
                                             .children(SCHEDULE_DELAY_OPTIONS.iter().copied().map(
                                                 |(secs, label)| {
-                                                    let active = self.schedule_delay_secs == secs;
+                                                    let active = self.schedule_start_pinned.is_none()
+                                                        && self.schedule_delay_secs == secs;
                                                     let btn = Button::new(SharedString::from(format!(
                                                         "csched-d-{secs}"
                                                     )))
@@ -2078,6 +2319,7 @@ impl Render for CaptureView {
                                                     };
                                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                                         this.schedule_delay_secs = secs;
+                                                        this.schedule_start_pinned = None;
                                                         cx.notify();
                                                     }))
                                                 },
@@ -2088,10 +2330,15 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .label("-5m")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.schedule_delay_secs = this
-                                                            .schedule_delay_secs
-                                                            .saturating_sub(300)
-                                                            .max(60);
+                                                        if let Some(start) = this.schedule_start_pinned {
+                                                            this.schedule_start_pinned =
+                                                                Some(start.saturating_sub(300));
+                                                        } else {
+                                                            this.schedule_delay_secs = this
+                                                                .schedule_delay_secs
+                                                                .saturating_sub(300)
+                                                                .max(60);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -2101,8 +2348,13 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .label("+15m")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.schedule_delay_secs =
-                                                            this.schedule_delay_secs.saturating_add(900);
+                                                        if let Some(start) = this.schedule_start_pinned {
+                                                            this.schedule_start_pinned =
+                                                                Some(start.saturating_add(900));
+                                                        } else {
+                                                            this.schedule_delay_secs =
+                                                                this.schedule_delay_secs.saturating_add(900);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -2112,8 +2364,13 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .label("+1h")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.schedule_delay_secs =
-                                                            this.schedule_delay_secs.saturating_add(3600);
+                                                        if let Some(start) = this.schedule_start_pinned {
+                                                            this.schedule_start_pinned =
+                                                                Some(start.saturating_add(3600));
+                                                        } else {
+                                                            this.schedule_delay_secs =
+                                                                this.schedule_delay_secs.saturating_add(3600);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -2122,9 +2379,9 @@ impl Render for CaptureView {
                                                     .text_xs()
                                                     .text_color(rgb(0x93c5fd))
                                                     .child(format!(
-                                                        "({})",
+                                                        "(in {})",
                                                         format_duration(
-                                                            self.schedule_delay_secs as f64
+                                                            preview_start.saturating_sub(now) as f64
                                                         )
                                                     )),
                                             )
@@ -2220,13 +2477,37 @@ impl Render for CaptureView {
                                                     .xsmall()
                                                     .disabled(
                                                         self.selected_backend.is_none()
-                                                            || has_conflict,
+                                                            || has_conflict
+                                                            || self.schedule_duration_secs == Some(0),
                                                     )
-                                                    .label("+ Schedule")
+                                                    .label(if is_editing { "Save" } else { "+ Schedule" })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.schedule_capture(cx);
                                                     })),
-                                            ),
+                                            )
+                                            .when(is_editing, |el| {
+                                                el.child(
+                                                    Button::new("csched-edit-cancel")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Cancel Edit")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.reset_schedule_form();
+                                                            this.notice = None;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child(if is_editing {
+                                                format!("Editing scheduled recording · {form_times_text}")
+                                            } else {
+                                                form_times_text
+                                            }),
                                     )
                                     .when(has_conflict, |el| {
                                         el.child(
@@ -2240,10 +2521,13 @@ impl Render for CaptureView {
                             .children(self.schedule_queue.entries().iter().map(|entry| {
                                 let id = entry.id;
                                 let remaining = entry.start_epoch_secs.saturating_sub(now);
-                                let dur_label = entry
-                                    .duration_secs
-                                    .map(|d| format_duration(d as f64))
-                                    .unwrap_or_else(|| "Until stopped".to_string());
+                                let offset = &local_utc_offset_at;
+                                let starts = format_wall_clock_with_day(entry.start_epoch_secs, now, offset);
+                                let stop_label = entry
+                                    .end_epoch_secs()
+                                    .map(|end| format!("Stops at {}", format_wall_clock_hhmm(end, offset)))
+                                    .unwrap_or_else(|| "No stop time".to_string());
+                                let is_edited = self.schedule_editing_id == Some(id);
                                 div()
                                     .w_full()
                                     .px_3()
@@ -2251,7 +2535,11 @@ impl Render for CaptureView {
                                     .rounded(px(7.0))
                                     .bg(design::surface::SUBSURFACE)
                                     .border(design::HAIRLINE)
-                                    .border_color(design::ring::SUBTLE)
+                                    .border_color(if is_edited {
+                                        rgb(0x60a5fa)
+                                    } else {
+                                        design::ring::SUBTLE
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -2260,27 +2548,59 @@ impl Render for CaptureView {
                                         div()
                                             .text_xs()
                                             .child(format!(
-                                                "⏱ {}  ·  Starts in {}  ·  Length: {}",
+                                                "⏱ {}  ·  Starts {} (in {})  ·  {}",
                                                 entry.label,
+                                                starts,
                                                 format_duration(remaining as f64),
-                                                dur_label
+                                                stop_label
                                             )),
                                     )
                                     .child(
-                                        Button::new(SharedString::from(format!("csched-rm-{id}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Cancel")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.schedule_queue.remove(id);
-                                                this.schedule_queue.save_default();
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!("csched-edit-{id}")))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Edit")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.edit_scheduled_capture(id, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!("csched-rm-{id}")))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.schedule_queue.remove(id);
+                                                        this.schedule_queue.save_default();
+                                                        if this.schedule_editing_id == Some(id) {
+                                                            this.reset_schedule_form();
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     )
                             })),
                     )
                     // ── RECENT CAPTURES LIST ──────────────────────────────────
                     .when(!self.recent_captures.is_empty(), |el| {
+                        let session_recordings: Vec<PathBuf> = self
+                            .recent_captures
+                            .iter()
+                            .filter(|c| !c.is_screenshot)
+                            .map(|c| c.path.clone())
+                            .collect();
+                        let reveal_target = session_reveal_target(
+                            &self
+                                .recent_captures
+                                .iter()
+                                .map(|c| c.path.clone())
+                                .collect::<Vec<_>>(),
+                        );
                         el.child(
                             div()
                                 .w_full()
@@ -2295,13 +2615,72 @@ impl Render for CaptureView {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme_muted)
-                                        .child(format!(
-                                            "RECENT CAPTURES ({})",
-                                            self.recent_captures.len()
-                                        )),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme_muted)
+                                                .child(format!(
+                                                    "SAVED THIS SESSION ({})",
+                                                    self.recent_captures.len()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .when(!session_recordings.is_empty(), |el| {
+                                                    let count = session_recordings.len();
+                                                    el.child(
+                                                        Button::new("cap-session-enqueue-all")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label(if count == 1 {
+                                                                "Add to Encoding Queue"
+                                                            } else {
+                                                                "Add All to Encoding Queue"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    for path in &session_recordings {
+                                                                        cx.emit(
+                                                                            CaptureEvent::EnqueueRecording(
+                                                                                path.clone(),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when_some(reveal_target, |el, target| {
+                                                    el.child(
+                                                        Button::new("cap-session-reveal")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Show in Folder")
+                                                            .on_click(move |_, _, _| {
+                                                                crate::reveal_path_on_disk(&target);
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("cap-session-clear")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .tooltip("Clear this list (files stay on disk)")
+                                                        .label("Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.recent_captures.clear();
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
                                 )
                                 .children(self.recent_captures.iter().map(|item| {
                                     let id = item.id;
@@ -2444,5 +2823,30 @@ impl Render for CaptureView {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn recording_clock_switches_to_hours() {
+        assert_eq!(format_recording_clock(0.0), "0:00");
+        assert_eq!(format_recording_clock(245.7), "4:05");
+        assert_eq!(format_recording_clock(3723.0), "1:02:03");
+        assert_eq!(format_recording_clock(-3.0), "0:00");
+    }
+
+    #[::core::prelude::v1::test]
+    fn session_reveal_target_picks_file_or_shared_folder() {
+        assert_eq!(session_reveal_target(&[]), None);
+        let one = PathBuf::from("/caps/a.mov");
+        assert_eq!(session_reveal_target(std::slice::from_ref(&one)), Some(one.clone()));
+        let same_dir = [one.clone(), PathBuf::from("/caps/b.mov")];
+        assert_eq!(session_reveal_target(&same_dir), Some(PathBuf::from("/caps")));
+        // Output folder changed mid-session: reveal the newest file's folder instead.
+        let mixed = [one.clone(), PathBuf::from("/other/b.mov")];
+        assert_eq!(session_reveal_target(&mixed), Some(one));
     }
 }

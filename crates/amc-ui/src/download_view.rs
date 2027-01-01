@@ -2,12 +2,14 @@ use crate::design;
 use amc_core::{
     DownloadHistoryEntry, DownloadHistoryStore, DownloadRequestOptions, DownloadSection,
     ScheduledDownloadItem, ScheduledDownloadQueue, YtDlpCookieSource, YtDlpEngine,
-    YtDlpFilenameRestrictionMode, YtDlpQuality, format_duration, format_utc_timestamp,
-    now_utc_secs,
+    YtDlpFilenameRestrictionMode, YtDlpQuality, download_keeps_system_awake, format_duration,
+    format_utc_timestamp, now_utc_secs,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
-    ensure_ytdlp_and_deno, inspect_ytdlp_url_routed_with_options, run_download_routed_with_policy,
+    YtDlpPlaylistEntry,
+    YtDlpStopLevel, YtDlpStopSignal, ensure_ytdlp_and_deno, fetch_upcoming_stream_start,
+    inspect_ytdlp_url_routed_with_options, run_download_routed_with_control,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -55,6 +57,44 @@ pub struct DownloadJob {
     pub output_path: Option<PathBuf>,
     pub error: Option<String>,
     pub cancel_flag: CancelFlag,
+    /// Graceful stop that keeps the file (Swift Stop); `cancel_flag` discards it.
+    pub stop_signal: YtDlpStopSignal,
+    /// Waiting for a scheduled stream or premiere to start.
+    pub waiting_for_stream: bool,
+    pub stream_starts_at_utc: Option<u64>,
+    /// `--no-overwrites` found the file already downloaded here (offer Redownload).
+    pub existing_path: Option<PathBuf>,
+    /// Keeps the system from idle-sleeping while this download runs (Swift "Downloading a
+    /// video" assertion), dropped while waiting far ahead of an announced stream start.
+    power_guard: Option<PowerAssertionGuard>,
+}
+
+impl DownloadJob {
+    /// Holds or drops this download's keep-awake guard to match its current state.
+    fn refresh_power_guard(&mut self, keep_awake_while_waiting: bool) {
+        let wanted = self.status == DownloadStatus::Running
+            && download_keeps_system_awake(
+                self.waiting_for_stream,
+                self.stream_starts_at_utc,
+                now_utc_secs(),
+                keep_awake_while_waiting,
+            );
+        if wanted && self.power_guard.is_none() {
+            self.power_guard = Some(PowerAssertionGuard::acquire("Downloading a video"));
+        } else if !wanted {
+            self.power_guard = None;
+        }
+    }
+}
+
+/// A playlist entry waiting for a download slot; its queue row already exists.
+struct PendingPlaylistEntry {
+    /// Job id of the queue row, reused when the download starts.
+    placeholder_id: Uuid,
+    url: String,
+    title: String,
+    quality: YtDlpQuality,
+    options: DownloadRequestOptions,
 }
 
 pub const CLIP_SECTION_PADDING_SECS: f64 = 5.0;
@@ -74,6 +114,7 @@ pub enum DownloadEvent {
     },
     Started {
         job_id: Uuid,
+        /// Row to reuse: the scheduled placeholder, or the failed row being retried.
         scheduled_id: Option<Uuid>,
         url: String,
         title: String,
@@ -92,6 +133,12 @@ pub enum DownloadEvent {
         eta: Option<String>,
         filename: Option<String>,
         engine_label: Option<String>,
+        fallback_reason: Option<String>,
+        is_live: Option<bool>,
+        recorded_secs: Option<f64>,
+        recorded_bytes: Option<u64>,
+        growing_file: Option<PathBuf>,
+        waiting_for_stream: Option<bool>,
     },
     Completed {
         job_id: Uuid,
@@ -103,10 +150,15 @@ pub enum DownloadEvent {
         auto_enqueue: bool,
         auto_encode: bool,
         auto_upload: bool,
+        fallback_reason: Option<String>,
+        /// The user stopped the download; this is the partial file recovered from disk.
+        recovered_partial: bool,
     },
     Failed {
         job_id: Uuid,
         error: String,
+        /// `--no-overwrites` found the file already downloaded here.
+        existing_path: Option<PathBuf>,
     },
     Cancelled {
         job_id: Uuid,
@@ -121,6 +173,29 @@ pub enum DownloadEvent {
     },
     BinariesUpdated,
     Close,
+    /// Stop was pressed; `forced` on the second press.
+    Stopping {
+        job_id: Uuid,
+        forced: bool,
+    },
+    /// Announced start, title and thumbnail of a stream the download is waiting for.
+    UpcomingStreamInfo {
+        job_id: Uuid,
+        starts_at_utc: Option<u64>,
+        title: Option<String>,
+        thumbnail_url: Option<String>,
+    },
+    /// A playlist entry waits for its turn; its row is added to the queue right away
+    /// (Swift `startPlaylistDownload`).
+    PlaylistEntryQueued {
+        job_id: Uuid,
+        batch_id: Uuid,
+        url: String,
+        title: String,
+        audio_only: bool,
+        auto_encode: bool,
+        auto_upload: bool,
+    },
 }
 
 pub struct DownloadView {
@@ -137,7 +212,7 @@ pub struct DownloadView {
     growing_file_recording: bool,
     prefer_ytdlp_rs: bool,
     allow_private_network: bool,
-    pending_playlist_queue: Vec<(String, YtDlpQuality)>,
+    pending_playlist_queue: Vec<PendingPlaylistEntry>,
     selected_playlist_urls: HashSet<String>,
     url_input: Entity<InputState>,
     clip_enabled: bool,
@@ -377,6 +452,27 @@ impl DownloadView {
         Ok(())
     }
 
+    /// Announces persisted scheduled downloads again so they return to the queue as rows
+    /// after a relaunch (Swift `restoreScheduledDownloads`).
+    pub fn restore_scheduled_placeholders(&mut self, cx: &mut Context<Self>) {
+        for item in &self.scheduled.items {
+            cx.emit(DownloadEvent::Scheduled {
+                job_id: item.id,
+                url: item.url.clone(),
+                title: item.url.clone(),
+                scheduled_at_utc: item.scheduled_at_utc,
+                thumbnail_url: None,
+                requested_section: item.options.section.clone(),
+                audio_only: matches!(
+                    item.quality,
+                    YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+                ),
+                auto_encode: item.options.auto_encode,
+                auto_upload: item.options.auto_upload,
+            });
+        }
+    }
+
     pub fn recent_history_entries(&self) -> &[amc_core::DownloadHistoryEntry] {
         &self.history.entries
     }
@@ -456,6 +552,17 @@ impl DownloadView {
 
     /// Cancels an active download job or a scheduled download matching `id`.
     pub fn cancel_job_or_scheduled(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        // A playlist entry still waiting for its turn is skipped.
+        if let Some(pos) = self
+            .pending_playlist_queue
+            .iter()
+            .position(|e| e.placeholder_id == id)
+        {
+            self.pending_playlist_queue.remove(pos);
+            cx.emit(DownloadEvent::Cancelled { job_id: id });
+            cx.notify();
+            return;
+        }
         if self.scheduled.cancel(id) {
             if self.scheduled_storage_warning.is_none() {
                 let _ = self.scheduled.save_default();
@@ -471,6 +578,144 @@ impl DownloadView {
         self.cancel_job(id, cx);
     }
 
+    /// Stops a running download and keeps what it wrote (Swift `stopLiveDownload`): the first
+    /// press asks the downloader to finish the file, a second one forces it. A download still
+    /// waiting for its stream has recorded nothing, so Stop cancels it.
+    pub fn stop_job(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(job) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.status == DownloadStatus::Running)
+        else {
+            return;
+        };
+        if job.waiting_for_stream {
+            self.cancel_job(id, cx);
+            return;
+        }
+        let forced = job.stop_signal.request() == YtDlpStopLevel::Force;
+        job.stage = if forced {
+            "Stopping immediately…".to_string()
+        } else {
+            "Stopping…".to_string()
+        };
+        cx.emit(DownloadEvent::Stopping { job_id: id, forced });
+        cx.notify();
+    }
+
+    /// Whether Stop was already pressed for a running download (the next press forces it).
+    pub fn is_job_stopping(&self, id: Uuid) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| j.id == id && j.stop_signal.is_requested())
+    }
+
+    /// Retries a failed or cancelled download in the same queue row (Swift `retryDownload`),
+    /// or re-downloads over an existing file when `force_overwrite` is set (Swift
+    /// `forceRedownload`). `fallback` describes the download when this view no longer has
+    /// the job (e.g. after a relaunch): URL, audio-only and clip section.
+    pub fn retry_download(
+        &mut self,
+        previous_job_id: Uuid,
+        force_overwrite: bool,
+        fallback: Option<(String, bool, Option<DownloadSection>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let known = self
+            .jobs
+            .iter()
+            .find(|j| j.id == previous_job_id && j.status != DownloadStatus::Running)
+            .map(|j| (j.url.clone(), j.quality, j.options.clone()));
+        let (url, quality, mut options) = match (known, fallback) {
+            (Some(k), _) => k,
+            (None, Some((url, audio_only, section))) => {
+                let quality = if audio_only {
+                    YtDlpQuality::AudioM4a
+                } else if matches!(
+                    self.quality,
+                    YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+                ) {
+                    YtDlpQuality::Best
+                } else {
+                    self.quality
+                };
+                let options = DownloadRequestOptions {
+                    section,
+                    filename_restriction: self.filename_restriction,
+                    cookie_profile: (!self.cookie_profile.trim().is_empty())
+                        .then(|| self.cookie_profile.clone()),
+                    auto_encode: self.auto_encode,
+                    auto_upload: self.auto_upload,
+                    deno_path: self.binaries.deno.clone(),
+                    growing_file_recording: self.growing_file_recording,
+                    ..Default::default()
+                };
+                (url, quality, options)
+            }
+            (None, None) => return false,
+        };
+        options.force_overwrite = force_overwrite;
+        options.deno_path = self.binaries.deno.clone();
+        self.jobs.retain(|j| j.id != previous_job_id);
+        self.start_download_url_with_context(
+            url,
+            quality,
+            options,
+            Some(previous_job_id),
+            None,
+            None,
+            cx,
+        )
+    }
+
+    /// Per-row "encode after download" toggle (Swift `autoEncodeAfterDownload`), for a
+    /// running or scheduled download.
+    pub fn set_auto_encode_for(&mut self, id: Uuid, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.options.auto_encode = enabled;
+        }
+        if let Some(entry) = self
+            .pending_playlist_queue
+            .iter_mut()
+            .find(|e| e.placeholder_id == id)
+        {
+            entry.options.auto_encode = enabled;
+        }
+        if let Some(item) = self.scheduled.items.iter_mut().find(|i| i.id == id) {
+            item.options.auto_encode = enabled;
+            if self.scheduled_storage_warning.is_none() {
+                let _ = self.scheduled.save_default();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Flips "auto-encode after download" on a running, scheduled or queued playlist job
+    /// (Swift ⌘E on a pending download row). Returns the new value, or `None` when no
+    /// pending job matches.
+    pub fn toggle_job_auto_encode(&mut self, id: Uuid, cx: &mut Context<Self>) -> Option<bool> {
+        let current = self
+            .scheduled
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.options.auto_encode)
+            .or_else(|| {
+                self.jobs
+                    .iter()
+                    .find(|j| j.id == id && j.status == DownloadStatus::Running)
+                    .map(|j| j.options.auto_encode)
+            })
+            .or_else(|| {
+                self.pending_playlist_queue
+                    .iter()
+                    .find(|e| e.placeholder_id == id)
+                    .map(|e| e.options.auto_encode)
+            })?;
+        self.set_auto_encode_for(id, !current, cx);
+        Some(!current)
+    }
+
     fn emit_settings(&self, cx: &mut Context<Self>) {
         cx.emit(DownloadEvent::SettingsChanged {
             quality: self.quality,
@@ -481,23 +726,87 @@ impl DownloadView {
         });
     }
 
+    /// Adds one queue row per available playlist entry right away and downloads them in
+    /// order, at most two at a time (Swift `startPlaylistDownload`). The encode and upload
+    /// choices are taken now, so changing them later doesn't affect queued entries.
+    pub fn queue_playlist_entries(
+        &mut self,
+        entries: Vec<YtDlpPlaylistEntry>,
+        audio_only: bool,
+        auto_encode: bool,
+        auto_upload: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let batch_id = Uuid::new_v4();
+        let is_audio_quality = matches!(
+            self.quality,
+            YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+        );
+        let quality = match (audio_only, is_audio_quality) {
+            (true, true) => self.quality,
+            (true, false) => YtDlpQuality::AudioM4a,
+            (false, true) => YtDlpQuality::Best,
+            (false, false) => self.quality,
+        };
+        let options = DownloadRequestOptions {
+            filename_restriction: self.filename_restriction,
+            cookie_profile: (!self.cookie_profile.trim().is_empty())
+                .then(|| self.cookie_profile.clone()),
+            auto_encode,
+            auto_upload,
+            deno_path: self.binaries.deno.clone(),
+            growing_file_recording: self.growing_file_recording,
+            ..Default::default()
+        };
+        let mut queued = 0;
+        for entry in entries.into_iter().filter(|e| e.unavailability.is_none()) {
+            queued += 1;
+            let placeholder_id = Uuid::new_v4();
+            let title = if entry.title.trim().is_empty() {
+                entry.url.clone()
+            } else {
+                entry.title.clone()
+            };
+            cx.emit(DownloadEvent::PlaylistEntryQueued {
+                job_id: placeholder_id,
+                batch_id,
+                url: entry.url.clone(),
+                title: title.clone(),
+                audio_only,
+                auto_encode: options.auto_encode,
+                auto_upload: options.auto_upload,
+            });
+            self.pending_playlist_queue.push(PendingPlaylistEntry {
+                placeholder_id,
+                url: entry.url,
+                title,
+                quality,
+                options: options.clone(),
+            });
+        }
+        self.pump_playlist_queue(cx);
+        queued
+    }
+
     fn pump_playlist_queue(&mut self, cx: &mut Context<Self>) {
         const MAX_CONCURRENT_PLAYLIST_DOWNLOADS: usize = 2;
         while self.active_count() < MAX_CONCURRENT_PLAYLIST_DOWNLOADS
             && !self.pending_playlist_queue.is_empty()
         {
-            let (url, quality) = self.pending_playlist_queue.remove(0);
-            let opts = DownloadRequestOptions {
-                filename_restriction: self.filename_restriction,
-                cookie_profile: (!self.cookie_profile.trim().is_empty())
-                    .then(|| self.cookie_profile.clone()),
-                auto_encode: self.auto_encode,
-                auto_upload: self.auto_upload,
-                deno_path: self.binaries.deno.clone(),
-                growing_file_recording: self.growing_file_recording,
-                ..Default::default()
-            };
-            self.start_download_url_with_options(url, quality, opts, cx);
+            // An entry that cannot start fails its row and the loop moves on to the next one
+            // (no job was added, so the active count is unchanged).
+            let entry = self.pending_playlist_queue.remove(0);
+            let mut options = entry.options;
+            options.deno_path = self.binaries.deno.clone();
+            self.start_download_url_with_context(
+                entry.url,
+                entry.quality,
+                options,
+                Some(entry.placeholder_id),
+                Some(entry.title),
+                None,
+                cx,
+            );
         }
     }
 
@@ -949,6 +1258,22 @@ impl DownloadView {
         self.start_download_url_with_context(url, quality, options, None, hint_title, hint_thumb, cx)
     }
 
+    /// A download that could not start: shows why, and fails the scheduled or playlist row
+    /// waiting for it (no job exists for Cancel or Skip to find).
+    fn reject_start(&mut self, scheduled_id: Option<Uuid>, msg: &str, cx: &mut Context<Self>) {
+        self.notice = Some(msg.to_string());
+        if let Some(sid) = scheduled_id {
+            cx.emit(DownloadEvent::Failed {
+                job_id: sid,
+                error: msg.to_string(),
+                existing_path: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Starts a download. `scheduled_id` is the scheduled download or playlist placeholder
+    /// row this job replaces; every early `false` return fails that row.
     #[allow(clippy::too_many_arguments)]
     fn start_download_url_with_context(
         &mut self,
@@ -962,21 +1287,12 @@ impl DownloadView {
     ) -> bool {
         let url_lower = url.to_ascii_lowercase();
         if !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
-            self.notice = Some("URL must start with http:// or https://".to_string());
-            cx.notify();
+            self.reject_start(scheduled_id, "URL must start with http:// or https://", cx);
             return false;
         }
         if self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none() {
             if self.is_installing_tools {
-                let msg = "Downloading yt-dlp & Deno… please wait.".to_string();
-                self.notice = Some(msg.clone());
-                if let Some(sid) = scheduled_id {
-                    cx.emit(DownloadEvent::Failed {
-                        job_id: sid,
-                        error: msg,
-                    });
-                }
-                cx.notify();
+                self.reject_start(scheduled_id, "Downloading yt-dlp & Deno… please wait.", cx);
                 return false;
             }
             let cancel = Arc::new(AtomicBool::new(false));
@@ -1020,6 +1336,7 @@ impl DownloadView {
                                 cx.emit(DownloadEvent::Failed {
                                     job_id: sid,
                                     error: msg,
+                                    existing_path: None,
                                 });
                             }
                             cx.notify();
@@ -1064,24 +1381,29 @@ impl DownloadView {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| url.clone());
 
-        self.jobs.insert(
-            0,
-            DownloadJob {
-                id: job_id,
-                url: url.clone(),
-                quality,
-                // Store unpadded user options so Retry pads exactly once from the true section.
-                options: options.clone(),
-                status: DownloadStatus::Running,
-                progress: 0.0,
-                stage: "Starting download…".to_string(),
-                speed: None,
-                eta: None,
-                output_path: None,
-                error: None,
-                cancel_flag: cancel_flag.clone(),
-            },
-        );
+        let stop_signal = YtDlpStopSignal::new();
+        let mut job = DownloadJob {
+            id: job_id,
+            url: url.clone(),
+            quality,
+            // Store unpadded user options so Retry pads exactly once from the true section.
+            options: options.clone(),
+            status: DownloadStatus::Running,
+            progress: 0.0,
+            stage: "Starting download…".to_string(),
+            speed: None,
+            eta: None,
+            output_path: None,
+            error: None,
+            cancel_flag: cancel_flag.clone(),
+            stop_signal: stop_signal.clone(),
+            waiting_for_stream: false,
+            stream_starts_at_utc: None,
+            existing_path: None,
+            power_guard: None,
+        };
+        job.refresh_power_guard(self.keep_awake_while_waiting);
+        self.jobs.insert(0, job);
         cx.emit(DownloadEvent::Started {
             job_id,
             scheduled_id,
@@ -1103,7 +1425,7 @@ impl DownloadView {
             let worker_options = effective_options.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_download_routed_with_policy(
+                run_download_routed_with_control(
                     ytdlp_path.as_deref(),
                     ytdlp_rs_path.as_deref(),
                     prefer_rs,
@@ -1116,6 +1438,7 @@ impl DownloadView {
                     &worker_options,
                     allow_private,
                     worker_cancel,
+                    stop_signal,
                     |prog| {
                         let _ = tx.send(prog);
                     },
@@ -1124,6 +1447,7 @@ impl DownloadView {
 
             let poll_this = this.clone();
             let poll_task = cx.spawn(async move |cx| {
+                let mut idle_ticks = 0u32;
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(120))
@@ -1131,6 +1455,12 @@ impl DownloadView {
                     let mut latest = None;
                     let mut latest_filename: Option<String> = None;
                     let mut latest_engine: Option<YtDlpEngine> = None;
+                    let mut fallback_reason: Option<String> = None;
+                    let mut is_live: Option<bool> = None;
+                    let mut recorded_secs: Option<f64> = None;
+                    let mut recorded_bytes: Option<u64> = None;
+                    let mut growing_file: Option<PathBuf> = None;
+                    let mut waiting: Option<bool> = None;
                     while let Ok(p) = rx.try_recv() {
                         if let Some(f) = p.filename.clone() {
                             latest_filename = Some(f);
@@ -1138,29 +1468,70 @@ impl DownloadView {
                         if let Some(e) = p.engine {
                             latest_engine = Some(e);
                         }
+                        fallback_reason = p.fallback_reason.clone().or(fallback_reason);
+                        is_live = p.is_live.or(is_live);
+                        recorded_secs = p.recorded_secs.or(recorded_secs);
+                        recorded_bytes = p.recorded_bytes.or(recorded_bytes);
+                        growing_file = p.growing_file.clone().or(growing_file);
+                        waiting = p.waiting_for_stream.or(waiting);
                         latest = Some(p);
                     }
                     if let Some(p) = latest {
                         let ok = poll_this.update(cx, |view, cx| {
+                            let keep_awake_while_waiting = view.keep_awake_while_waiting;
+                            let mut fetch_upcoming = false;
                             if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
-                                job.progress = p.fraction;
-                                job.stage = p.stage.clone();
+                                // Stats lines of a live recording carry no percentage.
+                                if recorded_secs.is_none() || p.fraction > 0.0 {
+                                    job.progress = p.fraction;
+                                }
+                                if !job.stop_signal.is_requested() {
+                                    job.stage = p.stage.clone();
+                                }
                                 job.speed = p.speed.clone();
                                 job.eta = p.eta.clone();
+                                if let Some(w) = waiting {
+                                    fetch_upcoming = w && !job.waiting_for_stream;
+                                    job.waiting_for_stream = w;
+                                    job.refresh_power_guard(keep_awake_while_waiting);
+                                }
                                 cx.emit(DownloadEvent::Progress {
                                     job_id,
-                                    progress: p.fraction,
-                                    stage: p.stage,
+                                    progress: job.progress,
+                                    stage: job.stage.clone(),
                                     speed: p.speed,
                                     eta: p.eta,
                                     filename: latest_filename,
                                     engine_label: latest_engine.map(|e| e.label().to_string()),
+                                    fallback_reason,
+                                    is_live,
+                                    recorded_secs,
+                                    recorded_bytes,
+                                    growing_file,
+                                    waiting_for_stream: waiting,
                                 });
                                 cx.notify();
+                            }
+                            if fetch_upcoming {
+                                view.fetch_upcoming_stream_info(job_id, cx);
                             }
                         });
                         if ok.is_err() {
                             break;
+                        }
+                        idle_ticks = 0;
+                    } else {
+                        // `--wait-for-video` prints nothing between checks: re-evaluate the
+                        // keep-awake policy every ~30 s so it wakes up before the start.
+                        idle_ticks += 1;
+                        if idle_ticks >= 250 {
+                            idle_ticks = 0;
+                            if poll_this
+                                .update(cx, |view, _| view.refresh_waiting_power_guards())
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1171,18 +1542,23 @@ impl DownloadView {
 
             let _ = this.update(cx, |view, cx| {
                 let auto = view.auto_enqueue;
-                let mut completed: Option<(PathBuf, String)> = None;
-                let mut failed_err: Option<String> = None;
+                let mut completed: Option<amc_media::YtDlpDownloadOutcome> = None;
+                let mut failed: Option<(String, Option<PathBuf>)> = None;
                 let mut was_cancelled = false;
                 if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
+                    job.waiting_for_stream = false;
                     match result {
-                        Ok((path, engine)) => {
+                        Ok(outcome) => {
                             job.status = DownloadStatus::Done;
                             job.progress = 1.0;
-                            job.stage = format!("Download complete ({})", engine.label());
+                            job.stage = if outcome.recovered_partial {
+                                format!("Stopped — partial file kept ({})", outcome.engine.label())
+                            } else {
+                                format!("Download complete ({})", outcome.engine.label())
+                            };
                             job.eta = None;
-                            job.output_path = Some(path.clone());
-                            completed = Some((path, engine.label().to_string()));
+                            job.output_path = Some(outcome.path.clone());
+                            completed = Some(outcome);
                         }
                         Err(YtDlpError::Cancelled) => {
                             job.status = DownloadStatus::Cancelled;
@@ -1193,14 +1569,21 @@ impl DownloadView {
                         Err(err) => {
                             job.status = DownloadStatus::Failed;
                             job.stage = "Failed".to_string();
+                            let existing = match &err {
+                                YtDlpError::AlreadyDownloaded { path } => Some(path.clone()),
+                                _ => None,
+                            };
                             let msg = err.to_string();
                             job.error = Some(msg.clone());
                             job.eta = None;
-                            failed_err = Some(msg);
+                            job.existing_path = existing.clone();
+                            failed = Some((msg, existing));
                         }
                     }
+                    job.refresh_power_guard(view.keep_awake_while_waiting);
                 }
-                if let Some((path, engine_label)) = completed {
+                if let Some(outcome) = completed {
+                    let path = outcome.path.clone();
                     let title = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -1225,17 +1608,24 @@ impl DownloadView {
                         job_id,
                         path,
                         url,
-                        engine_label,
+                        engine_label: outcome.engine.label().to_string(),
                         requested_section,
                         section_padding_secs,
                         auto_enqueue: auto,
-                        auto_encode: job_auto_encode,
+                        // A partial file recovered after Stop is never encoded automatically.
+                        auto_encode: job_auto_encode && !outcome.recovered_partial,
                         auto_upload: job_auto_upload,
+                        fallback_reason: outcome.fallback_reason,
+                        recovered_partial: outcome.recovered_partial,
                     });
                 } else if was_cancelled {
                     cx.emit(DownloadEvent::Cancelled { job_id });
-                } else if let Some(error) = failed_err {
-                    cx.emit(DownloadEvent::Failed { job_id, error });
+                } else if let Some((error, existing_path)) = failed {
+                    cx.emit(DownloadEvent::Failed {
+                        job_id,
+                        error,
+                        existing_path,
+                    });
                 }
                 view.pump_playlist_queue(cx);
                 cx.notify();
@@ -1243,6 +1633,65 @@ impl DownloadView {
         })
         .detach();
         true
+    }
+
+    /// Looks up the announced start of a stream the download waits for (Swift
+    /// `fetchUpcomingStreamInfo`), for "Stream starts HH:MM" and the keep-awake policy.
+    fn fetch_upcoming_stream_info(&mut self, job_id: Uuid, cx: &mut Context<Self>) {
+        let Some(url) = self.jobs.iter().find(|j| j.id == job_id).map(|j| j.url.clone()) else {
+            return;
+        };
+        let ytdlp = self.binaries.yt_dlp.clone();
+        let ytdlp_rs = self.binaries.yt_dlp_rs.clone();
+        let cookie_source = self.cookie_source;
+        let cookie_profile =
+            (!self.cookie_profile.trim().is_empty()).then(|| self.cookie_profile.clone());
+        cx.spawn(async move |this, cx| {
+            let info = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_upcoming_stream_start(
+                        ytdlp.as_deref(),
+                        ytdlp_rs.as_deref(),
+                        &url,
+                        cookie_source,
+                        cookie_profile.as_deref(),
+                    )
+                })
+                .await;
+            let Some(info) = info else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let keep_awake_while_waiting = view.keep_awake_while_waiting;
+                let Some(job) = view
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == job_id && j.waiting_for_stream)
+                else {
+                    return;
+                };
+                job.stream_starts_at_utc = info.starts_at_utc;
+                job.refresh_power_guard(keep_awake_while_waiting);
+                cx.emit(DownloadEvent::UpcomingStreamInfo {
+                    job_id,
+                    starts_at_utc: info.starts_at_utc,
+                    title: info.title,
+                    thumbnail_url: info.thumbnail,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-evaluates keep-awake guards of downloads waiting for a stream, so one that let the
+    /// system sleep wakes it up again an hour before the announced start.
+    fn refresh_waiting_power_guards(&mut self) {
+        let keep = self.keep_awake_while_waiting;
+        for job in self.jobs.iter_mut().filter(|j| j.waiting_for_stream) {
+            job.refresh_power_guard(keep);
+        }
     }
 
     fn cancel_job(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -1376,12 +1825,36 @@ impl Render for DownloadView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .when(
+                                        job.status == DownloadStatus::Running
+                                            && !job.waiting_for_stream,
+                                        |el| {
+                                            let stopping = job.stop_signal.is_requested();
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "dl-stop-{id}"
+                                                )))
+                                                .outline()
+                                                .xsmall()
+                                                .label(if stopping { "Force Stop" } else { "Stop" })
+                                                .tooltip(if stopping {
+                                                    "Stop immediately without finishing the file"
+                                                } else {
+                                                    "Stop download and keep the file"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.stop_job(id, cx);
+                                                })),
+                                            )
+                                        },
+                                    )
                                     .when(job.status == DownloadStatus::Running, |el| {
                                         el.child(
                                             Button::new(SharedString::from(format!("dl-can-{id}")))
                                                 .danger()
                                                 .xsmall()
                                                 .label("Cancel")
+                                                .tooltip("Cancel and discard download")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.cancel_job(id, cx);
                                                 })),
@@ -1399,22 +1872,19 @@ impl Render for DownloadView {
                                         )
                                     })
                                     .when(job.status == DownloadStatus::Failed, |el| {
-                                        let retry_url = job.url.clone();
-                                        let retry_q = job.quality;
-                                        let retry_opts = job.options.clone();
+                                        let redownload = job.existing_path.is_some();
                                         el.child(
                                             Button::new(SharedString::from(format!("dl-retry-{id}")))
                                                 .outline()
                                                 .xsmall()
-                                                .label("Retry")
+                                                .label(if redownload { "Redownload" } else { "Retry" })
+                                                .tooltip(if redownload {
+                                                    "Redownload (overwrite existing file)"
+                                                } else {
+                                                    "Retry download"
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.remove_job(id, cx);
-                                                    this.start_download_url_with_options(
-                                                        retry_url.clone(),
-                                                        retry_q,
-                                                        retry_opts.clone(),
-                                                        cx,
-                                                    );
+                                                    this.retry_download(id, redownload, None, cx);
                                                 })),
                                         )
                                     })
@@ -2012,7 +2482,7 @@ impl Render for DownloadView {
                                                         .filter(|e| e.unavailability.is_none())
                                                         .map(|e| e.url.clone())
                                                         .collect();
-                                                    let selected_urls: Vec<String> = entries_preview
+                                                    let selected_entries: Vec<YtDlpPlaylistEntry> = entries_preview
                                                         .iter()
                                                         .filter(|e| {
                                                             e.unavailability.is_none()
@@ -2020,9 +2490,9 @@ impl Render for DownloadView {
                                                                     .selected_playlist_urls
                                                                     .contains(&e.url)
                                                         })
-                                                        .map(|e| e.url.clone())
+                                                        .cloned()
                                                         .collect();
-                                                    let sel_count = selected_urls.len();
+                                                    let sel_count = selected_entries.len();
                                                     b.child(
                                                         Button::new("dl-pl-sel-all")
                                                             .ghost()
@@ -2062,18 +2532,27 @@ impl Render for DownloadView {
                                                             ))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    let q = this.quality;
-                                                                    for u in &selected_urls {
-                                                                        this.pending_playlist_queue
-                                                                            .push((u.clone(), q));
-                                                                    }
                                                                     this.inspect_result = None;
                                                                     this.selected_playlist_urls
                                                                         .clear();
                                                                     this.notice = Some(format!(
                                                                         "Queued {sel_count} playlist item(s) (max 2 concurrent)."
                                                                     ));
-                                                                    this.pump_playlist_queue(cx);
+                                                                    let audio_only = matches!(
+                                                                        this.quality,
+                                                                        YtDlpQuality::AudioMp3
+                                                                            | YtDlpQuality::AudioM4a
+                                                                            | YtDlpQuality::AudioOpus
+                                                                    );
+                                                                    let (encode, upload) =
+                                                                        (this.auto_encode, this.auto_upload);
+                                                                    this.queue_playlist_entries(
+                                                                        selected_entries.clone(),
+                                                                        audio_only,
+                                                                        encode,
+                                                                        upload,
+                                                                        cx,
+                                                                    );
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -2353,7 +2832,11 @@ impl Render for DownloadView {
                                 .xsmall()
                                 .label("Clear Pending")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pending_playlist_queue.clear();
+                                    for entry in this.pending_playlist_queue.drain(..) {
+                                        cx.emit(DownloadEvent::Cancelled {
+                                            job_id: entry.placeholder_id,
+                                        });
+                                    }
                                     cx.notify();
                                 })),
                         ),

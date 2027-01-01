@@ -54,6 +54,28 @@ impl Render for GroupDragPreview {
     }
 }
 
+/// Drag ghost for a grouped clip dragged out of its group.
+struct GroupClipDragPreview {
+    label: String,
+}
+
+impl Render for GroupClipDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(design::radius::MD)
+            .bg(design::surface::POPOVER)
+            .border(design::HAIRLINE)
+            .border_color(design::ring::SELECTED)
+            .shadow(design::shadow::popover())
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xf8fafc))
+            .child(self.label.clone())
+    }
+}
+
 pub struct GroupCardCallbacks {
     pub on_select: GroupAction,
     pub on_context_menu: GroupContextMenuAction,
@@ -151,7 +173,12 @@ pub fn render_group_card(
     if let Some(e) = &group.eta_label {
         progress_meta.push(e.clone());
     }
-    let progress_caption = if let Some(err) = &group.error_message {
+    // A finished merge's message is a notice (e.g. camera metadata not kept), shown below.
+    let merge_notice = group
+        .error_message
+        .clone()
+        .filter(|_| status == ConversionStatus::Done);
+    let progress_caption = if let Some(err) = group.error_message.as_ref().filter(|_| merge_notice.is_none()) {
         err.clone()
     } else if status == ConversionStatus::Converting && !progress_meta.is_empty() {
         format!("{progress_pct:.0}%  •  {}", progress_meta.join(" · "))
@@ -729,7 +756,7 @@ pub fn render_group_card(
                                             .label(if active { "☁ Upload" } else { "Upload" });
                                             let btn = if active { btn.primary() } else { btn.ghost() };
                                             btn.tooltip(
-                                                "Toggle automatic cloud upload after conversion",
+                                                "Toggle automatic cloud upload after conversion (Alt+Click: retry failed uploads)",
                                             )
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
@@ -778,6 +805,20 @@ pub fn render_group_card(
                                         .child(progress_caption),
                                 ),
                         )
+                        .when_some(merge_notice, |el, notice| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(design::radius::SM)
+                                    .bg(design::banner::WARNING.bg)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::banner::WARNING.border)
+                                    .text_xs()
+                                    .text_color(design::banner::WARNING.fg)
+                                    .child(notice),
+                            )
+                        })
                         // Row 3: Summary info + group controls
                         .child(
                             div()
@@ -1166,7 +1207,16 @@ pub fn render_group_card(
                             .to_string();
 
                         let on_child_ctx = on_child_context_menu.clone();
+                        // Swift: a grouped clip can be dragged out of its group, onto
+                        // another group or between queue rows.
+                        let child_drag_payload = DraggedQueueCard {
+                            id: cid,
+                            label: child.file_name(),
+                            output_path: child_done_out.clone(),
+                            thumbnail: thumb.clone(),
+                        };
                         div()
+                            .id(SharedString::from(format!("grp-child-{gid}-{cid}")))
                             .w_full()
                             .px_3()
                             .py_2()
@@ -1177,6 +1227,11 @@ pub fn render_group_card(
                             .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 on_child_ctx(cid, ev.position, window, cx);
+                            })
+                            .on_drag(child_drag_payload, |drag: &DraggedQueueCard, _, _, cx| {
+                                cx.new(|_| GroupClipDragPreview {
+                                    label: drag.label.clone(),
+                                })
                             })
                             .flex()
                             .items_center()

@@ -1,7 +1,7 @@
 use crate::handle_request;
 use crate::params::{
-    apply_preset_option_overrides, parse_loudness_target, parse_media_adjustments,
-    validate_container_for_preset,
+    apply_preset_option_overrides, parse_crop_aspect, parse_loudness_target,
+    parse_media_adjustments, validate_container_for_preset,
 };
 use crate::policy::enforce_mcp_approved_folders;
 use crate::schema::tool_definitions;
@@ -959,6 +959,7 @@ fn preset_option_overrides_validate_4k_hw_image_seq_and_waveform_style() {
     .unwrap();
     assert_eq!(opts.waveform_resolution, amc_core::WaveformResolution::Uhd4k);
     assert_eq!(opts.hardware_accel, HardwareAccel::Qsv);
+    assert_eq!(opts.web_codec(ExportPreset::H265).hardware_accel, HardwareAccel::Qsv);
     assert_eq!(opts.image_sequence_format, amc_core::ImageSequenceFormat::Jxl);
 
     assert!(
@@ -1021,6 +1022,12 @@ fn mcp_container_overrides_and_schemas_match_handlers() {
     let mut opts = PresetOptions::default();
     apply_preset_option_overrides(&json!({ "container": "mp4" }), &mut opts).unwrap();
     assert_eq!(opts.stream_copy_container, amc_core::StreamCopyContainer::Mp4);
+    apply_preset_option_overrides(&json!({ "container": "mkv", "quality": "high" }), &mut opts)
+        .unwrap();
+    for preset in [ExportPreset::H264, ExportPreset::H265, ExportPreset::Av1] {
+        assert_eq!(opts.web_codec(preset).container, amc_core::CodecContainer::Mkv);
+        assert_eq!(opts.web_codec(preset).quality, amc_core::CodecQualityLevel::High);
+    }
 
     apply_preset_option_overrides(&json!({ "container": "mxf" }), &mut opts).unwrap();
     assert_eq!(opts.dnxhr_container, amc_core::DnxHrContainer::Mxf);
@@ -1321,4 +1328,27 @@ fn scene_optimize_media_mcp_tool_runs_and_enforces_sandbox() {
     assert_eq!(payload["status"], "done");
     assert!(Path::new(payload["output_path"].as_str().unwrap()).is_file());
     assert!(payload["stats"]["completed_scenes"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn parses_swift_crop_ratios_imf_xq_and_resets_custom_waveform_size() {
+    use amc_core::{CropAspectPreset, ImfProfile, WaveformResolution};
+    assert_eq!(parse_crop_aspect("21:9"), Some(CropAspectPreset::Ratio21x9));
+    assert_eq!(parse_crop_aspect("3:2"), Some(CropAspectPreset::Ratio3x2));
+    assert_eq!(parse_crop_aspect("3:4"), Some(CropAspectPreset::Ratio3x4));
+    assert_eq!(parse_crop_aspect("2:3"), Some(CropAspectPreset::Ratio2x3));
+    assert_eq!(parse_crop_aspect("5:4"), None);
+
+    let mut options = PresetOptions {
+        waveform_custom_size: true,
+        ..PresetOptions::default()
+    };
+    apply_preset_option_overrides(
+        &json!({"imf_profile": "prores-4444-xq", "waveform_resolution": "720p"}),
+        &mut options,
+    )
+    .unwrap();
+    assert_eq!(options.imf_profile, ImfProfile::Rdd45ProRes4444Xq);
+    assert_eq!(options.waveform_resolution, WaveformResolution::Hd720p);
+    assert!(!options.waveform_custom_size);
 }

@@ -419,6 +419,9 @@ pub enum CardGroupingMode {
     RecordingDay,
     RecordingDayAndGaps,
     FolderReel,
+    /// Clips that can be stream-copy merged together, wherever they are on the card
+    /// (Swift's camera card Auto-Split).
+    Format,
 }
 
 impl CardGroupingMode {
@@ -427,6 +430,7 @@ impl CardGroupingMode {
         Self::RecordingDay,
         Self::RecordingDayAndGaps,
         Self::FolderReel,
+        Self::Format,
     ];
 
     pub fn label(self) -> &'static str {
@@ -435,6 +439,7 @@ impl CardGroupingMode {
             Self::RecordingDay => "Split by Recording Day",
             Self::RecordingDayAndGaps => "Split by Day & Gaps (>2h)",
             Self::FolderReel => "Split by Folder / Reel",
+            Self::Format => "Split by Format",
         }
     }
 }
@@ -671,6 +676,96 @@ pub fn extract_recording_time_display(meta: &MediaMetadata) -> Option<String> {
     None
 }
 
+/// True when an ISO-8601 timestamp names its zone (`Z`, `+02:00`, `-0500`). Without one the
+/// text is camera wall-clock time.
+pub fn iso8601_has_zone(raw: &str) -> bool {
+    let Some(rest) = raw.trim().get(19..) else {
+        return false;
+    };
+    let rest = rest.trim();
+    let rest = match rest.strip_prefix('.') {
+        Some(frac) => frac.trim_start_matches(|c: char| c.is_ascii_digit()),
+        None => rest,
+    };
+    let rest = rest.trim_start();
+    rest.starts_with(['Z', 'z', '+', '-'])
+}
+
+/// Civil `(YYYY-MM-DD, HH:MM)` for seconds since 1970-01-01 (no zone applied).
+pub fn civil_day_and_time(secs: i64) -> (String, String) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{:02}:{:02}", rem / 3600, rem % 3600 / 60),
+    )
+}
+
+/// A recording start resolved in the import's local time zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingStamp {
+    /// Local `YYYY-MM-DD` used for recording-day grouping.
+    pub day: String,
+    /// UTC seconds since 1970, used for the two-hour gap.
+    pub epoch_secs: i64,
+    /// Local `HH:MM` for the review list.
+    pub time_display: String,
+}
+
+/// Resolves a camera/container timestamp in the local time zone. `utc_offset_at` gives the
+/// local offset east of UTC, in seconds, at a UTC instant (so daylight saving applies per
+/// recording). Zoned timestamps are converted to local time, so a `23:30Z` recording lands
+/// on the next day east of UTC; zoneless ones are already camera wall-clock time. Swift groups
+/// recording days in one chosen time zone (`CameraCardRecordingGrouping.groups`).
+pub fn local_recording_stamp(raw: &str, utc_offset_at: &dyn Fn(i64) -> i64) -> Option<RecordingStamp> {
+    let (naive_day, epoch) = parse_iso8601_date(raw)?;
+    if iso8601_has_zone(raw) {
+        let (day, time_display) = civil_day_and_time(epoch + utc_offset_at(epoch));
+        return Some(RecordingStamp {
+            day,
+            epoch_secs: epoch,
+            time_display,
+        });
+    }
+    // `epoch` read the wall-clock text as UTC; shift it to the real instant.
+    let guess = epoch - utc_offset_at(epoch);
+    let epoch_secs = epoch - utc_offset_at(guess);
+    let time_display = parse_iso8601_time_display(raw).unwrap_or_else(|| civil_day_and_time(epoch).1);
+    Some(RecordingStamp {
+        day: naive_day,
+        epoch_secs,
+        time_display,
+    })
+}
+
+/// `local_recording_stamp` for probed metadata: camera dates take precedence over XMP and
+/// container dates (Swift `CameraCardRecordingGrouping.Recording`).
+pub fn extract_local_recording_stamp(
+    meta: &MediaMetadata,
+    utc_offset_at: &dyn Fn(i64) -> i64,
+) -> Option<RecordingStamp> {
+    let camera = meta.camera.as_ref().and_then(|c| c.creation_date.as_deref());
+    let xmp = meta.xmp.as_ref().and_then(|x| x.create_date.as_deref());
+    let tags = ["creation_time", "com.apple.quicktime.creationdate", "date"]
+        .into_iter()
+        .filter_map(|key| meta.tags.get(key).map(String::as_str));
+    camera
+        .into_iter()
+        .chain(xmp)
+        .chain(tags)
+        .find_map(|raw| local_recording_stamp(raw, utc_offset_at))
+}
+
 /// Gap-splitting threshold matching Swift `CameraCardRecordingGrouping.swift` (2 hours).
 const LONG_GAP_SECONDS: i64 = 2 * 60 * 60;
 
@@ -775,6 +870,10 @@ pub fn propose_card_groups(
         }
     }
 
+    if mode == CardGroupingMode::Format {
+        return propose_format_groups(logical_spans, base_name);
+    }
+
     let split_on_gaps = mode == CardGroupingMode::RecordingDayAndGaps;
 
     // 1. Split logical spans by recording day (and optional >2h gaps), keeping spans indivisible
@@ -790,7 +889,7 @@ pub fn propose_card_groups(
                     (last_clip.recording_epoch_secs, first_clip.recording_epoch_secs)
             {
                 let prev_end = prev_ts + last_clip.duration().unwrap_or(0.0).round() as i64;
-                (cur_ts - prev_end).abs() > LONG_GAP_SECONDS
+                cur_ts - prev_end > LONG_GAP_SECONDS
             } else {
                 false
             };
@@ -839,6 +938,114 @@ pub fn propose_card_groups(
     groups
 }
 
+/// Groups recording spans by format across the whole card (Swift
+/// `MergeCompatibilityPolicy.groupByCompatibility`): each span joins the first group whose
+/// first clip it can be stream-copy merged with, or starts a new group. Clips without
+/// video metadata stay on their own. Spans are never split.
+fn propose_format_groups(spans: Vec<Vec<CardClipEntry>>, base_name: &str) -> Vec<ProposedCardGroup> {
+    let has_video = |c: &CardClipEntry| c.metadata.as_ref().is_some_and(|m| !m.video_streams.is_empty());
+    let mut buckets: Vec<Vec<CardClipEntry>> = Vec::new();
+    for span in spans {
+        let joinable = has_video(&span[0]);
+        let target = joinable
+            .then(|| {
+                buckets.iter().position(|bucket| {
+                    let first = &bucket[0];
+                    if !has_video(first) {
+                        return false;
+                    }
+                    let mut pair = vec![first.to_merge_clip(first.source_path.clone())];
+                    pair.extend(span.iter().map(|c| c.to_merge_clip(c.source_path.clone())));
+                    matches!(check_stream_copy_compatibility(&pair), MergeCompatibility::Compatible)
+                })
+            })
+            .flatten();
+        match target {
+            Some(idx) => buckets[idx].extend(span),
+            None => buckets.push(span),
+        }
+    }
+    let labels: Vec<String> = if buckets.len() > 1 {
+        buckets
+            .iter()
+            .map(|b| format_group_label(base_name, b[0].metadata.as_ref()))
+            .collect()
+    } else {
+        vec![base_name.to_string(); buckets.len()]
+    };
+    dedupe_group_labels(labels)
+        .into_iter()
+        .zip(buckets)
+        .map(|(label, clips)| {
+            let merge_clips: Vec<MergeClip> = clips
+                .iter()
+                .map(|c| c.to_merge_clip(c.source_path.clone()))
+                .collect();
+            ProposedCardGroup {
+                label,
+                compatibility: check_stream_copy_compatibility(&merge_clips),
+                has_unmergeable_span: span_has_unmergeable_segments(&clips),
+                clips,
+            }
+        })
+        .collect()
+}
+
+/// `{base}_{height}{p|i}{fps}_{channels}ch_{codec}`, e.g. `Shoot_1080i25_2ch_h264`: the
+/// format a group's first clip was recorded in. Unknown parts are left out.
+pub fn format_group_label(base_name: &str, meta: Option<&MediaMetadata>) -> String {
+    let mut parts = Vec::new();
+    let video = meta.and_then(|m| m.primary_video());
+    if let Some(v) = video
+        && let Some(h) = v.height
+    {
+        let scan = if v.is_interlaced == Some(true) { "i" } else { "p" };
+        let fps = v
+            .frame_rate
+            .as_ref()
+            .map(|r| r.as_f64())
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| (f.round() as i64).to_string())
+            .unwrap_or_default();
+        parts.push(format!("{h}{scan}{fps}"));
+    }
+    if let Some(ch) = meta.and_then(|m| m.audio_streams.first()).and_then(|a| a.channels) {
+        parts.push(format!("{ch}ch"));
+    }
+    if let Some(codec) = video
+        .and_then(|v| v.codec.as_deref())
+        .map(str::to_lowercase)
+        .filter(|c| !c.is_empty())
+    {
+        parts.push(codec);
+    }
+    if parts.is_empty() {
+        base_name.to_string()
+    } else {
+        format!("{base_name}_{}", parts.join("_"))
+    }
+}
+
+/// Repeated labels get `_g2`, `_g3`, … in order; the first keeps the clean name.
+pub fn dedupe_group_labels(labels: Vec<String>) -> Vec<String> {
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    for l in &labels {
+        *totals.entry(l.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    labels
+        .into_iter()
+        .map(|l| {
+            if totals.get(&l).copied().unwrap_or(0) < 2 {
+                return l;
+            }
+            let n = seen.entry(l.clone()).or_insert(0);
+            *n += 1;
+            if *n > 1 { format!("{l}_g{n}") } else { l }
+        })
+        .collect()
+}
+
 fn push_proposed_group(
     groups: &mut Vec<ProposedCardGroup>,
     day_counts: &mut HashMap<String, usize>,
@@ -874,6 +1081,51 @@ fn push_proposed_group(
 mod tests {
     use super::*;
     use crate::metadata::{AudioStream, FrameRate, VideoStream};
+
+    #[test]
+    fn recording_days_use_local_time_for_zoned_timestamps() {
+        let oslo_summer = |_: i64| 2 * 3600;
+        // 23:30 UTC is 01:30 the next day in Oslo.
+        let stamp = local_recording_stamp("2026-04-12T23:30:00Z", &oslo_summer).unwrap();
+        assert_eq!(stamp.day, "2026-04-13");
+        assert_eq!(stamp.time_display, "01:30");
+        assert_eq!(stamp.epoch_secs, parse_iso8601_date("2026-04-12T23:30:00Z").unwrap().1);
+        // An explicit camera offset is honoured before converting to local time.
+        let stamp = local_recording_stamp("2026-04-12T20:15:00-05:00", &oslo_summer).unwrap();
+        assert_eq!(stamp.day, "2026-04-13");
+        assert_eq!(stamp.time_display, "03:15");
+        // Zoneless text is wall-clock time: the day is kept, the instant moves to UTC.
+        let stamp = local_recording_stamp("2026:04:12 23:30:00", &oslo_summer).unwrap();
+        assert_eq!(stamp.day, "2026-04-12");
+        assert_eq!(stamp.time_display, "23:30");
+        assert_eq!(stamp.epoch_secs, parse_iso8601_date("2026-04-12T21:30:00Z").unwrap().1);
+        // West of UTC an early-morning UTC recording belongs to the previous local day.
+        let new_york = |_: i64| -4 * 3600;
+        let stamp = local_recording_stamp("2026-04-13T02:00:00.500Z", &new_york).unwrap();
+        assert_eq!(stamp.day, "2026-04-12");
+        assert_eq!(stamp.time_display, "22:00");
+        assert!(iso8601_has_zone("2026-04-12T10:00:00+0200"));
+        assert!(!iso8601_has_zone("2026-04-12T10:00:00"));
+        assert!(!iso8601_has_zone("2026-04-12"));
+        assert_eq!(civil_day_and_time(0), ("1970-01-01".to_string(), "00:00".to_string()));
+        assert_eq!(civil_day_and_time(951_825_600).0, "2000-02-29");
+    }
+
+    #[test]
+    fn local_recording_stamp_prefers_camera_dates() {
+        let mut meta = MediaMetadata::default();
+        meta.tags
+            .insert("creation_time".into(), "2026-05-01T22:00:00Z".into());
+        let utc = |_: i64| 0;
+        assert_eq!(extract_local_recording_stamp(&meta, &utc).unwrap().day, "2026-05-01");
+        let plus3 = |_: i64| 3 * 3600;
+        assert_eq!(extract_local_recording_stamp(&meta, &plus3).unwrap().day, "2026-05-02");
+        meta.camera = Some(amc_metadata::CameraMetadata {
+            creation_date: Some("2026-05-03T08:00:00Z".into()),
+            ..Default::default()
+        });
+        assert_eq!(extract_local_recording_stamp(&meta, &utc).unwrap().day, "2026-05-03");
+    }
 
     #[test]
     fn sorts_camera_clips_naturally_by_directory() {
@@ -972,6 +1224,77 @@ mod tests {
             continues_previous: false,
             selected: true,
         }
+    }
+
+    #[test]
+    fn format_split_groups_matching_clips_across_the_card_and_names_them_by_format() {
+        let mut clips = vec![
+            make_entry("C0001.MP4", "2026-05-01", 1_777_620_000, 1920, 1080),
+            make_entry("C0002.MP4", "2026-05-01", 1_777_620_020, 3840, 2160),
+            // Back to HD: joins the first group even though a UHD clip sits in between.
+            make_entry("C0003.MP4", "2026-05-02", 1_777_706_400, 1920, 1080),
+            make_entry("C0004.MP4", "2026-05-02", 1_777_706_420, 3840, 2160),
+        ];
+        // A spanned continuation stays with the clip it continues.
+        clips[3].continues_previous = true;
+
+        let groups = propose_card_groups(&clips, CardGroupingMode::Format, "Shoot");
+        let names: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|g| g.clips.iter().map(|c| c.display_name.as_str()).collect())
+            .collect();
+        assert_eq!(names, vec![vec!["C0001.MP4"], vec!["C0002.MP4"], vec!["C0003.MP4", "C0004.MP4"]]);
+        assert_eq!(groups[0].label, "Shoot_1080p25_2ch_h264");
+        assert_eq!(groups[1].label, "Shoot_2160p25_2ch_h264");
+        // C0003 can't join group 1 on its own: its span includes the UHD C0004.
+        assert_eq!(groups[2].label, "Shoot_1080p25_2ch_h264_g2");
+
+        // Without the span both HD clips merge into one group.
+        clips[3].continues_previous = false;
+        let groups = propose_card_groups(&clips, CardGroupingMode::Format, "Shoot");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].clips.len(), 2);
+        assert!(groups.iter().all(|g| g.compatibility.is_compatible()));
+
+        // One format on the whole card keeps the plain name.
+        let same = vec![clips[0].clone(), clips[2].clone()];
+        let groups = propose_card_groups(&same, CardGroupingMode::Format, "Shoot");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "Shoot");
+    }
+
+    #[test]
+    fn format_split_keeps_clips_without_video_metadata_alone() {
+        let mut unknown = make_entry("C0002.MP4", "2026-05-01", 1_777_620_020, 1920, 1080);
+        unknown.metadata = None;
+        let clips = vec![
+            make_entry("C0001.MP4", "2026-05-01", 1_777_620_000, 1920, 1080),
+            unknown.clone(),
+            unknown,
+            make_entry("C0003.MP4", "2026-05-01", 1_777_620_040, 1920, 1080),
+        ];
+        let groups = propose_card_groups(&clips, CardGroupingMode::Format, "Shoot");
+        let sizes: Vec<usize> = groups.iter().map(|g| g.clips.len()).collect();
+        assert_eq!(sizes, vec![2, 1, 1]);
+        // No format to name them by, so the tie-breaker tells them apart.
+        assert_eq!(groups[1].label, "Shoot");
+        assert_eq!(groups[2].label, "Shoot_g2");
+    }
+
+    #[test]
+    fn format_label_marks_interlaced_video_and_skips_unknown_parts() {
+        let mut meta = make_entry("C.MXF", "2026-05-01", 0, 1920, 1080).metadata.unwrap();
+        meta.video_streams[0].is_interlaced = Some(true);
+        meta.video_streams[0].codec = Some("MPEG2VIDEO".into());
+        assert_eq!(format_group_label("Card", Some(&meta)), "Card_1080i25_2ch_mpeg2video");
+        meta.audio_streams.clear();
+        meta.video_streams[0].frame_rate = None;
+        assert_eq!(format_group_label("Card", Some(&meta)), "Card_1080i_mpeg2video");
+        assert_eq!(format_group_label("Card", None), "Card");
+        assert_eq!(
+            dedupe_group_labels(vec!["A".into(), "B".into(), "A".into(), "A".into()]),
+            vec!["A", "B", "A_g2", "A_g3"]
+        );
     }
 
     #[test]

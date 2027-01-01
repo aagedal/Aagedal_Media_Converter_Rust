@@ -1253,6 +1253,7 @@ impl MpvPlayer {
     ) -> Result<(), MpvError> {
         let s = path.to_string_lossy().into_owned();
         let _ = self.set_ab_loop(None, None);
+        let _ = self.set_property_str("loop-file", "no");
         let _ = self.set_speed(1.0);
         let _ = self.set_reverse(false);
         let _ = self.set_property_str("aid", "auto");
@@ -1439,6 +1440,25 @@ impl MpvPlayer {
             None => self.set_property_str("ab-loop-b", "no")?,
         }
         Ok(())
+    }
+
+    /// Preview loop: with `enabled`, loops `start..end` when either point is set and the whole
+    /// file otherwise (Swift `VideoItem.loopPlayback`); without it, plays through. `duration`
+    /// (when known) closes a loop that has only an in-point; see [`playback_loop_points`].
+    pub fn set_playback_loop(
+        &self,
+        enabled: bool,
+        start: Option<f64>,
+        end: Option<f64>,
+        duration: Option<f64>,
+    ) -> Result<(), MpvError> {
+        let points = playback_loop_points(start, end, duration).filter(|_| enabled);
+        match points {
+            Some((a, b)) => self.set_ab_loop(Some(a), Some(b))?,
+            None => self.set_ab_loop(None, None)?,
+        }
+        let whole_file = enabled && points.is_none();
+        self.set_property_str("loop-file", if whole_file { "inf" } else { "no" })
     }
 
     pub fn set_muted(&self, muted: bool) -> Result<(), MpvError> {
@@ -1987,11 +2007,66 @@ impl Drop for MpvPlayer {
     }
 }
 
+/// B point for a loop with only an in-point when the duration is unknown. mpv loops back to A
+/// at the end of the file when B lies past it.
+const LOOP_END_PAST_EOF: f64 = 1.0e9;
+
+/// mpv `ab-loop-a`/`ab-loop-b` for a trim loop, or `None` when untrimmed (loop the whole file).
+///
+/// mpv turns A-B looping off when either point is `no`, so a missing point is filled in: the
+/// start of the file for A, and the duration (or a time past the end) for B. This matches Swift,
+/// which loops from the in-point to the end, or from the start to the out-point.
+fn playback_loop_points(
+    start: Option<f64>,
+    end: Option<f64>,
+    duration: Option<f64>,
+) -> Option<(f64, f64)> {
+    let finite = |t: Option<f64>| t.filter(|t| t.is_finite());
+    let (start, end) = (finite(start), finite(end));
+    if start.is_none() && end.is_none() {
+        return None;
+    }
+    let a = start.unwrap_or(0.0).max(0.0);
+    let b = end
+        .or(finite(duration).filter(|d| *d > 0.0))
+        .unwrap_or(LOOP_END_PAST_EOF);
+    Some((a, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::binaries::MediaBinaries;
     use std::process::Command;
+
+    #[test]
+    fn one_sided_trim_loops_fill_in_the_missing_point() {
+        assert_eq!(playback_loop_points(None, None, Some(10.0)), None);
+        assert_eq!(
+            playback_loop_points(Some(2.0), Some(5.0), Some(10.0)),
+            Some((2.0, 5.0))
+        );
+        // In-point only: loop to the end of the file.
+        assert_eq!(
+            playback_loop_points(Some(2.0), None, Some(10.0)),
+            Some((2.0, 10.0))
+        );
+        // Out-point only: loop from the start.
+        assert_eq!(
+            playback_loop_points(None, Some(5.0), Some(10.0)),
+            Some((0.0, 5.0))
+        );
+        // Unknown duration: B lies past the end, where mpv loops back to A.
+        assert_eq!(
+            playback_loop_points(Some(2.0), None, None),
+            Some((2.0, LOOP_END_PAST_EOF))
+        );
+        assert_eq!(
+            playback_loop_points(Some(2.0), None, Some(0.0)),
+            Some((2.0, LOOP_END_PAST_EOF))
+        );
+        assert_eq!(playback_loop_points(Some(f64::NAN), None, Some(10.0)), None);
+    }
 
     #[test]
     fn prefers_env_override_and_bundled_libmpv_before_system() {

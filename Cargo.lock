@@ -270,6 +270,7 @@ dependencies = [
  "smallvec",
  "tracing",
  "uuid",
+ "zbus 5.19.0",
 ]
 
 [[package]]

@@ -1,6 +1,46 @@
 use super::*;
 
+/// Puts every waveform appearance and size setting back to its default, custom hex
+/// colours and the custom size included (Audio Waveform and Presets › Waveform Video).
+pub(super) fn reset_waveform_options(opts: &mut amc_core::PresetOptions) {
+    let d = amc_core::PresetOptions::default();
+    opts.waveform_style = d.waveform_style;
+    opts.waveform_color = d.waveform_color;
+    opts.waveform_gradient_color = d.waveform_gradient_color;
+    opts.waveform_custom_fg_hex = None;
+    opts.waveform_custom_fg_gradient_hex = None;
+    opts.waveform_custom_bg_hex = None;
+    opts.waveform_custom_bg_gradient_hex = None;
+    opts.waveform_resolution = d.waveform_resolution;
+    opts.waveform_custom_size = d.waveform_custom_size;
+    opts.waveform_aspect_ratio = d.waveform_aspect_ratio;
+    opts.waveform_short_edge = d.waveform_short_edge;
+    opts.waveform_transparent = d.waveform_transparent;
+    opts.waveform_opacity = d.waveform_opacity;
+    opts.waveform_fps = d.waveform_fps;
+    opts.waveform_bands = d.waveform_bands;
+    opts.waveform_normalize = d.waveform_normalize;
+}
+
 impl SettingsView {
+    /// "Reset Waveform Defaults" / "Reset Defaults": resets the waveform settings and
+    /// clears the hex colour fields.
+    pub(super) fn reset_waveform_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        reset_waveform_options(&mut self.settings.preset_options);
+        self.syncing_inputs = true;
+        for input in [
+            &self.wf_fg_hex_input,
+            &self.wf_bg_hex_input,
+            &self.wf_grad_hex_input,
+            &self.wf_fg_grad_hex_input,
+        ] {
+            input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        }
+        self.syncing_inputs = false;
+        self.render_waveform_preview_frame();
+        self.commit(cx);
+    }
+
     pub(super) fn start_waveform_preview_loop(&mut self, cx: &mut Context<Self>) {
         self.render_waveform_preview_frame();
         self._waveform_timer_task = Some(cx.spawn(async move |this, cx| {
@@ -31,7 +71,7 @@ impl SettingsView {
 
     pub(super) fn render_waveform_preview_frame(&mut self) {
         let opts = &self.settings.preset_options;
-        let (src_w, src_h) = opts.waveform_resolution.dimensions();
+        let (src_w, src_h) = opts.waveform_dimensions();
         // Scale preview nicely inside a compact 320x180 max viewport while preserving aspect ratio
         let (pw, ph) = if src_w > src_h {
             (320u32, 180u32)
@@ -78,7 +118,7 @@ impl SettingsView {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let opts = &self.settings.preset_options;
-        let (wf_w, wf_h) = opts.waveform_resolution.dimensions();
+        let (wf_w, wf_h) = opts.waveform_dimensions();
         let (box_w, box_h) = if wf_w > wf_h {
             (320.0f32, 180.0f32)
         } else if wf_h > wf_w {
@@ -299,78 +339,7 @@ impl SettingsView {
                 ))
                 .child(self.pill_row(
                     "Custom Hex Colors",
-                    vec![
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .child(div().text_xs().text_color(muted).child("FG"))
-                            .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
-                            .child(div().text_xs().text_color(muted).child("BG"))
-                            .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
-                            .child(div().text_xs().text_color(muted).child("Grad"))
-                            .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
-                            .child(
-                                Button::new("aw-wf-hex-apply")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Apply Hex")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let parse_opt = |s: &str| {
-                                            let t = s.trim();
-                                            if t.is_empty() {
-                                                None
-                                            } else if amc_core::parse_hex_rgb(t).is_some() {
-                                                Some(t.to_string())
-                                            } else {
-                                                None
-                                            }
-                                        };
-                                        let fg_raw =
-                                            this.wf_fg_hex_input.read(cx).value().to_string();
-                                        let bg_raw =
-                                            this.wf_bg_hex_input.read(cx).value().to_string();
-                                        let gr_raw =
-                                            this.wf_grad_hex_input.read(cx).value().to_string();
-                                        this.settings.preset_options.waveform_custom_fg_hex =
-                                            parse_opt(&fg_raw);
-                                        this.settings.preset_options.waveform_custom_bg_hex =
-                                            parse_opt(&bg_raw);
-                                        this.settings
-                                            .preset_options
-                                            .waveform_custom_bg_gradient_hex =
-                                            parse_opt(&gr_raw);
-                                        this.render_waveform_preview_frame();
-                                        this.commit(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("aw-wf-hex-clear")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Clear")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings.preset_options.waveform_custom_fg_hex = None;
-                                        this.settings.preset_options.waveform_custom_bg_hex = None;
-                                        this.settings
-                                            .preset_options
-                                            .waveform_custom_bg_gradient_hex = None;
-                                        this.wf_fg_hex_input.update(cx, |i, cx| {
-                                            i.set_value(String::new(), window, cx)
-                                        });
-                                        this.wf_bg_hex_input.update(cx, |i, cx| {
-                                            i.set_value(String::new(), window, cx)
-                                        });
-                                        this.wf_grad_hex_input.update(cx, |i, cx| {
-                                            i.set_value(String::new(), window, cx)
-                                        });
-                                        this.render_waveform_preview_frame();
-                                        this.commit(cx);
-                                    })),
-                            )
-                            .into_any_element(),
-                    ],
+                    vec![self.waveform_hex_colors_editor("aw-wf", cx)],
                     cx,
                 ))
                 .child(self.pill_row(
@@ -415,24 +384,92 @@ impl SettingsView {
                             let b = Button::new(SharedString::from(format!("aw-wfr-{r:?}")))
                                 .xsmall()
                                 .label(r.label());
-                            let b = if opts.waveform_resolution == r {
+                            let b = if !opts.waveform_custom_size && opts.waveform_resolution == r {
                                 b.primary()
                             } else {
                                 b.outline()
                             };
                             b.on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.preset_options.waveform_resolution = r;
+                                this.settings.preset_options.waveform_custom_size = false;
                                 this.render_waveform_preview_frame();
                                 this.commit(cx);
                             }))
                             .into_any_element()
                         })
+                        .chain(std::iter::once({
+                            let b = Button::new("aw-wfr-custom")
+                                .xsmall()
+                                .label("Aspect Ratio × Short Edge…");
+                            let b = if opts.waveform_custom_size { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.preset_options.waveform_custom_size = true;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        }))
                         .collect(),
                     cx,
                 ))
+                .when(opts.waveform_custom_size, |el| {
+                    let (cw, ch) = opts.waveform_dimensions();
+                    el.child(self.pill_row(
+                        "Aspect Ratio",
+                        amc_core::WaveformAspectRatio::ALL
+                            .iter()
+                            .copied()
+                            .map(|a| {
+                                let b = Button::new(SharedString::from(format!("aw-wfar-{a:?}")))
+                                    .xsmall()
+                                    .label(a.label());
+                                let b = if opts.waveform_aspect_ratio == a { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.waveform_aspect_ratio = a;
+                                    this.render_waveform_preview_frame();
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ))
+                    .child(self.pill_row(
+                        "Short Edge",
+                        amc_core::WAVEFORM_SHORT_EDGES
+                            .iter()
+                            .copied()
+                            .map(|edge| {
+                                let label = if edge == 2160 {
+                                    "2160p (4K)".to_string()
+                                } else {
+                                    format!("{edge}p")
+                                };
+                                let b = Button::new(SharedString::from(format!("aw-wfse-{edge}")))
+                                    .xsmall()
+                                    .label(label);
+                                let b = if opts.waveform_short_edge == edge { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.waveform_short_edge = edge;
+                                    this.render_waveform_preview_frame();
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .chain(std::iter::once(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("= {cw}×{ch}"))
+                                    .into_any_element(),
+                            ))
+                            .collect(),
+                        cx,
+                    ))
+                })
                 .child(self.pill_row(
                     "Frame Rate",
-                    [15u32, 24, 30, 60]
+                    [15u32, 24, 25, 30, 50, 60]
                         .into_iter()
                         .map(|fps| {
                             let b = Button::new(SharedString::from(format!("aw-wffps-{fps}")))
@@ -562,40 +599,7 @@ impl SettingsView {
                                 .xsmall()
                                 .label("Reset Waveform Defaults")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let d = amc_core::PresetOptions::default();
-                                    this.settings.preset_options.waveform_style = d.waveform_style;
-                                    this.settings.preset_options.waveform_color = d.waveform_color;
-                                    this.settings.preset_options.waveform_gradient_color =
-                                        d.waveform_gradient_color;
-                                    this.settings.preset_options.waveform_custom_fg_hex = None;
-                                    this.settings.preset_options.waveform_custom_fg_gradient_hex =
-                                        None;
-                                    this.settings.preset_options.waveform_custom_bg_hex = None;
-                                    this.settings.preset_options.waveform_custom_bg_gradient_hex =
-                                        None;
-                                    this.settings.preset_options.waveform_resolution =
-                                        d.waveform_resolution;
-                                    this.settings.preset_options.waveform_transparent =
-                                        d.waveform_transparent;
-                                    this.settings.preset_options.waveform_opacity =
-                                        d.waveform_opacity;
-                                    this.settings.preset_options.waveform_fps = d.waveform_fps;
-                                    this.settings.preset_options.waveform_bands = d.waveform_bands;
-                                    this.settings.preset_options.waveform_normalize =
-                                        d.waveform_normalize;
-                                    this.syncing_inputs = true;
-                                    this.wf_fg_hex_input.update(cx, |i, cx| {
-                                        i.set_value(String::new(), window, cx)
-                                    });
-                                    this.wf_bg_hex_input.update(cx, |i, cx| {
-                                        i.set_value(String::new(), window, cx)
-                                    });
-                                    this.wf_grad_hex_input.update(cx, |i, cx| {
-                                        i.set_value(String::new(), window, cx)
-                                    });
-                                    this.syncing_inputs = false;
-                                    this.render_waveform_preview_frame();
-                                    this.commit(cx);
+                                    this.reset_waveform_defaults(window, cx);
                                 })),
                         ),
                 )
@@ -619,4 +623,77 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// FG / FG gradient / BG / BG gradient hex fields with Apply and Clear, shared by the
+    /// Audio Waveform tab and the Waveform Video preset details.
+    pub(super) fn waveform_hex_colors_editor(
+        &self,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().text_xs().text_color(muted).child(label))
+                .child(div().w(px(92.0)).child(Input::new(input).xsmall()))
+        };
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .child(field("FG", &self.wf_fg_hex_input))
+            .child(field("FG Grad", &self.wf_fg_grad_hex_input))
+            .child(field("BG", &self.wf_bg_hex_input))
+            .child(field("BG Grad", &self.wf_grad_hex_input))
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-hex-apply")))
+                    .outline()
+                    .xsmall()
+                    .label("Apply Hex")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let parse_opt = |input: &Entity<InputState>, cx: &App| {
+                            let raw = input.read(cx).value().trim().to_string();
+                            (!raw.is_empty() && amc_core::parse_hex_rgb(&raw).is_some()).then_some(raw)
+                        };
+                        let fg = parse_opt(&this.wf_fg_hex_input, cx);
+                        let fg_grad = parse_opt(&this.wf_fg_grad_hex_input, cx);
+                        let bg = parse_opt(&this.wf_bg_hex_input, cx);
+                        let bg_grad = parse_opt(&this.wf_grad_hex_input, cx);
+                        let opts = &mut this.settings.preset_options;
+                        opts.waveform_custom_fg_hex = fg;
+                        opts.waveform_custom_fg_gradient_hex = fg_grad;
+                        opts.waveform_custom_bg_hex = bg;
+                        opts.waveform_custom_bg_gradient_hex = bg_grad;
+                        this.render_waveform_preview_frame();
+                        this.commit(cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-hex-clear")))
+                    .ghost()
+                    .xsmall()
+                    .label("Clear")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let opts = &mut this.settings.preset_options;
+                        opts.waveform_custom_fg_hex = None;
+                        opts.waveform_custom_fg_gradient_hex = None;
+                        opts.waveform_custom_bg_hex = None;
+                        opts.waveform_custom_bg_gradient_hex = None;
+                        for input in [
+                            &this.wf_fg_hex_input,
+                            &this.wf_fg_grad_hex_input,
+                            &this.wf_bg_hex_input,
+                            &this.wf_grad_hex_input,
+                        ] {
+                            input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                        }
+                        this.render_waveform_preview_frame();
+                        this.commit(cx);
+                    })),
+            )
+            .into_any_element()
+    }
 }

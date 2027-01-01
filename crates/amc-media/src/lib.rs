@@ -33,6 +33,12 @@ pub use analytics::{
     detect_video_events_with_options, ffmpeg_supports_filter, measure_ssimulacra2_frames,
     measure_video_quality, measure_video_quality_extended, measure_video_quality_with_selection,
 };
+pub use analytics::{
+    analyze_audio_peaks_with_options, analyze_audio_peaks_with_selector,
+    analyze_audio_phase_with_selector,
+    detect_silence_with_selector, detect_video_events_with_thumbnails,
+};
+pub use analytics::{ffmpeg_supports_vmaf_model, resolve_vmaf_model};
 pub use av2::{
     Av2RecoveryStore, Av2RunError, extract_av2_audio_tracks, read_system_memory_snapshot,
     run_av2_conversion,
@@ -74,7 +80,7 @@ pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
 pub use merge::{
     MergeError, MergeRunOptions, run_conformance_merge, run_conformance_merge_with_options,
-    run_merge, run_merge_with_bmx, run_merge_with_options,
+    run_merge, run_merge_reporting, run_merge_with_bmx, run_merge_with_options,
 };
 pub use mpv::{
     MpvError, MpvFrame, MpvPlayer, MpvState, init_c_numeric_locale, probe_libmpv_library_path,
@@ -163,4 +169,10 @@ pub use ytdlp::{
     parse_ytdlp_progress_line, run_download, run_download_routed, run_download_routed_with_options,
     run_download_routed_with_policy, run_download_with_cookies, run_download_with_options,
     snapshot_download_dir, ytdlp_rs_failure_memory,
+};
+pub use ytdlp::{
+    YtDlpDownloadOutcome, YtDlpStopLevel, YtDlpStopSignal, YtDlpUpcomingStream,
+    fetch_post_videos, fetch_upcoming_stream_start, parse_upcoming_stream_json,
+    is_stream_not_started_error, parse_already_downloaded, recover_stopped_partial,
+    run_download_routed_with_control, short_failure_reason,
 };

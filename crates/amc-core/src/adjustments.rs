@@ -261,6 +261,10 @@ pub struct MediaAdjustments {
     /// Audio volume gain in dB (`-30.0..=+24.0`, `0.0` = unity).
     #[serde(default)]
     pub audio_gain_db: f64,
+    /// "Apply volume to export" is on even at 0 dB (Swift `audioGain != nil`). A non-zero
+    /// `audio_gain_db` counts as on regardless; see [`Self::export_volume_on`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub export_volume_enabled: bool,
     /// Audio delay/advance offset in milliseconds (`-5000..=5000`).
     #[serde(default)]
     pub audio_offset_ms: i32,
@@ -314,6 +318,7 @@ impl Default for MediaAdjustments {
             audio_fade_in: 0.0,
             audio_fade_out: 0.0,
             audio_gain_db: 0.0,
+            export_volume_enabled: false,
             audio_offset_ms: 0,
             replacement_audio_path: None,
             replacement_audio_mode: ReplacementAudioMode::Replace,
@@ -403,6 +408,17 @@ impl MediaAdjustments {
 
     pub fn is_active(&self) -> bool {
         self.has_video_adjustments() || self.has_audio_adjustments()
+    }
+
+    /// Whether the trim view's "Apply volume to export" is on, including on at 0 dB.
+    pub fn export_volume_on(&self) -> bool {
+        self.export_volume_enabled || self.audio_gain_db.abs() > 0.05
+    }
+
+    /// Whether these adjustments are worth keeping on an item: active, or export volume
+    /// switched on at 0 dB (which changes nothing in the encode but must survive a reload).
+    pub fn should_keep(&self) -> bool {
+        self.is_active() || self.export_volume_enabled
     }
 
     /// Output duration after applying the speed multiplier.
@@ -814,5 +830,28 @@ mod tests {
         };
         assert!(audio_adj.validate_for_preset(ExportPreset::AudioOnly).is_ok());
         assert!(audio_adj.validate_for_preset(ExportPreset::ImageSequence).is_err());
+    }
+
+    #[test]
+    fn export_volume_can_be_on_at_zero_db_and_survives_a_round_trip() {
+        let off = MediaAdjustments::default();
+        assert!(!off.export_volume_on());
+        assert!(!off.should_keep());
+
+        let on_at_zero = MediaAdjustments {
+            export_volume_enabled: true,
+            ..Default::default()
+        };
+        assert!(on_at_zero.export_volume_on());
+        assert!(!on_at_zero.is_active(), "0 dB changes nothing in the encode");
+        assert!(on_at_zero.should_keep());
+        let json = serde_json::to_string(&on_at_zero).unwrap();
+        let back: MediaAdjustments = serde_json::from_str(&json).unwrap();
+        assert!(back.export_volume_on());
+
+        // Older saves without the flag: a non-zero gain still reads as on.
+        let legacy: MediaAdjustments = serde_json::from_str(r#"{"audio_gain_db": 3.0}"#).unwrap();
+        assert!(legacy.export_volume_on());
+        assert!(!legacy.export_volume_enabled);
     }
 }
