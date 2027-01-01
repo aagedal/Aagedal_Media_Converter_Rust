@@ -10,6 +10,7 @@ mod routing_sheets;
 mod sheets;
 mod settings_sync;
 mod shortcuts;
+mod upload_secrets;
 mod url_overlay;
 #[cfg(test)]
 mod tests;
@@ -422,6 +423,7 @@ pub struct ConverterAppView {
     /// "Settings updated from …", shown at the top after another machine's settings arrive.
     settings_sync_notice: Option<String>,
     _settings_sync_notice_task: Option<Task<()>>,
+    upload_secret_sync: upload_secrets::UploadSecretSync,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
     group_name_input: Entity<InputState>,

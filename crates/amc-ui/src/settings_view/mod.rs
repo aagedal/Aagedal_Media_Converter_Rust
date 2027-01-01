@@ -2201,6 +2201,17 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Takes where upload secrets live, and secrets loaded from the keyring.
+    pub fn merge_upload_keyring_state(&mut self, rclone: &amc_core::RcloneConfig, cx: &mut Context<Self>) {
+        let before = self.settings.rclone.secret_fingerprint();
+        self.settings.rclone.merge_keyring_state_from(rclone);
+        // Only refill the inputs when the keyring supplied a secret, not mid-typing.
+        if self.settings.rclone.secret_fingerprint() != before {
+            self.pending_sync_inputs = true;
+            cx.notify();
+        }
+    }
+
     /// Takes settings another machine synced. They aren't written back to the sync folder.
     pub fn apply_synced_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
         self.settings = settings;

@@ -446,8 +446,10 @@ impl ConverterAppView {
                     // The Statistics period is owned by the History view; the Settings view's
                     // copy may be stale, so keep the app's value.
                     let statistics_period = this.settings.statistics_period;
+                    let previous_rclone = this.settings.rclone.clone();
                     this.settings = (**new_settings).clone();
                     this.settings.statistics_period = statistics_period;
+                    this.sync_upload_secrets_after_edit(&previous_rclone, cx);
                     if shortcuts_changed {
                         crate::install_app_menus(&this.settings.shortcuts, cx);
                     }
@@ -1243,8 +1245,11 @@ impl ConverterAppView {
 
         let upload_sub = cx.subscribe(&upload_view, |this, _, event: &UploadEvent, cx| match event {
             UploadEvent::ConfigChanged(cfg) => {
-                this.settings.rclone = cfg.clone();
+                let previous = std::mem::replace(&mut this.settings.rclone, cfg.clone());
+                // The page's copy may predate the keyring load.
+                this.settings.rclone.merge_keyring_state_from(&previous);
                 this.save_settings_safely();
+                this.sync_upload_secrets_after_edit(&previous, cx);
             }
             UploadEvent::RequestUploadCompletedQueue => {
                 let mut completed: Vec<PathBuf> = this
@@ -2144,6 +2149,7 @@ impl ConverterAppView {
             _status_notice_task: None,
             settings_sync_notice: None,
             _settings_sync_notice_task: None,
+            upload_secret_sync: Default::default(),
             mpv_preview,
             output_name_input,
             group_name_input,
@@ -2219,6 +2225,7 @@ impl ConverterAppView {
             .push(cx.observe_self(|view, _| view.sync_launcher_progress()));
         view.start_watch_folder_loop(cx);
         view.start_settings_sync_loop(cx);
+        view.load_upload_secrets(cx);
         // Scheduled downloads return to the queue after a relaunch (Swift
         // `restoreScheduledDownloads`); rows still downloading aren't saved with the session.
         view.download_view

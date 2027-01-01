@@ -442,6 +442,16 @@ impl UploadView {
         self.refresh_remotes(cx);
     }
 
+    /// Takes where upload secrets live, and secrets loaded from the keyring.
+    pub fn merge_keyring_state(&mut self, config: &RcloneConfig, cx: &mut Context<Self>) {
+        let before = self.config.secret_fingerprint();
+        self.config.merge_keyring_state_from(config);
+        if self.config.secret_fingerprint() != before {
+            self.pending_input_sync = true;
+            cx.notify();
+        }
+    }
+
     pub fn refresh_remotes(&mut self, cx: &mut Context<Self>) {
         let Some(rclone) = self.binaries.rclone.clone() else {
             self.detected_remotes.clear();

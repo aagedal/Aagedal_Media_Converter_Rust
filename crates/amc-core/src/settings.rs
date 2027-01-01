@@ -1597,7 +1597,9 @@ impl AppSettings {
         let Some(path) = Self::config_path() else {
             return Ok(());
         };
-        let encoded = toml::to_string_pretty(self)
+        let mut stored = self.clone();
+        stored.rclone.strip_keyring_secrets();
+        let encoded = toml::to_string_pretty(&stored)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         atomic_write_string(&path, &encoded)
     }

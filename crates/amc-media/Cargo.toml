@@ -20,4 +20,8 @@ thiserror.workspace = true
 uuid.workspace = true
 which.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-lite.workspace = true
+oo7.workspace = true
+
 [dev-dependencies]

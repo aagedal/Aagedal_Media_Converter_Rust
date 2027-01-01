@@ -210,7 +210,9 @@ Out of scope for the Rust port, with no Linux equivalent worth building: App Int
   - a Category filter.
 
   Swift: `ShortcutsSettingsView.swift:108-178, 370`. **M**
-- [ ] **E15 Upload passwords are stored in plaintext in settings.toml.** Platform-equivalent fix: Secret Service via `keyring`. **M**
+- [x] **E15 Upload passwords are stored in plaintext in settings.toml.** Platform-equivalent fix: Secret Service via `keyring`. **M**
+
+  Status: On Linux, upload passwords and S3 secret keys live in the desktop keyring (Secret Service, or the secret portal inside Flatpak) through `oo7`, which GPUI already uses. settings.toml keeps a `secrets_in_keyring` marker per profile instead. Plaintext secrets move into the keyring at launch. Each write is read back before the plaintext is dropped. Edits on the Upload page or in Settings are saved after 750 ms of quiet. Removing a profile deletes its secrets. The headless CLI (auto-upload) and MCP (`upload_rclone`) read the keyring too. If the keyring is locked or missing, secrets stay in plaintext as before, and the move is retried at the next launch. macOS and Windows still store them in plaintext.
 - [x] **E16 FileZilla import has no per-site selection sheet** (`FileZillaImportSheet.swift`). **S–M**
 - [-] **E17 Screen Capture settings** have no Output Folder section (Reveal/Change/Reset) and no "Hide app window" (`ScreenCaptureSettingsView.swift:88-128`). **S**
 

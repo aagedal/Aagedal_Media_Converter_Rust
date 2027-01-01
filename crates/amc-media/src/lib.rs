@@ -4,6 +4,7 @@ pub mod binaries;
 pub mod bmx;
 pub mod camera_card;
 pub mod capture;
+pub mod credentials;
 pub mod cinema;
 pub mod converter;
 pub mod diagnostics;
@@ -55,6 +56,9 @@ pub use bmx::{
 pub use camera_card::{
     CameraCardError, CameraCardScanResult, MountedCardVolume, detect_mounted_camera_cards,
     detect_mounted_cards_in_roots, prepare_p2_shot, probe_card_entries, scan_camera_card,
+};
+pub use credentials::{
+    UploadSecretKind, hydrate_upload_secrets, persist_upload_secrets, removed_upload_profiles,
 };
 pub use capture::{
     CAPTURE_METER_FLOOR_DB, CaptureAudioLevels, CaptureCapabilities, CaptureCompleted,

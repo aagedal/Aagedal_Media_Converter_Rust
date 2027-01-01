@@ -48,3 +48,7 @@ candle-nn = "0.11.1"
 # Already in the lockfile through gpui (ashpd / accesskit); used for the Linux
 # launcher progress signal.
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+# Already in the lockfile through gpui-pre-linux (its credentials API); used to keep upload
+# passwords in the desktop keyring for the GUI, the CLI and the MCP server alike.
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+futures-lite = "2.7"

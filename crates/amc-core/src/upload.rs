@@ -141,6 +141,14 @@ pub struct UploadProfile {
     /// S3 secret access key (stripped from cross-machine settings sync snapshots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_secret_access_key: Option<String>,
+    /// The password and S3 secret live in the desktop keyring (Swift keeps them in the
+    /// Keychain), so settings.toml leaves them out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets_in_keyring: bool,
+    /// This run has read the keyring for the profile, or had nothing to read. Until then an
+    /// empty secret means "not loaded yet", not "cleared".
+    #[serde(skip)]
+    pub keyring_loaded: bool,
 }
 
 impl Default for UploadProfile {
@@ -186,6 +194,8 @@ impl UploadProfile {
             s3_endpoint: None,
             s3_access_key_id: None,
             s3_secret_access_key: None,
+            secrets_in_keyring: false,
+            keyring_loaded: false,
         }
     }
 
@@ -722,10 +732,13 @@ impl RcloneConfig {
         for profile in &mut self.profiles {
             profile.password = None;
             profile.s3_secret_access_key = None;
+            profile.secrets_in_keyring = false;
+            profile.keyring_loaded = false;
         }
     }
 
-    /// Restores machine-local profile secrets from `local` onto `self` (matched by profile ID).
+    /// Restores machine-local profile secrets from `local` onto `self` (matched by profile ID),
+    /// with where this machine keeps them.
     pub fn restore_secrets_from(&mut self, local: &RcloneConfig) {
         for profile in &mut self.profiles {
             if let Some(prev) = local.profiles.iter().find(|p| p.id == profile.id) {
@@ -735,8 +748,70 @@ impl RcloneConfig {
                 if profile.s3_secret_access_key.is_none() {
                     profile.s3_secret_access_key = prev.s3_secret_access_key.clone();
                 }
+                profile.secrets_in_keyring = prev.secrets_in_keyring;
+                profile.keyring_loaded = prev.keyring_loaded;
+            } else {
+                profile.secrets_in_keyring = false;
+                profile.keyring_loaded = false;
             }
         }
+    }
+
+    /// Leaves out the secrets kept in the keyring, for writing settings.toml.
+    pub fn strip_keyring_secrets(&mut self) {
+        for profile in self.profiles.iter_mut().filter(|p| p.secrets_in_keyring) {
+            profile.password = None;
+            profile.s3_secret_access_key = None;
+        }
+    }
+
+    /// Keeps where secrets live across an edit made on an older copy of the settings (the
+    /// Settings view's), so an edit elsewhere doesn't bring plaintext secrets back.
+    pub fn carry_keyring_state_from(&mut self, previous: &RcloneConfig) {
+        for profile in &mut self.profiles {
+            if let Some(prev) = previous.profiles.iter().find(|p| p.id == profile.id) {
+                profile.secrets_in_keyring |= prev.secrets_in_keyring;
+                profile.keyring_loaded |= prev.keyring_loaded;
+            }
+        }
+    }
+
+    /// Takes the keyring state a background load or store worked out. Secrets it loaded fill
+    /// in only profiles that hadn't been loaded here yet, so a secret cleared meanwhile stays
+    /// cleared.
+    pub fn merge_keyring_state_from(&mut self, updated: &RcloneConfig) {
+        for profile in &mut self.profiles {
+            let Some(next) = updated.profiles.iter().find(|p| p.id == profile.id) else {
+                continue;
+            };
+            if !profile.keyring_loaded {
+                if profile.password.is_none() {
+                    profile.password = next.password.clone();
+                }
+                if profile.s3_secret_access_key.is_none() {
+                    profile.s3_secret_access_key = next.s3_secret_access_key.clone();
+                }
+            }
+            profile.secrets_in_keyring = next.secrets_in_keyring;
+            profile.keyring_loaded |= next.keyring_loaded;
+        }
+    }
+
+    /// `(profile, password, S3 secret)` per profile, to tell whether an edit touched a secret.
+    pub fn secret_fingerprint(&self) -> Vec<(Uuid, Option<String>, Option<String>)> {
+        self.profiles
+            .iter()
+            .map(|p| (p.id, p.password.clone(), p.s3_secret_access_key.clone()))
+            .collect()
+    }
+
+    /// A profile holds a secret settings.toml would still store in plaintext.
+    pub fn has_plaintext_secrets(&self) -> bool {
+        self.profiles.iter().any(|p| {
+            !p.secrets_in_keyring
+                && (p.password.as_deref().is_some_and(|s| !s.is_empty())
+                    || p.s3_secret_access_key.as_deref().is_some_and(|s| !s.is_empty()))
+        })
     }
 
     /// Returns a normalized rclone remote destination string (`remote:path/to/dir`).
@@ -1334,6 +1409,55 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyring_secrets_stay_out_of_the_file_and_survive_stale_edits() {
+        let mut stored = UploadProfile::new_for_backend(UploadBackendType::Sftp);
+        stored.password = Some("hunter2".into());
+        stored.secrets_in_keyring = true;
+        stored.keyring_loaded = true;
+        let mut plain = UploadProfile::new_for_backend(UploadBackendType::S3);
+        plain.s3_secret_access_key = Some("aws".into());
+        let cfg = RcloneConfig {
+            profiles: vec![stored.clone(), plain.clone()],
+            ..Default::default()
+        };
+        assert!(cfg.has_plaintext_secrets());
+
+        let mut file = cfg.clone();
+        file.strip_keyring_secrets();
+        assert_eq!(file.profiles[0].password, None);
+        assert_eq!(file.profiles[1].s3_secret_access_key.as_deref(), Some("aws"));
+        // The marker is saved; the load state isn't.
+        let toml = toml::to_string(&file).unwrap();
+        assert!(toml.contains("secrets_in_keyring = true"));
+        assert!(!toml.contains("keyring_loaded"));
+
+        // An edit from a copy made before the secrets moved keeps them in the keyring.
+        let mut stale = cfg.clone();
+        stale.profiles[0].secrets_in_keyring = false;
+        stale.profiles[0].keyring_loaded = false;
+        stale.carry_keyring_state_from(&cfg);
+        assert!(stale.profiles[0].secrets_in_keyring && stale.profiles[0].keyring_loaded);
+
+        // Loaded secrets fill in only profiles not loaded yet.
+        let mut fresh = cfg.clone();
+        fresh.profiles[0].password = None;
+        fresh.profiles[0].keyring_loaded = false;
+        fresh.merge_keyring_state_from(&cfg);
+        assert_eq!(fresh.profiles[0].password.as_deref(), Some("hunter2"));
+        let mut cleared = cfg.clone();
+        cleared.profiles[0].password = None;
+        cleared.merge_keyring_state_from(&cfg);
+        assert_eq!(cleared.profiles[0].password, None);
+
+        // Sync snapshots never carry the marker.
+        let mut snapshot = cfg.clone();
+        snapshot.strip_secrets();
+        assert!(!snapshot.profiles[0].secrets_in_keyring);
+        snapshot.restore_secrets_from(&cfg);
+        assert!(snapshot.profiles[0].secrets_in_keyring);
+    }
 
     #[test]
     fn builds_rclone_copy_args_and_normalizes_remote() {
