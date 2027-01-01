@@ -240,6 +240,28 @@ pub struct QueueCardCallbacks {
     pub on_cancel_analytics: QueueCardAction,
 }
 
+/// Swift `VideoFileCellView.mergeIndicator`: shown on clips the toolbar
+/// "Merge Clips" toggle can merge, green while it is on.
+fn render_merge_indicator(id: QueueItemId, enabled: bool, layout: &str) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("q-merge-ind-{layout}-{id}")))
+        .flex_shrink_0()
+        .tooltip(design::tooltip(if enabled {
+            "Will be merged with the other waiting clips into one export"
+        } else {
+            "Can be merged. Turn on Merge Clips in the toolbar to merge the waiting clips."
+        }))
+        .child(icon(
+            AmcIcon::PlaySquareStack,
+            12.0,
+            if enabled {
+                rgb(0x4ade80)
+            } else {
+                design::c_rgba(0x8e8e968c)
+            },
+        ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_queue_card(
     item: &QueueItem,
@@ -258,6 +280,9 @@ pub fn render_queue_card(
     compact: bool,
     show_date_tag_button: bool,
     show_comment_field: bool,
+    // Swift `mergeIndicator`: `None` hides it, `Some(enabled)` shows it
+    // green when Merge Clips is on, grey when merging is only available.
+    merge_indicator: Option<bool>,
     callbacks: QueueCardCallbacks,
     cx: &App,
 ) -> impl IntoElement {
@@ -844,6 +869,9 @@ pub fn render_queue_card(
                             .truncate()
                             .child(out_name),
                     )
+                    .when_some(merge_indicator, |el, on| {
+                        el.child(render_merge_indicator(id, on, "compact"))
+                    })
                     .when_some(duration_chip, |el, dur| {
                         el.child(
                             div()
@@ -1750,6 +1778,9 @@ pub fn render_queue_card(
                                     )
                                 })
                                 .into_any_element()
+                        })
+                        .when_some(merge_indicator, |el, on| {
+                            el.child(render_merge_indicator(id, on, "full"))
                         }),
                 )
                 .child(

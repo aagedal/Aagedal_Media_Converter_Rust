@@ -1,6 +1,7 @@
 mod conversion;
 mod init;
 mod inspector;
+mod merge_clips;
 mod popovers;
 mod preview;
 mod queue;
@@ -437,6 +438,8 @@ pub struct ConverterAppView {
     quit_dont_ask_again: bool,
     /// Cancel flags of running post-conversion analytics, for the per-row cancel button.
     item_analytics_cancel_flags: HashMap<QueueItemId, CancelFlag>,
+    /// Toolbar "Merge Clips" toggle (Swift `mergeClipsEnabled`, not persisted).
+    merge_clips_enabled: bool,
 }
 
 impl Drop for ConverterAppView {

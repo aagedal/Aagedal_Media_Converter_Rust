@@ -333,7 +333,7 @@ impl ShortcutCommand {
             Self::OpenMetadata => "Open Metadata Viewer",
             Self::OpenCropMode => "Open Crop Tool",
             Self::SelectOutputFolder => "Select Output Folder",
-            Self::ToggleMerge => "Open Merge / Stitching Timeline",
+            Self::ToggleMerge => "Toggle Merging of Clips",
             Self::ResetSelected => "Reset Conversion Status of Selected Items",
             Self::ResetAll => "Reset Conversion Status of All Items",
             Self::DeselectAll => "Deselect All Items",

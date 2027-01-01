@@ -700,24 +700,9 @@ impl ConverterAppView {
                     self.open_output_folder_dialog(cx);
                 }
                 ShortcutCommand::ToggleMerge => {
-                    if self.active_page == ActivePage::Merge {
-                        self.active_page = ActivePage::Queue;
-                    } else {
-                        self.close_active_sheet_if_open(cx);
-                        let bins = self.binaries.clone();
-                        let out_dir = self.settings.output_dir.clone();
-                        let opts = self.settings.preset_options.clone();
-                        let has_clips = self.merge_view.read(cx).has_clips();
-                        self.merge_view.update(cx, |mv, cx| {
-                            mv.sync_config(bins, out_dir, opts, cx);
-                            mv.focus_view(window, cx);
-                        });
-                        if !has_clips && !self.items.is_empty() {
-                            self.sync_merge_clips_from_queue(cx);
-                        }
-                        self.active_page = ActivePage::Merge;
-                    }
-                    cx.notify();
+                    // Swift ⌥M toggles the toolbar "Merge Clips" flag. The Merge /
+                    // Stitching timeline stays in the Tools menu and View menu.
+                    self.toggle_merge_clips(cx);
                 }
                 ShortcutCommand::ResetSelected => {
                     if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {

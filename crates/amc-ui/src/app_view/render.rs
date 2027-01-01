@@ -1,3 +1,4 @@
+use super::merge_clips::{MERGE_CLIPS_HELP, MergeClipsState, is_merge_eligible};
 use super::*;
 
 impl Render for ConverterAppView {
@@ -33,6 +34,13 @@ impl Render for ConverterAppView {
         let can_start = (QueueState::has_waiting(&self.items) || has_waiting_groups)
             && !self.is_converting;
         let has_resettable = QueueState::has_resettable(&self.items) || has_resettable_groups;
+        // Swift `evaluateMergeClipsState` turns the Merge Clips toggle off when the
+        // clips can no longer be merged (or a conversion runs).
+        let merge_clips_state = self.merge_clips_state();
+        if matches!(merge_clips_state, MergeClipsState::Unavailable(_)) {
+            self.merge_clips_enabled = false;
+        }
+        let merge_clips_active = self.merge_clips_enabled && merge_clips_state.is_available();
 
         let overall =
             (QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0) as f32;
@@ -667,6 +675,15 @@ impl Render for ConverterAppView {
                         e_preset_ovr.update(cx, |this, cx| {
                             this.show_tools_menu = false;
                             this.show_preset_drawer = false;
+                            // Swift `canOverridePreset`: merging needs one shared preset.
+                            if this.is_merging_ungrouped_items()
+                                && this.items.iter().any(|i| i.id == id && is_merge_eligible(i))
+                            {
+                                this.status_notice =
+                                    Some("Merged clips all use the queue preset.".to_string());
+                                cx.notify();
+                                return;
+                            }
                             this.preset_override_target = Some(PresetOverrideTarget::Item(id));
                             cx.notify();
                         });
@@ -1005,6 +1022,8 @@ impl Render for ConverterAppView {
                     self.settings.compact_queue_view,
                     self.settings.show_date_tag_button,
                     self.settings.show_comment_field,
+                    (merge_clips_state.is_available() && is_merge_eligible(item))
+                        .then_some(merge_clips_active),
                     callbacks,
                     cx,
                 )
@@ -1586,37 +1605,50 @@ impl Render for ConverterAppView {
                                                 },
                                             ))
                                     })
-                                    .child(
-                                        capsule_btn("merge-quick", active_page == ActivePage::Merge)
-                                            .tooltip(design::tooltip(
-                                                "Merge / Stitch queue clips in timeline",
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show_tools_menu = false;
-                                                if this.active_page == ActivePage::Merge {
-                                                    this.active_page = ActivePage::Queue;
-                                                    this.focus_handle.focus(window, cx);
-                                                } else {
-                                                    this.sync_merge_clips_from_queue(cx);
-                                                    this.active_page = ActivePage::Merge;
-                                                    this.merge_view.update(cx, |mv, cx| {
-                                                        mv.focus_view(window, cx);
-                                                    });
-                                                }
-                                                cx.notify();
-                                            }))
+                                    // Swift `ConversionToolbarView` "Merge Clips" toggle
+                                    // (`play.square.stack.fill`, `.toggleStyle(.button)`).
+                                    .child({
+                                        let merge_sc = shortcut_label(ShortcutCommand::ToggleMerge);
+                                        let merge_available = merge_clips_state.is_available();
+                                        let merge_on = merge_clips_active;
+                                        let tip = format!(
+                                            "Merge Clips ({merge_sc})\n{}\n{MERGE_CLIPS_HELP}",
+                                            merge_clips_state.status_line(self.merge_clips_enabled)
+                                        );
+                                        div()
+                                            .id("merge-clips-toggle")
+                                            .w(px(30.0))
+                                            .h(px(28.0))
+                                            .rounded(design::radius::PILL)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(merge_on, |el| {
+                                                el.bg(design::surface::CAPSULE_HOVER)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::c_rgba(0x4ade8066))
+                                            })
+                                            .when(merge_available, |el| {
+                                                el.hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_tools_menu = false;
+                                                        this.toggle_merge_clips(cx);
+                                                    }))
+                                            })
+                                            .tooltip(design::tooltip(tip))
                                             .child(icon(
                                                 AmcIcon::PlaySquareStack,
                                                 16.0,
-                                                if active_page == ActivePage::Merge {
+                                                if merge_on {
                                                     rgb(0x4ade80)
-                                                } else if self.items.len() >= 2 {
+                                                } else if merge_available {
                                                     rgb(0x86efac)
                                                 } else {
                                                     design::c_rgb(0x63636c)
                                                 },
-                                            )),
-                                    ),
+                                            ))
+                                    }),
                             )
                             // Capsule 2: Watch Folder (yellow) | Capture (red) | Add Files (blue) | Memory Card (sky) | Download URL (teal)
                             .child({

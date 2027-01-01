@@ -1835,6 +1835,7 @@ impl ConverterAppView {
             ],
             quit_dont_ask_again: false,
             item_analytics_cancel_flags: HashMap::new(),
+            merge_clips_enabled: false,
         };
 
         view.start_watch_folder_loop(cx);

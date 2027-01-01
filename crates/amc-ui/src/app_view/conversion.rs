@@ -1176,6 +1176,16 @@ impl ConverterAppView {
         if !self.target_has_waiting_work(target) {
             return;
         }
+        // Merge Clips toggle: Swift merges the ungrouped waiting clips on a
+        // whole-queue start only; single-item encodes never merge.
+        let merge_clip_ids = if target == ConversionTarget::All {
+            match self.prepare_merge_clips_for_start(cx) {
+                Ok(ids) => ids,
+                Err(()) => return,
+            }
+        } else {
+            None
+        };
 
         // Preflight dependency & adjustment compatibility check for targeted waiting items & groups
         for item in self.items.iter().filter(|i| {
@@ -1251,6 +1261,21 @@ impl ConverterAppView {
                 }
             }
         }
+        if let Some(ids) = merge_clip_ids {
+            // Merged clips use the queue preset, whatever their own override.
+            if let Err(reason) = check_conversion_preflight(
+                self.selected_preset,
+                &self.settings.preset_options,
+                &self.binaries,
+            ) {
+                self.status_notice = Some(format!("Preflight check failed: {reason}"));
+                cx.notify();
+                return;
+            }
+            self.bundle_merge_clips(&ids, cx);
+        }
+        // Swift turns the toggle off whenever a conversion runs.
+        self.merge_clips_enabled = false;
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel_flag.clone());
