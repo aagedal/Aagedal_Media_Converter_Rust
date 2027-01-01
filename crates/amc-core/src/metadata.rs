@@ -281,6 +281,55 @@ pub struct MetadataCompareRow {
     pub label: String,
     pub values: Vec<String>,
     pub differs: bool,
+    /// Stream header ("Audio 2") carrying a per-file summary such as "AAC · 2 ch · NOR"
+    /// (Swift `MetadataTableRow.Kind.streamHeader`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_header: bool,
+    /// Stream index within the section; a header and its field rows share it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<usize>,
+}
+
+impl MetadataCompareRow {
+    /// True for ordinary field rows (headers aren't counted as fields).
+    pub fn is_field(&self) -> bool {
+        !self.is_header
+    }
+}
+
+/// Narrows comparison rows to a search query and/or differing values (Swift
+/// `MetadataTableFilter.apply`). `query` must already be lowercased. A stream header survives
+/// when any field row of its stream does.
+pub fn filter_comparison_rows<'a>(
+    rows: &'a [MetadataCompareRow],
+    query: &str,
+    diffs_only: bool,
+) -> Vec<&'a MetadataCompareRow> {
+    let query = query.trim();
+    let keep_field = |r: &MetadataCompareRow| {
+        if diffs_only && !r.differs {
+            return false;
+        }
+        query.is_empty()
+            || r.section.to_lowercase().contains(query)
+            || r.label.to_lowercase().contains(query)
+            || r.values.iter().any(|v| v.to_lowercase().contains(query))
+    };
+    let kept_groups: std::collections::HashSet<(&str, usize)> = rows
+        .iter()
+        .filter(|r| r.is_field() && keep_field(r))
+        .filter_map(|r| r.group.map(|g| (r.section.as_str(), g)))
+        .collect();
+    rows.iter()
+        .filter(|r| {
+            if r.is_header {
+                r.group
+                    .is_some_and(|g| kept_groups.contains(&(r.section.as_str(), g)))
+            } else {
+                keep_field(r)
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -468,18 +517,33 @@ impl MediaMetadata {
         if files.is_empty() {
             return Vec::new();
         }
-        let mut rows = Vec::new();
+        let rows = std::cell::RefCell::new(Vec::new());
+        let group: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
         let dash = "—";
-        let mut push = |section: &str, label: &str, values: Vec<String>| {
+        let push = |section: &str, label: &str, values: Vec<String>| {
             if values.iter().all(|v| v == dash) {
                 return;
             }
             let differs = values.len() > 1 && values.windows(2).any(|w| w[0] != w[1]);
-            rows.push(MetadataCompareRow {
+            rows.borrow_mut().push(MetadataCompareRow {
                 section: section.to_string(),
                 label: label.to_string(),
                 values,
                 differs,
+                is_header: false,
+                group: group.get(),
+            });
+        };
+        // Stream header rows (Swift `RowCollector.header`), shown when a section has several streams.
+        let push_header = |section: &str, label: String, idx: usize, values: Vec<String>| {
+            let differs = values.len() > 1 && values.windows(2).any(|w| w[0] != w[1]);
+            rows.borrow_mut().push(MetadataCompareRow {
+                section: section.to_string(),
+                label,
+                values,
+                differs,
+                is_header: true,
+                group: Some(idx),
             });
         };
         let get_tag = |m: &MediaMetadata, keys: &[&str]| -> String {
@@ -649,11 +713,25 @@ impl MediaMetadata {
         // Video Streams
         let max_video = files.iter().map(|m| m.video_streams.len()).max().unwrap_or(0);
         for idx in 0..max_video {
-            let sec = if max_video == 1 {
-                "Video".to_string()
-            } else {
-                format!("Video Stream #{}", idx + 1)
-            };
+            let sec = "Video".to_string();
+            if max_video > 1 {
+                push_header(
+                    &sec,
+                    format!("Video {}", idx + 1),
+                    idx,
+                    files
+                        .iter()
+                        .map(|m| {
+                            m.video_streams
+                                .get(idx)
+                                .map(video_stream_summary)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| dash.to_string())
+                        })
+                        .collect(),
+                );
+            }
+            group.set(Some(idx));
             let vs = |f: fn(&VideoStream) -> Option<String>| -> Vec<String> {
                 files
                     .iter()
@@ -756,6 +834,7 @@ impl MediaMetadata {
 
         // Audio Streams
         let max_audio = files.iter().map(|m| m.audio_streams.len()).max().unwrap_or(0);
+        group.set(None);
         if max_audio > 0 {
             push(
                 "Audio",
@@ -764,11 +843,25 @@ impl MediaMetadata {
             );
         }
         for idx in 0..max_audio {
-            let sec = if max_audio == 1 {
-                "Audio".to_string()
-            } else {
-                format!("Audio Stream #{}", idx + 1)
-            };
+            let sec = "Audio".to_string();
+            if max_audio > 1 {
+                push_header(
+                    &sec,
+                    format!("Audio {}", idx + 1),
+                    idx,
+                    files
+                        .iter()
+                        .map(|m| {
+                            m.audio_streams
+                                .get(idx)
+                                .map(audio_stream_summary)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| dash.to_string())
+                        })
+                        .collect(),
+                );
+            }
+            group.set(Some(idx));
             let aud = |f: fn(&AudioStream) -> Option<String>| -> Vec<String> {
                 files
                     .iter()
@@ -831,12 +924,27 @@ impl MediaMetadata {
             .map(|m| m.subtitle_streams.len())
             .max()
             .unwrap_or(0);
+        group.set(None);
         for idx in 0..max_subs {
-            let sec = if max_subs == 1 {
-                "Subtitles".to_string()
-            } else {
-                format!("Subtitle Stream #{}", idx + 1)
-            };
+            let sec = "Subtitles".to_string();
+            if max_subs > 1 {
+                push_header(
+                    &sec,
+                    format!("Subtitle {}", idx + 1),
+                    idx,
+                    files
+                        .iter()
+                        .map(|m| {
+                            m.subtitle_streams
+                                .get(idx)
+                                .map(subtitle_stream_summary)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| dash.to_string())
+                        })
+                        .collect(),
+                );
+            }
+            group.set(Some(idx));
             push(
                 &sec,
                 "Codec",
@@ -898,6 +1006,7 @@ impl MediaMetadata {
             );
         }
 
+        group.set(None);
         // Chapters
         if files.iter().any(|m| !m.chapters.is_empty()) {
             push(
@@ -1142,7 +1251,7 @@ impl MediaMetadata {
             );
         }
 
-        rows
+        rows.into_inner()
     }
 
     pub fn comparison_rows(&self, other: &MediaMetadata) -> Vec<MetadataDiffRow> {
@@ -1322,6 +1431,48 @@ impl MediaMetadata {
     }
 }
 
+/// Stream header summary, e.g. "H264 · 1920×1080 · 25 fps" (Swift `videoSummary`).
+pub fn video_stream_summary(v: &VideoStream) -> String {
+    let resolution = v.oriented_dimensions().map(|(w, h)| format!("{w}×{h}"));
+    let fps = v.frame_rate.as_ref().map(FrameRate::as_f64).filter(|f| f.is_finite() && *f > 0.0).map(|f| {
+        let rounded = (f * 1000.0).round() / 1000.0;
+        let text = format!("{rounded:.3}");
+        format!("{} fps", text.trim_end_matches('0').trim_end_matches('.'))
+    });
+    [v.codec.as_ref().map(|c| c.to_uppercase()), resolution, fps]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Stream header summary, e.g. "AAC · 2 ch · NOR" (Swift `audioSummary`).
+pub fn audio_stream_summary(a: &AudioStream) -> String {
+    [
+        a.codec.as_ref().map(|c| c.to_uppercase()),
+        a.channels.map(|c| format!("{c} ch")),
+        a.language.as_ref().filter(|l| !l.trim().is_empty()).map(|l| l.to_uppercase()),
+        a.title.clone().filter(|t| !t.trim().is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+/// Stream header summary, e.g. "SUBRIP · NOR · Forced" (Swift subtitle header).
+pub fn subtitle_stream_summary(s: &SubtitleStream) -> String {
+    [
+        s.codec.as_ref().map(|c| c.to_uppercase()),
+        s.language.as_ref().filter(|l| !l.trim().is_empty()).map(|l| l.to_uppercase()),
+        s.title.clone().filter(|t| !t.trim().is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 pub fn format_bitrate(bps: u64) -> String {
     if bps >= 1_000_000 {
         format!("{:.2} Mbps", bps as f64 / 1_000_000.0)
@@ -1451,5 +1602,62 @@ mod tests {
         assert!(rows.iter().any(|r| r.section == "Video" && r.label == "Dynamic Range" && r.differs));
         assert!(rows.iter().any(|r| r.section == "Video" && r.label == "Bit Depth" && !r.differs));
         assert!(rows.iter().any(|r| r.section == "Audio" && r.label == "Sample Rate" && !r.differs));
+    }
+
+    #[test]
+    fn comparison_table_groups_streams_under_header_rows() {
+        let stereo = |lang: &str| AudioStream {
+            codec: Some("aac".into()),
+            channels: Some(2),
+            language: Some(lang.into()),
+            ..Default::default()
+        };
+        let a = MediaMetadata {
+            audio_streams: vec![stereo("nor"), stereo("eng")],
+            ..Default::default()
+        };
+        let b = MediaMetadata {
+            audio_streams: vec![stereo("nor")],
+            ..Default::default()
+        };
+        let rows = MediaMetadata::comparison_table(&[&a, &b]);
+        let header = rows
+            .iter()
+            .find(|r| r.is_header && r.label == "Audio 1")
+            .expect("header row");
+        assert_eq!(header.section, "Audio");
+        assert_eq!(header.group, Some(0));
+        assert_eq!(header.values, vec!["AAC · 2 ch · NOR", "AAC · 2 ch · NOR"]);
+        let second = rows.iter().find(|r| r.is_header && r.label == "Audio 2").unwrap();
+        assert_eq!(second.values[1], "—");
+        assert!(rows.iter().any(|r| r.label == "Language" && r.group == Some(1)));
+        assert!(!rows.iter().any(|r| r.section.starts_with("Audio Stream")));
+
+        // Filtering keeps a header only when one of its stream's fields survives.
+        let diffs = filter_comparison_rows(&rows, "", true);
+        assert!(diffs.iter().any(|r| r.is_header && r.label == "Audio 2"));
+        assert!(!diffs.iter().any(|r| r.is_header && r.label == "Audio 1"));
+        let lang = filter_comparison_rows(&rows, "eng", false);
+        assert!(lang.iter().any(|r| r.is_header && r.group == Some(1)));
+        assert!(lang.iter().all(|r| r.group == Some(1)));
+    }
+
+    #[test]
+    fn stream_summaries_match_swift_format() {
+        let v = VideoStream {
+            codec: Some("h264".into()),
+            width: Some(1920),
+            height: Some(1080),
+            frame_rate: FrameRate::parse("30000/1001"),
+            ..Default::default()
+        };
+        assert_eq!(video_stream_summary(&v), "H264 · 1920×1080 · 29.97 fps");
+        let s = SubtitleStream {
+            codec: Some("subrip".into()),
+            language: Some("nor".into()),
+            title: Some("SDH".into()),
+            ..Default::default()
+        };
+        assert_eq!(subtitle_stream_summary(&s), "SUBRIP · NOR · SDH");
     }
 }

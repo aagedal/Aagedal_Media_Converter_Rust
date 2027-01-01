@@ -1035,6 +1035,7 @@ impl Render for ConverterAppView {
                 &self.metadata_view,
                 &self.metadata_search_input,
                 &all_meta_items,
+                &self.thumbnails,
                 MetadataViewerCallbacks {
                     on_close: Box::new(move |_, cx| {
                         e_close.update(cx, |this, cx| {
