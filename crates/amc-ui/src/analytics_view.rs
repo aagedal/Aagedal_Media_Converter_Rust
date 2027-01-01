@@ -3885,12 +3885,13 @@ impl Render for AnalyticsView {
                                                     .unwrap_or("source")
                                                     .to_string();
                                                 let src_name_cuts = src_name.clone();
-                                                let export_fps = self
-                                                    .selected_item_id
-                                                    .and_then(|id| self.items.iter().find(|i| i.id == id))
-                                                    .and_then(|i| i.fps)
-                                                    .filter(|f| f.is_finite() && *f > 0.0)
-                                                    .unwrap_or(25.0);
+                                                let export_fps = ev_edl.effective_fps(
+                                                    self.selected_item_id
+                                                        .and_then(|id| self.items.iter().find(|i| i.id == id))
+                                                        .and_then(|i| i.fps)
+                                                        .filter(|f| f.is_finite() && *f > 0.0)
+                                                        .unwrap_or(25.0),
+                                                );
                                                 let src_stem = active_path
                                                     .as_ref()
                                                     .and_then(|p| p.file_stem())
@@ -4095,6 +4096,7 @@ impl Render for AnalyticsView {
                                     })
                                     .cloned()
                                     .collect();
+                                let ev_report = &ev;
                                 el.child(
                                     div()
                                         .flex()
@@ -4233,14 +4235,17 @@ impl Render for AnalyticsView {
                                                         .selected_item()
                                                         .and_then(|i| i.fps)
                                                         .unwrap_or(25.0);
+                                                    let tc = |secs: f64| {
+                                                        ev_report.display_timecode(secs, ev_fps)
+                                                    };
                                                     let span = e
                                                         .end_secs
                                                         .map(|end| {
                                                             format!(
                                                                 "{} ({}) → {} ({}) · {:.2}s",
-                                                                format_timecode(e.start_secs, ev_fps),
+                                                                tc(e.start_secs),
                                                                 format_duration(e.start_secs),
-                                                                format_timecode(end, ev_fps),
+                                                                tc(end),
                                                                 format_duration(end),
                                                                 e.duration_secs()
                                                             )
@@ -4248,7 +4253,7 @@ impl Render for AnalyticsView {
                                                         .unwrap_or_else(|| {
                                                             format!(
                                                                 "{} ({})",
-                                                                format_timecode(e.start_secs, ev_fps),
+                                                                tc(e.start_secs),
                                                                 format_duration(e.start_secs)
                                                             )
                                                         });

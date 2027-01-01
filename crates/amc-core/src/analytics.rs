@@ -517,6 +517,13 @@ pub struct VideoEventReport {
     pub pixel_threshold: f64,
     #[serde(default = "default_scene_threshold")]
     pub scene_threshold: f64,
+    /// Source video frame rate, when the analyzer could read it.
+    #[serde(default)]
+    pub frame_rate: Option<f64>,
+    /// Source start timecode; event timecodes and EDLs are offset by it (Swift
+    /// `StitchMarkerMedia.timecode`).
+    #[serde(default)]
+    pub start_timecode: Option<String>,
 }
 
 impl Default for VideoEventReport {
@@ -527,13 +534,41 @@ impl Default for VideoEventReport {
             picture_black_ratio: default_picture_black_ratio(),
             pixel_threshold: default_pixel_threshold(),
             scene_threshold: default_scene_threshold(),
+            frame_rate: None,
+            start_timecode: None,
         }
     }
+}
+
+/// Source timecode at `secs` into a file whose first frame is `start_timecode`
+/// (Swift `StitchMarkerExport.sourceTimecode`). `None` when the timecode or rate is unusable.
+pub fn source_timecode_at(start_timecode: Option<&str>, secs: f64, fps: f64) -> Option<String> {
+    let tc = start_timecode?.trim();
+    if !fps.is_finite() || !(1.0..=240.0).contains(&fps) || !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    crate::metadata_edit::validate_timecode_with_fps(tc, Some(fps)).ok()?;
+    crate::metadata_edit::offset_timecode_by_seconds(tc, secs, fps)
 }
 
 impl VideoEventReport {
     pub fn count_kind(&self, kind: VideoEventKind) -> usize {
         self.events.iter().filter(|e| e.kind == kind).count()
+    }
+
+    /// The analyzed source's frame rate, or `fallback` when it wasn't read.
+    pub fn effective_fps(&self, fallback: f64) -> f64 {
+        self.frame_rate
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(fallback)
+    }
+
+    /// Source timecode for `secs` (start timecode + offset), falling back to a timecode
+    /// counted from `00:00:00:00` when the source has no start timecode.
+    pub fn display_timecode(&self, secs: f64, fallback_fps: f64) -> String {
+        let fps = self.effective_fps(fallback_fps);
+        source_timecode_at(self.start_timecode.as_deref(), secs, fps)
+            .unwrap_or_else(|| format_timecode(secs, fps))
     }
 
     /// Exports detected video events as a DaVinci Resolve / NLE CSV marker sheet.
@@ -556,7 +591,7 @@ impl VideoEventReport {
                 ev.start_secs,
                 end_str,
                 ev.duration_secs(),
-                format_timecode(ev.start_secs, rate),
+                self.display_timecode(ev.start_secs, rate),
                 score_str,
             ));
         }
@@ -668,14 +703,42 @@ impl VideoEventReport {
             ));
         }
 
-        let drop = crate::metadata_edit::is_drop_frame_rate(rate);
+        // Record times start at the source's start timecode (Swift `resolveEDL`), so markers
+        // land on the clip in an NLE timeline that uses source timecode.
+        let start_tc = self.start_timecode.as_deref().map(str::trim).filter(|tc| {
+            crate::metadata_edit::validate_timecode_with_fps(tc, Some(rate)).is_ok()
+        });
+        let drop = match start_tc {
+            Some(tc) => tc.contains(';') && crate::metadata_edit::is_drop_frame_rate(rate),
+            None => crate::metadata_edit::is_drop_frame_rate(rate),
+        };
+        let start_frame = start_tc
+            .and_then(|tc| crate::metadata_edit::parse_timecode_to_frames(tc, rate))
+            .unwrap_or(0);
+        let nominal = rate.round().max(1.0) as i64;
+        let dropped_per_minute = if !drop {
+            0
+        } else if rate > 45.0 {
+            4
+        } else {
+            2
+        };
+        let frames_per_day = nominal * 86_400 - dropped_per_minute * 1_296;
         let fcm = if drop { "DROP FRAME" } else { "NON-DROP FRAME" };
         let safe_title = crate::marker_export::sanitize_edl_label(title);
         let mut out = format!("TITLE: {safe_title}\r\nFCM: {fcm}\r\n\r\n");
         for (idx, m) in coalesced.iter().enumerate() {
-            let tc_in = crate::marker_export::format_edl_timecode(m.start_secs, rate);
-            let tc_out = crate::marker_export::format_edl_timecode(m.end_secs, rate);
             let duration_frames = (((m.end_secs - m.start_secs) * rate).round() as i64).max(1);
+            let frame_in = start_frame + m.frame;
+            let frame_out = frame_in + duration_frames;
+            if frame_out >= frames_per_day {
+                return Err(
+                    "CMX 3600 EDL cannot represent events crossing the 24-hour timecode boundary."
+                        .to_string(),
+                );
+            }
+            let tc_in = crate::metadata_edit::format_frames_to_timecode(frame_in, rate, drop);
+            let tc_out = crate::metadata_edit::format_frames_to_timecode(frame_out, rate, drop);
             out.push_str(&format!(
                 "{:03}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}\r\n",
                 idx + 1
@@ -1864,5 +1927,43 @@ lavfi.aphasemeter.phase=0.85
         assert_eq!(legacy.analytics_vmaf_model, "vmaf_v1.0.16_1d5h_2160");
         let fresh: crate::settings::AppSettings = toml::from_str("").expect("empty TOML parses");
         assert_eq!(fresh.analytics_vmaf_model, "vmaf_v1.0.16_3d0h");
+    }
+
+    #[test]
+    fn video_event_timecodes_and_edl_start_at_source_timecode() {
+        let mut report = VideoEventReport {
+            events: vec![
+                VideoEvent { kind: VideoEventKind::BlackFrame, start_secs: 2.0, end_secs: Some(3.0), score: None },
+                VideoEvent { kind: VideoEventKind::SceneCut, start_secs: 4.0, end_secs: None, score: Some(33.0) },
+            ],
+            frame_rate: Some(25.0),
+            start_timecode: Some("01:00:00:00".into()),
+            ..Default::default()
+        };
+        assert_eq!(report.display_timecode(2.0, 30.0), "01:00:02:00");
+        let edl = report.export_edl_filtered("T", report.effective_fps(30.0), None).unwrap();
+        assert!(edl.contains("01:00:02:00 01:00:03:00 01:00:02:00 01:00:03:00"), "{edl}");
+        assert!(edl.contains("01:00:04:00 01:00:04:01"), "{edl}");
+        assert!(report.export_csv(25.0).contains(",01:00:02:00,"));
+
+        // Drop-frame start timecode keeps drop-frame counting.
+        report.frame_rate = Some(29.97);
+        report.start_timecode = Some("01:00:00;00".into());
+        assert_eq!(report.display_timecode(60.0, 25.0), "01:00:59;28");
+        let edl = report.export_edl_filtered("T", 29.97, None).unwrap();
+        assert!(edl.contains("FCM: DROP FRAME"), "{edl}");
+
+        // No start timecode: times count from zero as before.
+        report.start_timecode = None;
+        report.frame_rate = None;
+        assert_eq!(report.display_timecode(2.0, 25.0), "00:00:02:00");
+        let edl = report.export_edl_filtered("T", 25.0, None).unwrap();
+        assert!(edl.contains("00:00:02:00 00:00:03:00"), "{edl}");
+
+        // Invalid timecodes are ignored; offsets past midnight are rejected.
+        report.start_timecode = Some("not a tc".into());
+        assert_eq!(report.display_timecode(2.0, 25.0), "00:00:02:00");
+        report.start_timecode = Some("23:59:59:00".into());
+        assert!(report.export_edl_filtered("T", 25.0, None).is_err());
     }
 }

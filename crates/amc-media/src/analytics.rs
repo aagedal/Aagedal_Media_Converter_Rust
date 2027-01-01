@@ -1401,6 +1401,15 @@ pub fn detect_video_events_with_options(
     report.picture_black_ratio = pic_th;
     report.pixel_threshold = pix_th;
     report.scene_threshold = sc_thresh;
+    // Timecode display and EDL export use the source's rate and start timecode.
+    if let Ok(meta) = amc_metadata::probe_path(input) {
+        report.frame_rate = meta
+            .video_tracks
+            .first()
+            .and_then(|v| v.frame_rate)
+            .filter(|f| f.is_finite() && *f > 0.0);
+        report.start_timecode = meta.start_timecode;
+    }
     Ok(report)
 }
 
