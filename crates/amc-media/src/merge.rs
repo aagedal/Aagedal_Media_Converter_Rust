@@ -51,6 +51,10 @@ pub struct MergeRunOptions {
     pub ignore_stitch_timecode_trim_offset: bool,
     /// Optional user timeline markers placed in the Stitching Editor.
     pub markers: Vec<TimelineMarker>,
+    /// When sources already contain chapters, replace them with clip-boundary chapters
+    /// instead of keeping them (Swift asks each time). Defaults to keeping them; headless
+    /// and unattended runs must never replace existing chapters.
+    pub replace_existing_chapters: bool,
 }
 
 impl Default for MergeRunOptions {
@@ -60,6 +64,7 @@ impl Default for MergeRunOptions {
             export_stitch_markers: false,
             ignore_stitch_timecode_trim_offset: false,
             markers: Vec::new(),
+            replace_existing_chapters: false,
         }
     }
 }
@@ -246,14 +251,37 @@ fn export_stitch_markers_after_merge(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "mkv") {
-        let ffmeta_body = export_timeline_markers(
-            &adjusted_clips,
-            &run_opts.markers,
-            plan.transition,
-            title,
-            fps,
-            MarkerExportFormat::FfmpegChapters,
-        );
+        // Sources with chapters keep them unless the user chose to replace them.
+        let source_chapters = if run_opts.replace_existing_chapters {
+            Vec::new()
+        } else {
+            read_source_chapters(ffmpeg_path, &plan.clips)
+        };
+        let ffmeta_body = if source_chapters.iter().any(|c| !c.is_empty()) {
+            let records = amc_core::merge::chapters_keeping_source_chapters(
+                &plan.clips,
+                &source_chapters,
+                &run_opts.markers,
+                plan.transition,
+            );
+            if records.iter().all(|r| r.is_manual) {
+                // The trims removed every existing chapter; leave the file's chapters alone
+                // rather than replacing them (Swift skips replacement here too).
+                return Ok(());
+            }
+            let overlap = plan.transition.duration_secs() * plan.clips.len().saturating_sub(1) as f64;
+            let total = (amc_core::StitchingTimeline::total_duration(&plan.clips) - overlap).max(0.0);
+            amc_core::marker_export::render_ffmetadata(&records, title, total)
+        } else {
+            export_timeline_markers(
+                &adjusted_clips,
+                &run_opts.markers,
+                plan.transition,
+                title,
+                fps,
+                MarkerExportFormat::FfmpegChapters,
+            )
+        };
         if let Ok(mut meta_file) = tempfile::Builder::new()
             .prefix("amc_chapters_")
             .suffix(".txt")
@@ -304,6 +332,23 @@ fn export_stitch_markers_after_merge(
         }
     }
     Ok(())
+}
+
+/// Reads each clip's chapters with the `ffprobe` next to `ffmpeg_path` (empty when unknown).
+fn read_source_chapters(ffmpeg_path: &Path, clips: &[MergeClip]) -> Vec<Vec<amc_core::Chapter>> {
+    let Some(ffprobe) =
+        crate::binaries::resolve_tool_alongside(ffmpeg_path.parent(), "ffprobe", "AMC_FFPROBE_PATH")
+    else {
+        return Vec::new();
+    };
+    clips
+        .iter()
+        .map(|clip| {
+            crate::probe::probe_file(&ffprobe, &clip.path)
+                .map(|meta| meta.chapters)
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Executes a smart conformance merge: keeps clips already matching `reference_index`
@@ -1117,6 +1162,7 @@ mod tests {
             export_stitch_markers: true,
             ignore_stitch_timecode_trim_offset: false,
             markers: vec![TimelineMarker::new(0.5, "Hero Moment")],
+            replace_existing_chapters: false,
         };
         run_merge_with_options(
             &ffmpeg,

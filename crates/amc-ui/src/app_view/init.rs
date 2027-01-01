@@ -94,6 +94,7 @@ impl ConverterAppView {
                 settings.ignore_stitch_timecode_trim_offset,
                 cx,
             );
+            mv.set_replace_existing_chapters(settings.replace_existing_stitch_chapters, cx);
             mv
         });
         let scene_encode_view = cx.new(|_| {
@@ -726,6 +727,10 @@ impl ConverterAppView {
             }
             MergeEvent::ReopenGroup(gid) => {
                 this.open_group_in_timeline(*gid, window, cx);
+            }
+            MergeEvent::ReplaceExistingChaptersChanged(replace) => {
+                this.settings.replace_existing_stitch_chapters = *replace;
+                this.save_settings_safely();
             }
         });
 

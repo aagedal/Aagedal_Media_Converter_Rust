@@ -1205,6 +1205,11 @@ pub struct AppSettings {
     pub window_x: Option<f32>,
     #[serde(default)]
     pub window_y: Option<f32>,
+    /// When merged clips already contain chapters, replace them with chapters at each
+    /// clip boundary instead of keeping them. Off by default; Swift asks each time and
+    /// keeps them when nobody can answer.
+    #[serde(default)]
+    pub replace_existing_stitch_chapters: bool,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1409,6 +1414,7 @@ impl Default for AppSettings {
             window_height: None,
             window_x: None,
             window_y: None,
+            replace_existing_stitch_chapters: false,
         }
     }
 }

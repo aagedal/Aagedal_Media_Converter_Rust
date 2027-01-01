@@ -53,6 +53,8 @@ pub enum MergeEvent {
     Close,
     /// Reload a group into the editor after its unsaved edits were saved or discarded.
     ReopenGroup(EncodingGroupId),
+    /// The Keep / Replace choice for clips that already contain chapters changed.
+    ReplaceExistingChaptersChanged(bool),
 }
 
 /// Where the user was going when the editor held unsaved group edits.
@@ -238,6 +240,8 @@ pub struct MergeView {
     keyframes_requested: HashSet<PathBuf>,
     native_mxf_trimmed_merge: bool,
     export_stitch_markers: bool,
+    /// Replace chapters that clips already contain with clip-boundary chapters.
+    replace_existing_chapters: bool,
     ignore_stitch_timecode_trim_offset: bool,
 
     // Live mpv sequence preview state
@@ -382,6 +386,7 @@ impl MergeView {
             keyframes_requested: HashSet::new(),
             native_mxf_trimmed_merge: true,
             export_stitch_markers: false,
+            replace_existing_chapters: false,
             ignore_stitch_timecode_trim_offset: false,
             player: None,
             player_error: None,
@@ -436,6 +441,12 @@ impl MergeView {
         self.binaries = binaries;
         self.output_dir = output_dir;
         self.preset_options = preset_options;
+        cx.notify();
+    }
+
+    /// Applies the saved Keep / Replace choice for clips that already contain chapters.
+    pub fn set_replace_existing_chapters(&mut self, replace: bool, cx: &mut Context<Self>) {
+        self.replace_existing_chapters = replace;
         cx.notify();
     }
 
@@ -2255,6 +2266,7 @@ impl MergeView {
             export_stitch_markers: self.export_stitch_markers,
             ignore_stitch_timecode_trim_offset: self.ignore_stitch_timecode_trim_offset,
             markers: self.markers.clone(),
+            replace_existing_chapters: self.replace_existing_chapters,
         };
 
         cx.spawn(async move |this, cx| {
@@ -2398,6 +2410,7 @@ impl MergeView {
             export_stitch_markers: self.export_stitch_markers,
             ignore_stitch_timecode_trim_offset: self.ignore_stitch_timecode_trim_offset,
             markers: self.markers.clone(),
+            replace_existing_chapters: self.replace_existing_chapters,
         };
 
         self.is_merging = true;
@@ -3513,6 +3526,24 @@ impl Render for MergeView {
                                                                 .text_xs()
                                                                 .text_color(design::chip::GREEN.fg)
                                                                 .child("Auto EDL+Chapters"),
+                                                        )
+                                                        .child(
+                                                            Button::new("tl-existing-chapters")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(if self.replace_existing_chapters {
+                                                                    "Existing chapters: Replace"
+                                                                } else {
+                                                                    "Existing chapters: Keep"
+                                                                })
+                                                                .tooltip("When clips already contain chapters: keep them in the merged file, or replace them with chapters at each clip boundary. Timeline markers are added either way, and the EDL lists cuts and markers.")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.replace_existing_chapters = !this.replace_existing_chapters;
+                                                                    cx.emit(MergeEvent::ReplaceExistingChaptersChanged(
+                                                                        this.replace_existing_chapters,
+                                                                    ));
+                                                                    cx.notify();
+                                                                })),
                                                         )
                                                     })
                                                     .child(

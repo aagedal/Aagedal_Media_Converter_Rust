@@ -1327,6 +1327,7 @@ impl ConverterAppView {
                                 .settings
                                 .ignore_stitch_timecode_trim_offset,
                             markers: grp_markers.clone(),
+                            replace_existing_chapters: view.settings.replace_existing_stitch_chapters,
                         })
                         .unwrap_or_default();
                     let worker = cx.background_executor().spawn(async move {

@@ -393,7 +393,7 @@ fn ffmetadata_escape(raw: &str) -> String {
     out
 }
 
-fn render_ffmetadata(markers: &[ExportMarkerRecord], title: &str, total_dur: f64) -> String {
+pub fn render_ffmetadata(markers: &[ExportMarkerRecord], title: &str, total_dur: f64) -> String {
     let mut out = format!(";FFMETADATA1\ntitle={}\n\n", ffmetadata_escape(title));
     for (idx, m) in markers.iter().enumerate() {
         let start_ms = (m.start_secs * 1000.0).round().max(0.0) as u64;

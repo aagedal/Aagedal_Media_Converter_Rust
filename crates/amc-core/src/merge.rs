@@ -1498,6 +1498,59 @@ impl StitchingTimeline {
 
 /// True while any part of `group` is encoding. The Timeline Editor is read-only then
 /// (Swift `StitchingEditorView` is disabled while the group is converting).
+/// Chapters for a merged file that keeps its sources' chapters (Swift's "Keep Existing
+/// Chapters"): each source's chapters, cut to the clip's trim and moved onto the merged
+/// timeline, plus the user's timeline markers. `source_chapters[i]` belongs to `clips[i]`.
+pub fn chapters_keeping_source_chapters(
+    clips: &[MergeClip],
+    source_chapters: &[Vec<crate::metadata::Chapter>],
+    markers: &[TimelineMarker],
+    transition: MergeTransition,
+) -> Vec<crate::marker_export::ExportMarkerRecord> {
+    let crossfade = transition.duration_secs();
+    let mut records = Vec::new();
+    let mut offset = 0.0;
+    for (idx, clip) in clips.iter().enumerate() {
+        let (trim_start, duration) = (clip.trim_start(), clip.effective_duration());
+        let chapters = source_chapters.get(idx).map(Vec::as_slice).unwrap_or_default();
+        for (n, chapter) in chapters.iter().enumerate() {
+            let end = chapter
+                .end_time
+                .or_else(|| chapters.get(n + 1).map(|c| c.start_time))
+                .unwrap_or(f64::INFINITY);
+            let start = (chapter.start_time - trim_start).max(0.0);
+            let end = (end - trim_start).min(duration);
+            if end <= start {
+                continue;
+            }
+            let title = chapter
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("Chapter {}", n + 1));
+            records.push(crate::marker_export::ExportMarkerRecord {
+                label: title,
+                start_secs: offset + start,
+                duration_secs: end - start,
+                source_timecode: None,
+                is_manual: false,
+                color: None,
+            });
+        }
+        offset += duration;
+        if idx + 1 < clips.len() && crossfade > 0.0 {
+            offset = (offset - crossfade).max(0.0);
+        }
+    }
+    records.extend(
+        crate::marker_export::collect_timeline_markers(clips, markers, transition)
+            .into_iter()
+            .filter(|r| r.is_manual),
+    );
+    records.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    records
+}
+
 pub fn group_timeline_locked(group: &crate::group::EncodingGroup) -> bool {
     use crate::queue::ConversionStatus;
     group.status == ConversionStatus::Converting
@@ -2528,6 +2581,48 @@ mod tests {
             true,
         );
         assert!((seq - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn kept_source_chapters_follow_trims_onto_the_merged_timeline() {
+        use crate::metadata::Chapter;
+        let chapter = |start: f64, end: Option<f64>, title: Option<&str>| Chapter {
+            start_time: start,
+            end_time: end,
+            title: title.map(str::to_string),
+        };
+        let mut first = sample_clip("a.mp4", 10.0);
+        first.trim.start = Some(2.0);
+        first.trim.end = Some(8.0);
+        let second = sample_clip("b.mp4", 5.0);
+        let chapters = vec![
+            vec![
+                chapter(0.0, Some(3.0), Some("Intro")),
+                chapter(3.0, Some(9.0), Some("Body")),
+                chapter(9.0, None, Some("Outro")),
+            ],
+            vec![chapter(1.0, None, None)],
+        ];
+        let markers = vec![TimelineMarker::new(7.0, "Note")];
+        let records = chapters_keeping_source_chapters(
+            &[first, second],
+            &chapters,
+            &markers,
+            MergeTransition::Cut,
+        );
+        let got: Vec<(String, f64, f64)> = records
+            .iter()
+            .map(|r| (r.label.clone(), r.start_secs, r.duration_secs))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Intro".to_string(), 0.0, 1.0),
+                ("Body".to_string(), 1.0, 5.0),
+                ("Chapter 1".to_string(), 7.0, 4.0),
+                ("Note".to_string(), 7.0, 0.0),
+            ]
+        );
     }
 
     #[test]
